@@ -1,4 +1,5 @@
 export type Mode = "standard" | "minimal";
+export interface ConversationRole { id: string; name: string; prompt: string }
 export interface AgentForm {name:string;description:string;model:string;instructions:string}
 export interface PluginSummary { id:string;name:string;type:string;path:string;description:string;source:string;enabled:boolean }
 export interface McpSummary { name:string;scope:"global"|"project";source:string;description:string;enabled:boolean;overridden:boolean }
@@ -8,18 +9,20 @@ export interface McpDebugResult { state:string;error?:string;durationMs:number;s
 export type Status = "idle" | "running" | "paused" | "error";
 export interface Workspace { id: string; name: string; path: string; trusted: boolean; hidden?:boolean; pinned?:boolean; remote?: {target:string;port?:number;identity?:string;configFingerprint?:string;hostFingerprint?:string;workspaceId?:string;connected?:boolean;error?:string;execution?:"local-sdk";historyImported?:boolean} }
 export interface DraftImage { type: "image"; id: string; name: string; mimeType: string; cacheKey?: string; data?: string; missing?: boolean }
+export interface BrowserCapture { url: string; selector: string; image: string }
 export interface PendingPrompt { id: string; text: string; images: DraftImage[]; behavior: "steer" | "followUp"; paused: boolean; queuedText?: string }
 export interface SessionRecord {
   id: string; title: string; workspaceId: string; cwd: string; mode: Mode;
   status: Status; sessionPath?: string; parentId?: string; depth: number;
   createdAt: string; updatedAt: string; draft: string; archived?: boolean; pinned?: boolean;
   draftImages?: DraftImage[]; pending?: PendingPrompt[]; unread?: boolean; scheduledTaskId?: string;
-  error?: string; readOnly?: boolean; model?: string; thinking?: string; instructions?: string;
+  error?: string; readOnly?: boolean; model?: string; thinking?: string; instructions?: string; roleId?: string;
   remoteHistory?: {sourcePath:string;sha256:string;importedAt:string};
   modelRequests?: number; modelRequestsEstimated?: boolean;
   userTurns?: number; lastStats?: Stats;
   parentToolCallId?: string;
-  worktree?: { root: string; branch: string; baseHead: string; baseBranch: string; commit?: string; integrated?: boolean };
+  worktree?: { root: string; path?: string; branch: string; baseHead: string; baseBranch: string; commit?: string; integrationBase?: string; integratedCommit?: string; integrated?: boolean };
+  reviewIntent?: { caseId: string; intentId: string };
 }
 export interface Content { type: string; text?: string; thinking?: string; name?: string; id?: string; arguments?: unknown; data?: string; mimeType?: string }
 export interface ChatMessage { model?: string; provider?: string; entryId?: string; completedAt?: number; contextExcluded?: boolean; details?: { diff?: string }; role: string; content: string | Content[]; summary?: string; tokensBefore?: number; estimatedTokensAfter?: number; timestamp?: number; durationMs?: number; toolCallId?: string; toolName?: string; isError?: boolean; errorMessage?: string; usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number } }
@@ -32,9 +35,10 @@ export interface Stats {
   contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null; breakdown?: { system: number; tools: number; messages: number } };
 }
 export interface ExecutionState { streaming?: { timestamp: number; thinkingIndex?: number }; runningTools: string[]; retry?: TraceEntry }
+export interface SlashCommandInfo { name: string; description?: string }
 export interface SessionSnapshot {
   record: SessionRecord; messages: ChatMessage[]; stats: Stats; metrics: RunMetrics; execution?: ExecutionState;
-  tools: string[]; resources: { skills: { name: string; description: string }[]; extensions: string[]; prompts: { name: string; description: string }[] };
+  tools: string[]; resources: { skills: { name: string; description: string }[]; extensions: string[]; prompts: { name: string; description: string }[]; commands: SlashCommandInfo[] };
   model?: string; thinking: string; queue: { steering: readonly string[]; followUp: readonly string[] };
   widgets: Record<string, string[]>;
   aggregate: Stats & { sessions: number };
@@ -47,7 +51,7 @@ export interface OAuthState { provider: string; url?: string; message?: string; 
 export interface UiRequest { id: string; sessionId?: string; type: string; title: string; message?: string; options?: string[]; url?: string; oauth?: { provider: string; kind: string; placeholder?: string; labels?: string[] } }
 export interface ScheduledTask { id:string;name:string;prompt:string;workspaceId:string;model:string;thinking?:string;mode:Mode;frequency:"once"|"daily"|"weekly";time?:string;weekday?:number;runAt?:string;enabled:boolean;nextRunAt?:string;lastRunAt?:string;lastSessionId?:string;lastStatus?:"running"|"idle"|"paused"|"error"|"skipped";lastError?:string;lastSlot?:string;createdAt:string;updatedAt:string }
 export interface ProxyConfig { global?: string; providers?:Record<string,string|null> }
-export interface State { sshLegacyImported?:boolean; schedules?: ScheduledTask[]; version: 1; workspaces: Workspace[]; sessions: SessionRecord[]; preferences: { theme: "light" | "dark" | "system"; maxRetries?: number; disabledSkills?: string[]; pluginOverrides?:Record<string,boolean>; proxy?: ProxyConfig; modelSelection?:Record<string,string[]> }; migratedFrom?: string }
+export interface State { reviewRoleSeeded?:boolean; sshLegacyImported?:boolean; schedules?: ScheduledTask[]; version: 1; workspaces: Workspace[]; sessions: SessionRecord[]; preferences: { theme: "light" | "dark" | "system"; maxRetries?: number; disabledSkills?: string[]; pluginOverrides?:Record<string,boolean>; proxy?: ProxyConfig; modelSelection?:Record<string,string[]>; roles?: ConversationRole[] }; migratedFrom?: string }
 export interface ServerEvent { type: string; sessionId?: string; data?: unknown }
 
 export interface ManagedModel { id: string; name?: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; input?: string[]; compaction?: Record<string, number>; [key: string]: any }

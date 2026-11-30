@@ -1,6 +1,6 @@
 {
   "name": "@yanq888/pi-desk",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "A local Web coding workspace powered by Pi SDK",
   "license": "Apache-2.0",
   "repository": {
@@ -19,7 +19,8 @@
     "internal/appservice/resources/pi-desk-goal.ts",
     "frontend/src/web/dsh/LICENSE.txt",
     "frontend/src/web/dsh/Montserrat-OFL.txt",
-    "docs/screenshots/"
+    "docs/screenshots/",
+    "docs/渗透测试角色.md"
   ],
   "type": "module",
   "engines": {

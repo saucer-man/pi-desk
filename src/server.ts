@@ -4,6 +4,8 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { mkdirSync, watch } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isIP, isIPv6, type AddressInfo } from "node:net";
+import { networkInterfaces } from "node:os";
 import { resolve, extname, sep, dirname } from "node:path";
 import { openExternal } from "./browser.ts";
 import {attachTerminals} from "./terminals.ts";
@@ -13,13 +15,15 @@ import { inside, safeError, sessionRoot } from "./storage.ts";
 import { parseArgs } from "node:util";
 import { installSessionTiming } from "./session-timing.ts";
 
-const { values, positionals } = parseArgs({ allowPositionals: true, options: { port: { type: "string" }, secret: { type: "string" }, "no-open": { type: "boolean" }, dev: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" } } });
+const { values, positionals } = parseArgs({ allowPositionals: true, options: { host: { type: "string" }, port: { type: "string" }, secret: { type: "string" }, "no-open": { type: "boolean" }, dev: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" } } });
 if (values.help || values.version) {
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-  console.log(values.version ? pkg.version : `Pi Desk\n\nUsage: pi-desk [web] [options]\n\n  --port <number>     Port (default: 30140)\n  --secret <value>    Login secret (random by default)\n  --no-open           Do not open a browser\n  -h, --help          Show help\n  -v, --version       Show version`);
+  console.log(values.version ? pkg.version : `Pi Desk\n\nUsage: pi-desk [web] [options]\n\n  --host <ip>         Listen address (default: 127.0.0.1, all IPv4 interfaces: 0.0.0.0)\n  --port <number>     Port (default: 30140)\n  --secret <value>    Login secret (random by default)\n  --no-open           Do not open a browser\n  -h, --help          Show help\n  -v, --version       Show version`);
   process.exit(0);
 }
 if (positionals.length && (positionals.length !== 1 || positionals[0] !== "web")) throw new Error("仅支持 web 命令，使用 --help 查看用法");
+const host = values.host === "localhost" ? "127.0.0.1" : values.host ?? "127.0.0.1";
+if (!isIP(host) || host.includes("%")) throw new Error("--host 需要 IPv4 或不带区域标识的 IPv6 地址");
 let port = Number(values.port ?? (process.env.PORT || process.env.PI_DESK_PORT || 30140));
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("无效端口");
 const launchSecret = values.secret ?? randomBytes(32).toString("base64url");
@@ -42,12 +46,16 @@ sessionWatcher.on("error", error => console.error(safeError(error)));
 await runtime.discover();
 const root = resolve(fileURLToPath(new URL("../frontend/dist/", import.meta.url)));
 const dev = values.dev;
-const vite = dev ? await (await import("vite")).createServer({ configLoader: "native", configFile: fileURLToPath(new URL("../frontend/vite.config.ts", import.meta.url)), server: { middlewareMode: true } }) : undefined;
+// Forward authenticated HMR upgrades from the Desk listener instead of opening a second port.
+const hmr = dev ? createServer() : undefined;
+const vite = hmr ? await (await import("vite")).createServer({ configLoader: "native", configFile: fileURLToPath(new URL("../frontend/vite.config.ts", import.meta.url)), server: { middlewareMode: true, hmr: { server: hmr } } }) : undefined;
 const mime: Record<string,string> = { ".html": "text/html; charset=utf-8", ".htm":"text/html; charset=utf-8", ".js": "text/javascript", ".mjs":"text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".woff":"font/woff", ".ttf":"font/ttf", ".png": "image/png", ".ico": "image/x-icon", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".gif":"image/gif", ".webp":"image/webp", ".json":"application/json", ".wasm":"application/wasm" };
+function authority(address: string) {
+  return `${isIPv6(address) ? `[${address}]` : address}${port === 80 ? "" : `:${port}`}`;
+}
 function requestOrigin(req: IncomingMessage) {
-  const host = req.headers.host;
-  const authorityPort = port === 80 ? "" : `:${port}`;
-  if (host === `127.0.0.1${authorityPort}` || host === `localhost${authorityPort}`) return `http://${host}`;
+  const requested = req.headers.host, local = req.socket.localAddress;
+  if (local && (requested === authority(local) || ((local === "127.0.0.1" || local === "::1") && requested === authority("localhost")))) return `http://${requested}`;
 }
 function trusted(req: IncomingMessage, origin: string, navigation = false) {
   return (!req.headers.origin || req.headers.origin === origin) && (req.headers["sec-fetch-site"] !== "cross-site" || navigation);
@@ -109,14 +117,22 @@ const server = createServer(async (req, res) => {
 const closeTerminals = attachTerminals(server, runtime, req => {
   const origin = requestOrigin(req);
   return Boolean(origin && trusted(req, origin) && authenticated(req, origin));
-});
-server.listen(port, "127.0.0.1", () => {
-  port = (server.address() as { port: number }).port;
-  const url = `http://127.0.0.1:${port}/?secret=${encodeURIComponent(launchSecret)}`;
+}, hmr);
+server.listen({ port, host, ipv6Only: isIPv6(host) }, () => {
+  const bound = server.address() as AddressInfo;
+  port = bound.port;
+  const wildcard = bound.address === "0.0.0.0" || bound.address === "::";
+  const loginUrl = (address: string) => `http://${authority(address)}/?secret=${encodeURIComponent(launchSecret)}`;
+  const url = loginUrl(wildcard ? (bound.family === "IPv4" ? "127.0.0.1" : "::1") : bound.address);
   console.log(`Pi Desk ${url}`);
+  if (wildcard) {
+    for (const iface of Object.values(networkInterfaces()).flat()) {
+      if (iface && !iface.internal && iface.family === bound.family && !("scopeid" in iface && iface.scopeid)) console.log(`Pi Desk (LAN) ${loginUrl(iface.address)}`);
+    }
+  }
   if (!values["no-open"]) void openExternal(url).catch(error=>console.error(safeError(error)));
 });
-server.on("error", error => { console.error(safeError(error)); process.exitCode = 1; });
+server.on("error", error => { console.error(safeError(error)); process.exitCode = 1; void shutdown(); });
 let closing = false;
 async function shutdown() { if (closing) return; closing = true; sessionWatcher.close(); clearTimeout(syncTimer); closeTerminals(); await runtime.shutdown(); await vite?.close(); server.close(); server.closeAllConnections(); }
 process.on("SIGINT", () => void shutdown()); process.on("SIGTERM", () => void shutdown());

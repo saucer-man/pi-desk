@@ -8,7 +8,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { delimiter, isAbsolute, dirname } from "node:path";
 import { statSync } from "node:fs";
-import { Runtime } from "./runtime.ts";
+import { Runtime, defaultPreamble } from "./runtime.ts";
 import { openExternal } from "./browser.ts";
 import { versions, sdkVersion, latestRelease, diagnostics } from "./maintenance.ts";
 import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
@@ -67,6 +67,23 @@ async function workspaceApplications() {
 
 export async function api(runtime: Runtime, req: IncomingMessage, res: ServerResponse, url: URL) {
   const path = url.pathname; const method = req.method; const [, , resource, id, action] = path.split("/");
+  if (resource === "roles" && !action) {
+    const builtin = id === "default", defaultName = "默认角色";
+    if (builtin && method === "GET") { json(res, { preamble: defaultPreamble }); return; }
+    if (!id && method === "POST" || id && method === "PATCH") {
+      const data = await body(req);
+      const name = builtin ? defaultName : text(data.name, 80).trim(), prompt = text(data.prompt, 64 * 1024).trim();
+      if (!name || !prompt) throw new Error("角色名称和提示词不能为空");
+      if (id && !builtin) runtime.resolveRoleId(id);
+      const role = { id: id || randomUUID(), name, prompt };
+      runtime.saveRole(role.id, role); json(res, role, id ? 200 : 201); return;
+    }
+    if (id && method === "DELETE") {
+      if (!builtin) runtime.resolveRoleId(id);
+      runtime.saveRole(id);
+      json(res, builtin ? { id, name: defaultName, prompt: defaultPreamble } : { ok: true }); return;
+    }
+  }
   if(path==="/api/open-url"&&method==="POST"){const data=await body(req);await openExternal(text(data.url,10000));json(res,{opened:true});return;}
   if(path==="/api/version"&&method==="GET"){json(res,{...versions(),...(url.searchParams.get("check")==="1"?{latest:await latestRelease()}:{})});return;}
   if(path==="/api/diagnostics"&&method==="GET"){res.setHeader("Content-Disposition","attachment; filename=pi-desk-diagnostics.json");json(res,await diagnostics(runtime));return;}
@@ -88,7 +105,11 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const heartbeat=setInterval(()=>write(": heartbeat\n\n"),15000);
     res.on("close",cleanup);res.on("finish",cleanup);res.on("error",()=>{cleanup();res.destroy();});
     runtime.listeners.add(send);
-    send({ type: "state", data: runtime.store.state }); for (const { request } of runtime.requests.values()) send({ type: "ui", data: request }); return;
+    send({ type: "state", data: runtime.store.state });
+    const progress = Object.fromEntries(runtime.store.state.sessions.filter(record => record.parentId && record.status === "running").map(record => [record.id, runtime.subagentProgress(record)]));
+    send({ type: "activity", data: { requestIds: Array.from(runtime.requests.keys()), subagentProgress: progress } });
+    for (const { request } of runtime.requests.values()) send({ type: "ui", data: request });
+    return;
   }
   if(path==="/api/applications" && method==="GET") { json(res,(await workspaceApplications()).map(({id,name,icon})=>({id,name,icon}))); return; }
   if(resource==="workspaces" && id && action==="open" && method==="POST") {
@@ -122,7 +143,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if(id&&action==="run"&&method==="POST"){void runtime.scheduler.run(id).catch(()=>{});json(res,{accepted:true},202);return;}
     if(id&&action==="stop"&&method==="POST"){const task=runtime.scheduler.find(id);if(task.lastSessionId&&task.lastStatus==="running"){await runtime.stop(task.lastSessionId);}json(res,{ok:true});return;}
   }
-  if (path === "/api/state" && method === "GET") { await runtime.discover(); json(res, runtime.store.state); return; }
+  if (path === "/api/state" && method === "GET") { json(res, runtime.store.state); return; }
   if (path === "/api/proxy" && method === "POST") {
     const data=await body(req),previous=runtime.store.state.preferences.proxy;
     if(data.proxy!==null && (typeof data.proxy!=="string" || data.proxy.length>2048 || /[\x00-\x1f\x7f]/.test(data.proxy)))throw new Error("代理地址无效");
@@ -212,7 +233,20 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if(id&&action==="ssh-info"&&method==="GET"){const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w?.remote)throw new Error("不是 SSH 工作区");const identity=await sshIdentity(w.remote.target,w.remote.port);json(res,identity);return;}
     if(id&&action==="disconnect"&&method==="POST"){const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w?.remote)throw new Error("不是 SSH 工作区");if(runtime.store.state.sessions.some(r=>r.workspaceId===id&&(r.status==="running"||runtime.creating.has(r.id)))||runtime.store.state.schedules?.some(task=>task.workspaceId===id&&task.lastStatus==="running"))throw new Error("工作区仍有运行中的任务或正在加载资源");await runtime.remote.disconnect(id);json(res,w);return;}
     if (id && !action && method === "PATCH") { const w = runtime.store.state.workspaces.find(w => w.id === id); if (!w) throw new Error("工作区不存在"); const data = await body(req); if (data.pinned !== undefined && typeof data.pinned !== "boolean") throw new Error("置顶状态必须是布尔值"); if (data.name !== undefined) {const name=text(data.name,100).trim();if(!name)throw new Error("工作区名称不能为空");if(runtime.store.state.workspaces.some(item=>item.id!==id&&!item.hidden&&item.name===name))throw new Error("已有同名工作区");w.name=name;} if (data.pinned !== undefined) w.pinned = data.pinned; if (data.trusted === true) w.trusted = true; runtime.changed(); json(res, w); return; }
-    if (id && (!action&&method==="DELETE"||action==="remove"&&method==="POST")) { const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w)throw new Error("工作区不存在");if(runtime.store.state.sessions.some(r => r.workspaceId === id && (r.status === "running"||runtime.creating.has(r.id)))||runtime.store.state.schedules?.some(task=>task.workspaceId===id&&task.lastStatus==="running"))throw new Error("工作区仍有运行中的任务或正在加载资源");for(const task of runtime.store.state.schedules||[])if(task.workspaceId===id){task.enabled=false;task.nextRunAt=undefined;}await runtime.remote.disconnect(id);await runtime.remove(runtime.store.state.sessions.filter(r=>r.workspaceId===id).map(r=>r.id),false);w.hidden=true;runtime.changed(); json(res, { ok: true }); return; }
+    if (id && (!action && method === "DELETE" || action === "remove" && method === "POST")) {
+      const w = runtime.store.state.workspaces.find(workspace => workspace.id === id);
+      if (!w) throw new Error("工作区不存在");
+      const sessions = runtime.store.state.sessions.filter(record => record.workspaceId === id);
+      const schedules = runtime.store.state.schedules?.filter(task => task.workspaceId === id) ?? [];
+      if (sessions.some(r => r.status === "running" || runtime.creating.has(r.id)) || schedules.some(task => task.lastStatus === "running")) throw Error("工作区仍有运行中的任务或正在加载资源");
+      for (const task of schedules) { task.enabled = false; task.nextRunAt = undefined; }
+      const { retained } = await runtime.remove(sessions.map(record => record.id), false);
+      await runtime.remote.disconnect(id);
+      w.hidden = true;
+      runtime.changed();
+      json(res, { ok: true, ...(retained && { retained }) });
+      return;
+    }
   }
   if (resource === "skills" && id) {
     const w=workspace(runtime,id),cwd=w.remote?await runtime.remote.anchor(w):w.path;
@@ -239,9 +273,10 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (!id && method === "POST") {
       const data = await body(req);if (!["standard", "minimal"].includes(data.mode)) throw new Error("无效模式");
       if(data.thinking!==undefined && !(await runtime.models(undefined,false,data.workspaceId)).models.find(m=>`${m.provider}/${m.id}`===data.model)?.thinkingLevels.includes(data.thinking))throw new Error("当前模型不支持此思考强度");
-      json(res, runtime.create(text(data.workspaceId), data.mode, {...(typeof data.model === "string" && data.model ? { model: data.model } : {}),...(data.thinking!==undefined?{thinking:data.thinking}:{})})); return;
+      json(res, runtime.create(text(data.workspaceId), data.mode, {...(typeof data.model === "string" && data.model ? { model: data.model } : {}),...(data.thinking!==undefined?{thinking:data.thinking}:{}),roleId:runtime.resolveRoleId(data.roleId)})); return;
     }
     if (!id) throw new Error("缺少会话 id"); const record = runtime.store.record(id);
+    if (action === "role" && method === "POST") { json(res, await runtime.selectRole(id, (await body(req)).roleId)); return; }
     if (!action && method === "DELETE") { json(res, await runtime.remove(id, url.searchParams.get("children") === "1")); return; }
     if (action === "read" && method === "POST") { record.unread=false;runtime.changed(record);json(res,{ok:true});return; }
     if (action === "composer" && method === "GET") { json(res, { text: record.draft, images: runtime.store.images(record.draftImages), pending: (record.pending || []).map(p => ({ ...p, images: runtime.store.images(p.images) })) }); return; }

@@ -8,6 +8,13 @@ import type { State, SessionRecord, DraftImage } from "./types.ts";
 export const agentDir = resolve((process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent")).replace(/^~(?=[/\\]|$)/, homedir()));
 export const deskDir = resolve(process.env.PI_DESK_DIR || join(homedir(), ".pi", "desk"));
 export const sessionRoot = process.env.PI_CODING_AGENT_SESSION_DIR || join(agentDir, "sessions");
+export const reviewRoleId = "security-review";
+const pendingWrites = new Map<string, Promise<unknown>>();
+export async function serial<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const pending = (pendingWrites.get(key) || Promise.resolve()).catch(() => {}).then(operation);
+  pendingWrites.set(key, pending);
+  try { return await pending; } finally { if (pendingWrites.get(key) === pending) pendingWrites.delete(key); }
+}
 export function inside(root: string, path: string) { const rel = relative(root, path); return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)); }
 export function safeError(error: unknown) { if (error && typeof error === "object" && "error" in error) error = error.error; return String(error instanceof Error ? error.message : error).replace(/(?:\bsk-[\w-]+|Bearer\s+\S+)/g, "[redacted]").slice(0, 2000); }
 export async function directory(path: string) { const canonical = await realpath(resolve(path.replace(/^~(?=[/\\]|$)/, homedir()))); if (!(await stat(canonical)).isDirectory()) throw new Error("工作区必须是存在的目录"); return canonical; }
@@ -21,6 +28,14 @@ export class Store {
     this.state = existsSync(this.path) ? JSON.parse(this.saved = readFileSync(this.path, "utf8")) : { version: 1, workspaces: [], sessions: [], preferences: { theme: "light" } };
     if (this.state.version !== 1 || !Array.isArray(this.state.sessions) || !Array.isArray(this.state.workspaces)) throw new Error("不支持的 Pi Desk 状态文件，原文件已保留");
     if (!existsSync(this.path) && (legacyStatePath || !process.env.PI_DESK_DIR)) this.migrate(legacyStatePath);
+    if (!this.state.reviewRoleSeeded) {
+      const roles = this.state.preferences.roles ??= [];
+      if (!roles.some(role => role.id === reviewRoleId)) roles.push({
+        id: reviewRoleId, name: roles.some(role => role.name === "渗透测试") ? "渗透测试（材料审阅）" : "渗透测试",
+        prompt: readFileSync(new URL("../docs/渗透测试角色.md", import.meta.url), "utf8").trim(),
+      });
+      this.state.reviewRoleSeeded = true;
+    }
     if(this.state.preferences.proxy)delete (this.state.preferences.proxy as Record<string,unknown>).models;
     const preserved = join(deskDir, "legacy-state.json");
     const legacy = existsSync(preserved) ? JSON.parse(readFileSync(preserved, "utf8")) : undefined;

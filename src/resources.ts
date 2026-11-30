@@ -9,7 +9,7 @@ import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { agentDir, inside, safeError } from "./storage.ts";
 import type { McpServerConfig } from "@earendil-works/pi-coding-agent";
 import type { McpCatalog, McpDefinition, McpDebugResult, PluginSummary } from "./types.ts";
-import { defaultAgentFiles, parseAgent } from "./subagents.ts";
+import { parseAgent } from "./subagents.ts";
 import { parse, stringify } from "yaml";
 import type { AgentForm } from "./types.ts";
 
@@ -45,7 +45,7 @@ export async function resources(cwd: string, scope: string) {
   const settings=SettingsManager.create(cwd,agentDir); settings.setProjectTrusted(true);
   const manager=new DefaultPackageManager({cwd,agentDir,settingsManager:settings});
   await resourceConfigPath(root,join(root,"mcp.json"));
-  return {root,files,agentDefaults:defaultAgentFiles,packages:manager.listConfiguredPackages().filter(p=>p.scope===scope),mcp:protect(await readJson(join(root,"mcp.json")))};
+  return {root,files,packages:manager.listConfiguredPackages().filter(p=>p.scope===scope),mcp:protect(await readJson(join(root,"mcp.json")))};
 }
 export async function skillCatalog(cwd: string, path?: string, disabledSkills: readonly string[] = []) {
   const settings=SettingsManager.create(cwd,agentDir); settings.setProjectTrusted(true);
@@ -74,7 +74,7 @@ export async function pluginCatalog(cwd:string,overrides:Record<string,boolean>=
     const name=basename(resource.path,extname(resource.path));
     rows.set(id,{id,name:embedded?.name||(name==="index"&&resource.metadata.packageRoot?basename(resource.metadata.packageRoot):name),type,path:embedded?.path||resource.path,source:resource.metadata.source,description:embedded?.description||`${type} · ${resource.metadata.source==="auto"?"自动发现":resource.metadata.source}`,enabled:overrides[id]??resource.enabled});
   }
-  rows.set("builtin:subagent",{id:"builtin:subagent",name:"subagent",type:"Pi Desk 内置工具",path:fileURLToPath(new URL(`./subagents${extname(fileURLToPath(import.meta.url))}`,import.meta.url)),source:"pi-desk",description:"委派子 Agent；在 agent 设置中编辑角色",enabled:overrides["builtin:subagent"]!==false});
+  rows.set("builtin:subagent",{id:"builtin:subagent",name:"subagent",type:"Pi Desk 内置工具",path:fileURLToPath(new URL(`./subagents${extname(fileURLToPath(import.meta.url))}`,import.meta.url)),source:"pi-desk",description:"按所选角色和模式委派子 Agent",enabled:overrides["builtin:subagent"]!==false});
   rows.set("builtin:browser",{id:"builtin:browser",name:"desk_browser",type:"Pi Desk 内置工具",path:fileURLToPath(new URL(`./browser${extname(fileURLToPath(import.meta.url))}`,import.meta.url)),source:"pi-desk",description:"在右侧面板查看和操作浏览器；默认允许控制",enabled:overrides["builtin:browser"]!==false});
   rows.set("builtin:question",{id:"builtin:question",name:"request_user_input",type:"Pi Desk 内置工具",path:fileURLToPath(new URL(`./runtime${extname(fileURLToPath(import.meta.url))}`,import.meta.url)),source:"pi-desk",description:"对话提问：在编辑框上方选择选项或输入回答",enabled:overrides["builtin:question"]!==false});
   return [...rows.values()].sort((a,b)=>a.name.localeCompare(b.name));
@@ -86,12 +86,11 @@ export async function readPlugin(cwd:string,id:string,overrides:Record<string,bo
 }
 export async function readResource(cwd: string, scope: string, name: string) {
   const path=await resourcePath(await resourceRoot(cwd,scope),name);
-  let text:string,builtin=false;
-  try {if((await stat(path)).size>1024*1024) throw new Error("资源编辑仅支持 1 MiB 以内的文件");text=await readFile(path,"utf8");}
-  catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT"||!Object.hasOwn(defaultAgentFiles,name))throw error;text=defaultAgentFiles[name];builtin=true;}
+  if((await stat(path)).size>1024*1024) throw new Error("资源编辑仅支持 1 MiB 以内的文件");
+  const text=await readFile(path,"utf8");
   const definition=name.replaceAll("\\","/").startsWith("agents/")?parseAgent(text,path):undefined;
   const agent:AgentForm|undefined=definition&&{name:definition.name,description:definition.description,model:definition.model||"",instructions:definition.instructions};
-  return {path:name,text,builtin,agent};
+  return {path:name,text,agent};
 }
 export async function mutateResource(cwd: string, scope: string, data: Record<string,any>) {
   const root=await resourceRoot(cwd,scope);

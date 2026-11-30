@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, realpath, mkdir, writeFile, readFile, access, appendFile, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { once } from "node:events";
@@ -38,8 +38,35 @@ test("CLI: help, version and invalid commands do not create user state",async()=
   const help = (await run(process.execPath,[resolve("dist/server.js"),"web","--help"],options)).stdout;
   assert.match(help,/Usage: pi-desk \[web\]/);
   assert.match(help,/--secret <value>/);
-  for(const args of [["unknown"],["web","--unknown"],["web","--port"],["web","--port=bad"],["web","--port=65536"],["--public-url=https://desk.fixture.test"],["--secret"],["--secret="]])await assert.rejects(run(process.execPath,[resolve("dist/server.js"),...args],options));
+  for(const args of [["unknown"],["web","--unknown"],["web","--host=invalid/address"],["web","--port"],["web","--port=bad"],["web","--port=65536"],["--public-url=https://desk.fixture.test"],["--secret"],["--secret="]])await assert.rejects(run(process.execPath,[resolve("dist/server.js"),...args],options));
   await assert.rejects(access(desk));
+});
+
+test("LAN login uses the bound address and rejects unrelated Host and Origin headers", async t => {
+  const ip = Object.values(networkInterfaces()).flat().find(iface => iface?.family === "IPv4" && !iface.internal)?.address ?? "127.0.0.1";
+  for (const host of ["0.0.0.0", ip]) await t.test(host === ip ? "specific interface" : "all interfaces", async t => {
+    const temp = await mkdtemp(join(tmpdir(), "pi-desk-lan-"));
+    const child = spawn(process.execPath, [resolve("dist/server.js"), "--host", host, "--port", "0", "--no-open"], {
+      windowsHide: true, env: { ...process.env, PI_DESK_DIR: join(temp, "desk"), PI_CODING_AGENT_DIR: join(temp, "agent"), PI_CODING_AGENT_SESSION_DIR: join(temp, "sessions") }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => stopChild(child));
+    const { createInterface } = await import("node:readline");
+    const output = createInterface({ input: child.stdout, signal: AbortSignal.timeout(20000) });
+    const label = host === "0.0.0.0" && ip !== "127.0.0.1" ? "Pi Desk (LAN) " : "Pi Desk ";
+    let link = "";
+    for await (const line of output) if (line.startsWith(label + "http://" + ip + ":")) { link = line.slice(label.length); break; }
+    assert.ok(link, "expected a login link for the interface address");
+    const { origin, cookie, fetch: signedIn } = await signIn(link);
+    assert.equal((await fetch(origin + "/api/state")).status, 401);
+    assert.equal((await signedIn(origin + "/api/state", { headers: { Origin: origin } })).status, 200);
+    assert.equal((await signedIn(origin + "/api/state", { headers: { Origin: "http://unconfigured.test" } })).status, 403);
+    const status = await new Promise((resolve, reject) => httpRequest(origin + "/api/state", { headers: { Host: "unconfigured.test:" + new URL(origin).port, Cookie: cookie } },
+      res => { res.resume(); resolve(res.statusCode); }).on("error", reject).end());
+    assert.equal(status, 403);
+    if (host === "0.0.0.0" && ip !== "127.0.0.1") {
+      assert.equal((await signedIn("http://127.0.0.1:" + new URL(origin).port + "/api/state")).status, 401, "a LAN cookie is scoped to its origin");
+    }
+  });
 });
 
 test("SSE: ended, disconnected and slow responses stop events and heartbeats",async t=>{
@@ -49,7 +76,7 @@ test("SSE: ended, disconnected and slow responses stop events and heartbeats",as
     const req=new IncomingMessage(new Socket());req.method="GET";const res=new ServerResponse(req);
     let buffered=reason==="initial overflow"?2*1024*1024+1:0;
     Object.defineProperty(res,"writableLength",{get:()=>buffered});
-    const runtime={store:{state:{}},requests:new Map(),listeners:new Set<(event:unknown)=>void>()} as unknown as import("./runtime.ts").Runtime;
+    const runtime={store:{state:{sessions:[]}},requests:new Map(),listeners:new Set<(event:unknown)=>void>()} as unknown as import("./runtime.ts").Runtime;
     t.after(()=>{req.emit("close");res.destroy();});
     const writes=t.mock.method(res,"write");
     await api(runtime,req,res,new URL("http://127.0.0.1/api/events"));
@@ -74,7 +101,7 @@ test("SSE: only subscribed conversations send bodies; background status and noti
   const {api}=await import("./api.ts");
   for(const query of ["","?sessionId=active&sessionId=child","?sessionId="])await t.test(query||"legacy all sessions",async t=>{
     const req=new IncomingMessage(new Socket());req.method="GET";const res=new ServerResponse(req);
-    const runtime={store:{state:{}},requests:new Map(),listeners:new Set<(event:import("./types.ts").ServerEvent)=>void>()} as unknown as import("./runtime.ts").Runtime;
+    const runtime={store:{state:{sessions:[]}},requests:new Map(),listeners:new Set<(event:import("./types.ts").ServerEvent)=>void>()} as unknown as import("./runtime.ts").Runtime;
     t.after(()=>res.emit("close"));const writes=t.mock.method(res,"write");
     await api(runtime,req,res,new URL("http://127.0.0.1/api/events"+query));
     const send=[...runtime.listeners][0];
@@ -84,7 +111,7 @@ test("SSE: only subscribed conversations send bodies; background status and noti
       const expected=!query||query.includes("active")&&id!=="background";
       assert.equal(writes.mock.callCount()-before,expected?1:0);assert.equal(serialized,expected,"discard background bodies before JSON serialization");
     }
-    for(const type of ["state","record","trace","notice","ui","ui_done"]){
+    for(const type of ["state","record","trace","notice","ui","ui_done","subagent_progress"]){
       const before=writes.mock.callCount();send({type,sessionId:"background",data:{type:"settled"}});
       assert.equal(writes.mock.callCount(),before+1,`${type} remains available for background tasks`);
     }
@@ -339,7 +366,7 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
   const temp = await realpath(await mkdtemp(join(tmpdir(), "pi-desk-web-"))); const cwd = join(temp, "project & space 'quoted'"); const agent = join(temp, "agent");
   await mkdir(cwd); await mkdir(agent); await mkdir(join(temp,"older")); await writeFile(join(cwd, "hello.txt"), "workspace preview"); await writeFile(join(temp, "outside.txt"), "outside-workspace");
   const proxyHits:string[][]=[[],[]],proxyAuth:string[]=[],proxyPorts=new Map<number,number>();
-  const mock = createServer(async (req, res) => { if(req.method==="GET"&&req.url==="/redirect"){res.writeHead(302,{Location:"/sidebar"}).end();return;}if(req.method==="GET"&&req.url==="/sidebar"){res.writeHead(200,{"Content-Type":"text/html"});res.end("<title>Sidebar fixture</title><h1>Embedded link fixture</h1>");return;}if(req.method==="GET"&&req.url==="/v1/models"){const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url);res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({data:[{id:"discovered-one"},{id:"discovered-two",contextWindow:64000,maxTokens:1000}]}));return;} let body="";for await (const chunk of req)body+=chunk; res.writeHead(200, { "Content-Type": "text/event-stream" }); await new Promise(resolve => setTimeout(resolve, body.includes("workspace live order fixture")?1500:250));
+  const mock = createServer(async (req, res) => { if(req.method==="GET"&&req.url==="/redirect"){res.writeHead(302,{Location:"/sidebar"}).end();return;}if(req.method==="GET"&&req.url==="/sidebar"){res.writeHead(200,{"Content-Type":"text/html"});res.end("<title>Sidebar fixture</title><h1>Embedded link fixture</h1><button id='pick-target' style='position:fixed;left:50%;top:50%;transform:translate(-50%,-50%)' onclick=\"document.title='Unexpected click'\">Pick me</button>");return;}if(req.method==="GET"&&req.url==="/v1/models"){const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url);res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({data:[{id:"discovered-one"},{id:"discovered-two",contextWindow:64000,maxTokens:1000}]}));return;} let body="";for await (const chunk of req)body+=chunk; res.writeHead(200, { "Content-Type": "text/event-stream" }); await new Promise(resolve => setTimeout(resolve, body.includes("workspace live order fixture")?1500:250));
     const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url!);
     if(req.url?.includes("streamGenerateContent")){res.end(`data: ${JSON.stringify({candidates:[{content:{role:"model",parts:[{text:"Google proxy verified"}]},finishReason:"STOP"}],usageMetadata:{promptTokenCount:10,candidatesTokenCount:3,totalTokenCount:13}})}\n\n`);return;}
     for (const chunk of [{ choices: [{ index: 0, delta: { role: "assistant", content: "HTTP SDK verified" }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } }]) res.write(`data: ${JSON.stringify({ id: "http", object: "chat.completion.chunk", created: 1, model: "mock", ...chunk })}\n\n`);
@@ -473,8 +500,20 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await older.waitFor();assert.equal(await body.count(),0);assert.equal(await sidebar.getByText("正在搜索正文…",{exact:true}).count(),1);
       release();await body.waitFor();assert.equal(await older.count(),1);
       assert.deepEqual(await sidebar.locator('button[title="older-history"],button[title="newest-history"]').evaluateAll(rows=>rows.map(row=>row.getAttribute("title"))),["older-history","newest-history"]);
+      const olderUrl = (url: URL) => url.searchParams.get("sessionId") === "older-history";
+      await older.click();await page.waitForURL(olderUrl);
       await search.fill("Empty fixture");const empty=sidebar.getByRole("button",{name:"打开工作区 Empty fixture",exact:true});await empty.waitFor();await empty.click();
       await sidebar.getByRole("button",{name:"折叠工作区 Empty fixture",exact:true}).waitFor();await workspace(false).waitFor();
+      const startUrl = (url: URL) => !url.searchParams.has("sessionId");
+      await page.waitForURL(startUrl);
+      await page.goBack();await page.waitForURL(olderUrl);
+      await workspace(false).click();
+      const selected = sidebar.locator('button[title="older-history"][aria-current="page"]');
+      await selected.waitFor();
+      await page.goForward();await page.waitForURL(startUrl);await selected.waitFor({state:"detached"});
+      await page.goto(origin + "/?sessionId=missing-session-fixture");
+      await page.getByText("会话不存在或已删除。",{exact:true}).waitFor();
+      await page.waitForURL(startUrl);
     }finally{release();await browser.close();}
   });
   await t.test("message links select previews when the sidebar is closed or showing Start",{skip:process.platform!=="win32"},async()=>{
@@ -483,12 +522,23 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
     try{
       await request(`/sessions/${linked.id}/prompt`,{text:`[文件](hello.txt) [网页](http://127.0.0.1:${modelPort}/sidebar) [缺失文件](missing.txt) [HTML](html/index.html) [二进制](unsupported.bin) [重定向](http://127.0.0.1:${modelPort}/redirect) 和 \`hello.txt\``});
       for(let i=0;i<60&&(await request(`/sessions/${linked.id}`)).data.record.status==="running";i++)await new Promise(resolve=>setTimeout(resolve,50));
-      await page.addInitScript(id=>{if(window!==window.top)return;localStorage.setItem("pi-desk.active",id);localStorage.setItem("pi-desk.inspector","false");},linked.id);
+      await page.addInitScript(id=>{if(window!==window.top)return;localStorage.setItem("pi-desk.active",id);localStorage.setItem("pi-desk.inspector","false");},session.id);
       await page.route("**/api/open-url",async route=>{external++;await route.fulfill({status:200,contentType:"application/json",body:'{"opened":true}'});});
-      await page.goto(launchUrl);await page.getByRole("button",{name:"文件",exact:true}).click();
+      const conversationUrl = new URL(launchUrl);conversationUrl.searchParams.set("sessionId", linked.id);
+      await page.goto(conversationUrl.href);
+      assert.equal(new URL(page.url()).search, `?sessionId=${linked.id}`);
+      await page.reload();await page.getByRole("button",{name:"文件",exact:true}).click();
       const pane=page.getByRole("complementary",{name:"右侧文件与浏览器面板"});await pane.getByRole("tabpanel",{name:"hello.txt",exact:true}).getByText("workspace preview",{exact:true}).waitFor({timeout:10000});
       assert.deepEqual(await pane.getByRole("tab").allTextContents(),["hello.txt"]);await page.getByRole("button",{name:"hello.txt",exact:true}).click();assert.equal(await pane.getByRole("tab",{name:"hello.txt",exact:true}).getAttribute("aria-selected"),"true");
       await pane.getByRole("button",{name:"收起右侧面板",exact:true}).click();await page.getByRole("link",{name:"网页",exact:true}).click();await pane.getByRole("tab",{name:"Sidebar fixture",exact:true}).waitFor({timeout:10000});assert.equal(external,0,"web links use the embedded browser");
+      const composer=page.getByRole("textbox",{name:"任务输入",exact:true});await composer.fill("已有草稿");
+      await pane.getByRole("button",{name:"点选网页元素",exact:true}).click();
+      await pane.getByRole("textbox",{name:/^点选元素/}).click();
+      const capture=page.getByRole("img",{name:"网页元素截图",exact:true});await capture.waitFor();
+      assert.match(await composer.innerText(),/已有草稿[\s\S]*页面：http:[\s\S]*选择器：#pick-target/);
+      assert.ok(await capture.evaluate((img:HTMLImageElement)=>img.naturalWidth < 200 && img.naturalWidth > 0));
+      assert.equal(await pane.getByRole("tab",{name:"Sidebar fixture",exact:true}).count(),1);
+      await page.getByRole("button",{name:"移除 网页元素截图",exact:true}).click();await composer.fill("");
       await pane.getByRole("button",{name:"收起右侧面板",exact:true}).click();await page.route("**/api/browser",async route=>{if(route.request().method()==="GET")await new Promise(resolve=>setTimeout(resolve,500));await route.continue().catch(()=>{});});
       await page.getByRole("button",{name:"文件",exact:true}).click();await pane.getByRole("tabpanel",{name:"hello.txt",exact:true}).waitFor();await page.waitForTimeout(750);assert.equal(await pane.getByRole("tab",{name:"hello.txt",exact:true}).getAttribute("aria-selected"),"true","handled browser requests must not override a later file click");
       await pane.getByRole("button",{name:"收起右侧面板",exact:true}).click();await page.getByRole("button",{name:"缺失文件",exact:true}).click();await pane.getByRole("alert").getByText(/无法预览文件/).waitFor();assert.equal(await pane.getByRole("tabpanel",{name:"开始",exact:true}).count(),0);assert.deepEqual(errors,[]);
@@ -501,11 +551,22 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await fileLink.click({button:"right"});await menu.getByRole("menuitem",{name:"复制完整路径",exact:true}).click();assert.equal(await page.evaluate(()=>(window as any).copied),join(cwd,"hello.txt").replaceAll("\\","/"));
       const previewRoute=`**/api/files/${w.id}/preview`;await page.route(previewRoute,async route=>{await new Promise(resolve=>setTimeout(resolve,200));await route.continue();});await fileLink.evaluate(node=>(node as HTMLElement).style.cssText="position:fixed;right:8px;bottom:8px;z-index:1000");await fileLink.click({button:"right"});await menu.getByRole("menuitem",{name:"复制文本内容",exact:true}).waitFor();await page.waitForFunction(()=>{const box=document.querySelector('[role="menu"][aria-label="文件或链接操作"]')!.getBoundingClientRect();return box.right<=innerWidth-7&&box.bottom<=innerHeight-7;});await page.keyboard.press("Tab");assert.equal(await menu.count(),0);assert.notEqual(await page.evaluate(()=>document.activeElement?.getAttribute("aria-label")),"文件或链接操作");await fileLink.evaluate(node=>(node as HTMLElement).style.cssText="");await page.unroute(previewRoute);
       await pane.getByRole("tab",{name:"工作区文件",exact:true}).click();await fileLink.click({button:"right"});await menu.waitFor();
-      for(const name of ["在新标签中预览","在文件管理器中显示"])assert.equal(await menu.getByRole("menuitem",{name,exact:true}).count(),0);
+      for(const name of ["在新标签中预览","用应用打开"])assert.equal(await menu.getByRole("menuitem",{name,exact:true}).count(),0);
       await menu.getByRole("menuitem",{name:"在右侧预览",exact:true}).click();await pane.getByRole("tab",{name:"hello.txt",exact:true,selected:true}).waitFor();assert.equal(await pane.getByRole("tab",{name:"hello.txt",exact:true}).count(),1,"the context menu reuses the open file preview");
       const launches:any[]=[];await page.route(`**/api/workspaces/${w.id}/open`,async route=>{launches.push(route.request().postDataJSON());await route.fulfill({status:200,contentType:"application/json",body:'{"opened":true}'});});
-      await fileLink.click({button:"right"});await menu.getByRole("menuitem",{name:"用应用打开",exact:true}).click();await Promise.all([page.waitForResponse(`**/api/workspaces/${w.id}/open`),page.getByRole("menu",{name:"用应用打开",exact:true}).getByRole("menuitem",{name:"文件资源管理器",exact:true}).click()]);assert.equal(launches.at(-1).path,join(cwd,"hello.txt").replaceAll("\\","/"));
-      await pane.getByRole("button",{name:"显示目录树",exact:true}).click();const tree=pane.getByRole("complementary",{name:"目录树",exact:true});await tree.getByRole("button",{name:"hello.txt",exact:true}).click({button:"right"});await menu.getByRole("menuitem",{name:"用应用打开",exact:true}).click();await Promise.all([page.waitForResponse(`**/api/workspaces/${w.id}/open`),page.getByRole("menu",{name:"用应用打开",exact:true}).getByRole("menuitem",{name:"文件资源管理器",exact:true}).click()]);assert.equal(launches.at(-1).applicationId,"file-manager");await pane.getByRole("button",{name:"隐藏目录树",exact:true}).click();
+      await page.route("**/api/applications",route=>route.fulfill({json:[{id:"file-manager",name:"文件资源管理器"},{id:"vscode",name:"VS Code"},{id:"cursor",name:"Cursor"}]}));
+      await page.evaluate(()=>localStorage.setItem("pi-desk.open-file-with","cursor"));
+      const filePath=join(cwd,"hello.txt").replaceAll("\\","/");
+      await fileLink.click({button:"right"});
+      await Promise.all([page.waitForResponse(`**/api/workspaces/${w.id}/open`),menu.getByRole("menuitem",{name:"用默认应用打开",exact:true}).click()]);
+      assert.deepEqual(launches.at(-1),{applicationId:"cursor",path:filePath});
+      await pane.getByRole("button",{name:"显示目录树",exact:true}).click();
+      const tree=pane.getByRole("complementary",{name:"目录树",exact:true});
+      await tree.getByRole("button",{name:"hello.txt",exact:true}).click({button:"right"});
+      await Promise.all([page.waitForResponse(`**/api/workspaces/${w.id}/open`),menu.getByRole("menuitem",{name:"在资源管理器打开",exact:true}).click()]);
+      assert.deepEqual(launches.at(-1),{applicationId:"file-manager",path:filePath});
+      assert.equal(await page.evaluate(()=>localStorage.getItem("pi-desk.open-file-with")),"cursor");
+      await pane.getByRole("button",{name:"隐藏目录树",exact:true}).click();
       await page.getByRole("button",{name:"二进制",exact:true}).click({button:"right"});await menu.getByText("此文件格式暂不支持预览",{exact:true}).waitFor();assert.equal(await menu.getByRole("menuitem",{name:"复制文本内容",exact:true}).count(),0);await page.keyboard.press("Escape");
       const web=page.getByRole("link",{name:"网页",exact:true}),before=(await request("/browser")).data.tabs.length;await web.click();await pane.getByRole("tab",{name:"Sidebar fixture",exact:true}).waitFor();assert.equal((await request("/browser")).data.tabs.length,before,"normal URL clicks reuse the managed browser tab");
       await web.click({button:"right"});await menu.getByRole("menuitem",{name:"复制链接",exact:true}).click();assert.equal(await page.evaluate(()=>(window as any).copied),`http://127.0.0.1:${modelPort}/sidebar`);
@@ -631,8 +692,8 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.equal((await request(configUrl)).status,200); await writeFile(join(agent,"models.json"),preserved);
   assert.equal((await request(configUrl,{operation:"default",provider:"mock",model:"mock"})).status,200);
   const resourceUrl=`/resources/${w.id}?scope=project`;
-  const defaults=await request(resourceUrl);assert.ok(defaults.data.agentDefaults["agents/scout.md"]);
-  const workerUrl=resourceUrl+"&path=agents/worker.md",workerDefault=await request(workerUrl);assert.equal(workerDefault.data.builtin,true);await assert.rejects(access(join(cwd,".pi","agents","worker.md")));
+  const defaults=await request(resourceUrl);assert.ok(!defaults.data.agentDefaults);
+  const workerUrl=resourceUrl+"&path=agents/worker.md";assert.notEqual((await request(workerUrl)).status,200);await assert.rejects(access(join(cwd,".pi","agents","worker.md")));
   const roleText="---\nname: worker\ndescription: Edited worker\nmodel: mock/mock\n---\nWorker prompt from the editor";
   assert.equal((await request(resourceUrl,{operation:"save",path:"agents/worker.md",text:roleText})).status,200);assert.equal((await request(workerUrl)).data.text,roleText);
   assert.deepEqual((await request(workerUrl)).data.agent,{name:"worker",description:"Edited worker",model:"mock/mock",instructions:"Worker prompt from the editor"});
@@ -647,7 +708,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.deepEqual((await request(workerUrl)).data.agent,roleForm,"invalid form submissions must not alter existing role data");
   assert.equal((await request(resourceUrl,{operation:"save",path:"prompts/form.md",agent:roleForm})).status,400);
   assert.equal((await request(resourceUrl,{operation:"save",path:"agents/new-form.md",agent:{...roleForm,name:"new-form",model:"mock/mock"}})).status,200);assert.equal((await request(resourceUrl+"&path=agents/new-form.md")).data.agent.model,"mock/mock");await request(resourceUrl,{operation:"delete",path:"agents/new-form.md"});
-  assert.equal((await request(resourceUrl,{operation:"delete",path:"agents/worker.md"})).status,200);assert.equal((await request(workerUrl)).data.builtin,true);
+  assert.equal((await request(resourceUrl,{operation:"delete",path:"agents/worker.md"})).status,200);assert.notEqual((await request(workerUrl)).status,200);
   const skillsUrl=`/skills/${w.id}`, skillList=await request(skillsUrl);assert.equal(skillList.status,200);
   for(const [,name] of skillFixtures)assert.ok(skillList.data.some((s:any)=>s.name===name));
   const shared=skillList.data.filter((s:any)=>s.name==="pi-desk-shared");assert.equal(shared.length,1);assert.equal(shared[0].description,"Project description");
@@ -865,9 +926,15 @@ test("development HTTP: native Vite config, transformed React entry and isolated
     child.stdout.on("data",chunk=>{output+=String(chunk);const match=launchUrlPattern.exec(output);if(match){clearTimeout(timer);resolve(match[0]);}});
     child.once("error",error=>{clearTimeout(timer);reject(error);});child.once("exit",code=>{clearTimeout(timer);reject(Error(`development service exited ${code}: ${errors}`));});
   });
-  const {origin, fetch: authenticatedFetch}=await signIn(launchUrl);
+  const {origin, cookie, fetch: authenticatedFetch}=await signIn(launchUrl);
   const page=await authenticatedFetch(origin);assert.equal(page.status,200);assert.match(await page.text(),/@vite\/client/);
   const entry=await authenticatedFetch(origin+"/src/web/main.tsx");assert.equal(entry.status,200);assert.match(await entry.text(),/createRoot/);
+  const client = await (await authenticatedFetch(origin + "/@vite/client")).text();
+  const token = /const wsToken = "([^"]+)"/.exec(client)?.[1]; assert.ok(token);
+  const hmrUrl = origin.replace("http:", "ws:") + "/?token=" + token;
+  await assert.rejects(once(new WebSocket(hmrUrl, "vite-hmr", { origin }), "open"));
+  const hmr = new WebSocket(hmrUrl, "vite-hmr", { origin, headers: { Cookie: cookie } });
+  try { await once(hmr, "open"); } finally { hmr.close(); }
   const health=await(await authenticatedFetch(origin+"/api/health")).json();assert.equal(health.runtime,"Node.js");assert.equal(health.agentDir,agent);
   const state=await(await authenticatedFetch(origin+"/api/state")).json();assert.deepEqual(state.sessions,[]);assert.deepEqual(state.workspaces,[]);
   assert.equal((await authenticatedFetch(origin+"/api/state",{headers:{Origin:"https://untrusted.example"}})).status,403);
@@ -936,6 +1003,19 @@ test("session deletion: a stalled extension shutdown is bounded and SDK resource
   const deleting=runtime.remove(record.id,false);await new Promise<void>(resolve=>setImmediate(resolve));
   assert.equal(emit.mock.callCount(),1);t.mock.timers.tick(4999);assert.equal(dispose.mock.callCount(),0);
   t.mock.timers.tick(1);assert.deepEqual(await deleting,{deleted:[record.id]});assert.equal(dispose.mock.callCount(),1);assert.equal(runtime.live.size,0);assert.equal(runtime.store.state.sessions.length,0);
+});
+
+test("state reads the current session list without waiting for discovery", async t=>{
+  const {api}=await import("./api.ts");
+  const state={sessions:[{id:"known-session"}]};
+  const discover=t.mock.fn(async()=>{throw new Error("discovery unavailable");});
+  const runtime={store:{state},discover} as unknown as import("./runtime.ts").Runtime;
+  const req=new IncomingMessage(new Socket());req.method="GET";
+  const res=new ServerResponse(req),end=t.mock.method(res,"end");
+  await api(runtime,req,res,new URL("http://127.0.0.1/api/state"));
+  assert.equal(res.statusCode,200);
+  assert.deepEqual(JSON.parse(end.mock.calls[0].arguments[0] as string),state);
+  assert.equal(discover.mock.callCount(),0);
 });
 
 test("native sessions: startup discovery, watched changes, shared names and deletion", {timeout:45000}, async t=>{

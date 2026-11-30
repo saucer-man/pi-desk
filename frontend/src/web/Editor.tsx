@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { createEditor, DecoratorNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalEditor, type NodeKey, type SerializedLexicalNode } from "lexical";
+import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalEditor, type NodeKey, type SerializedLexicalNode } from "lexical";
 import { registerPlainText } from "@lexical/plain-text";
 import { registerHistory, createEmptyHistoryState } from "@lexical/history";
 import { observeComposition } from "./dsh/keyboard-composition";
-import { FileCode2, FolderOpen, LoaderCircle, X } from "./icons";
+import { FileCode2, FolderOpen, LoaderCircle, TerminalSquare, X } from "./icons";
+import type { SlashCommandInfo } from "../../../src/types";
 import { api } from "./store";
 import { resolveLink } from "./lib/links";
 import css from "./ui.module.css";
@@ -26,8 +27,52 @@ class FileReference extends DecoratorNode<ReactNode> {
   decorate(editor:LexicalEditor){return <><button type="button" className={css.fileReferenceName} title={this.__path} aria-label={`预览文件：${this.__path}`} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path}</span></button><button type="button" className={css.fileReferenceRemove} aria-label={`移除文件引用：${this.__path}`} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button></>;}
 }
 
-function $draftParagraph(text:string){
+export type CommandOption = SlashCommandInfo & { label?: string; type: string };
+
+class CommandToken extends DecoratorNode<ReactNode> {
+  constructor(private name = "", key?: NodeKey) { super(key); }
+  static getType() { return "slash-command"; }
+  static clone(node: CommandToken) { return new CommandToken(node.name, node.__key); }
+  static importJSON(node: SerializedLexicalNode & Record<string, unknown>) {
+    if (typeof node.name !== "string") throw Error("无效的指令");
+    return new CommandToken(node.name);
+  }
+  exportJSON() { return { ...super.exportJSON(), name: this.name }; }
+  getTextContent() { return "/" + this.name; }
+  isInline() { return true; }
+  createDOM() {
+    const element = document.createElement("span");
+    element.className = `${css.fileReference} ${css.commandToken}`;
+    element.contentEditable = "false";
+    return element;
+  }
+  updateDOM() { return false; }
+  decorate(editor: LexicalEditor) {
+    const command = this.getTextContent();
+    return <><TerminalSquare size={14}/><code>{command}</code><button type="button" className={css.fileReferenceRemove} aria-label={`移除指令 ${command}`} disabled={!editor.isEditable()} onMouseDown={event=>event.preventDefault()} onClick={()=>{
+      if (!editor.isEditable()) return;
+      editor.update(()=>{
+        const node = $getNodeByKey(this.getKey()), after = node?.getNextSibling();
+        if ($isTextNode(after) && after.getTextContent().startsWith(" ")) after.spliceText(0, 1, "");
+        node?.remove();
+      });
+      editor.focus();
+    }}><X size={12}/></button></>;
+  }
+}
+
+function leadingCommand(text: string, commands: readonly CommandOption[]) {
+  const name = /^\/([^\s/\\]+)(?= |$)/.exec(text)?.[1];
+  return commands.find(command=>command.name===name);
+}
+
+function $draftParagraph(text:string, commands: readonly CommandOption[]){
   const paragraph=$createParagraphNode();
+  const command = leadingCommand(text, commands);
+  if (command) {
+    paragraph.append(new CommandToken(command.name));
+    text = text.slice(command.name.length + 1);
+  }
   text.split("\n").forEach((line,index)=>{
     if(index)paragraph.append($createLineBreakNode());
     let offset=0;
@@ -42,34 +87,58 @@ function $draftParagraph(text:string){
   return paragraph;
 }
 
-type Mention={key:string;start:number;end:number;query:string};
-export function Editor({value,onChange,onSend,onFiles,onError,workspaceId,fileRequest=0,disabled=false,placeholder}:{value:string;onChange:(text:string)=>void;onSend:()=>void;onFiles:(files:File[])=>Promise<string[]>;onError:(error:unknown)=>void;workspaceId?:string;fileRequest?:number;disabled?:boolean;placeholder:string}) {
+type Mention={key:string;start:number;end:number;query:string;trigger:"@"|"/"};
+const mentionKey=(mention?: Mention)=>mention?`${mention.trigger}:${mention.key}:${mention.start}:${mention.end}:${mention.query}`:"";
+export function Editor({value,onChange,onSend,onFiles,onError,commands,workspaceId,fileRequest=0,disabled=false,placeholder}:{value:string;onChange:(text:string)=>void;onSend:()=>void;onFiles:(files:File[])=>Promise<string[]>;onError:(error:unknown)=>void;commands:readonly CommandOption[];workspaceId?:string;fileRequest?:number;disabled?:boolean;placeholder:string}) {
   const root=useRef<HTMLDivElement>(null),list=useRef<HTMLDivElement>(null);const change=useRef(onChange);change.current=onChange;const send=useRef(onSend);send.current=onSend;
-  const handlers=useRef({onFiles,onError,workspaceId,disabled});handlers.current={onFiles,onError,workspaceId,disabled};
-  const [decorators,setDecorators]=useState<Record<string,ReactNode>>({}),[mention,setMention]=useState<Mention>(),[matches,setMatches]=useState<string[]>([]),[selected,setSelected]=useState(0),[loading,setLoading]=useState(false),[error,setError]=useState("");
+  const handlers=useRef({onFiles,onError,workspaceId,disabled,commands});handlers.current={onFiles,onError,workspaceId,disabled,commands};
+  const [decorators,setDecorators]=useState<Record<string,ReactNode>>({}),[mention,setMention]=useState<Mention>(),[paths,setPaths]=useState<string[]>([]),[selected,setSelected]=useState(0),[fileLoading,setFileLoading]=useState(false),[fileError,setFileError]=useState("");
   const id=useId(),dismissed=useRef(""),requested=useRef(fileRequest);
-  const editor=useRef<ReturnType<typeof createEditor>>();if(!editor.current)editor.current=createEditor({namespace:"pi-desk-dsh",nodes:[FileReference],onError:error=>{throw error;}});
-  const open=Boolean(mention&&workspaceId&&!disabled),signature=mention?`${mention.key}:${mention.start}:${mention.end}:${mention.query}`:"";
-  const close=()=>{dismissed.current=signature;setMention(undefined);};
-  const choose=(path:string)=>{
+  const editor=useRef<ReturnType<typeof createEditor>>();if(!editor.current)editor.current=createEditor({namespace:"pi-desk-dsh",nodes:[FileReference,CommandToken],onError:error=>{throw error;}});
+  const slash = mention?.trigger === "/";
+  const open = Boolean(mention && (slash || workspaceId) && !disabled);
+  const query = mention?.query.toLowerCase() ?? "";
+  const matches = slash
+    ? commands.filter(command=>command.name.toLowerCase().includes(query) || command.label?.includes(query))
+      .map(command=>({ value: command.name, label: command.label, detail: [command.type, command.description].filter(Boolean).join(" · ") }))
+    : paths.map(path=>({ value: path, label: path.split("/").at(-1), detail: path.includes("/")?path.slice(0,path.lastIndexOf("/")):"项目根目录" }));
+  const loading = !slash && fileLoading, error = slash ? "" : fileError;
+  const close=()=>{dismissed.current=mentionKey(mention);setMention(undefined);};
+  const choose=(value:string)=>{
     if(!mention||disabled)return;
     editor.current!.update(()=>{
-      const node=$getNodeByKey(mention.key);if(!$isTextNode(node)||node.getTextContent().slice(mention.start,mention.end)!=="@"+mention.query)return;
-      const selection=node.select(mention.start,mention.end);selection.insertNodes([new FileReference(path),$createTextNode(" ")]);
+      const node=$getNodeByKey(mention.key);
+      if(!$isTextNode(node)||node.getTextContent().slice(mention.start,mention.end)!==mention.trigger+mention.query)return;
+      const suffix = node.getTextContent().slice(mention.end);
+      const end = slash && suffix.startsWith(" ") ? mention.end + 1 : mention.end;
+      node.select(mention.start,end).insertNodes([slash ? new CommandToken(value) : new FileReference(value),$createTextNode(" ")]);
     });
     setMention(undefined);
   };
-  const picker=useRef({open,choose,close,matches,selected,loading,error});picker.current={open,choose,close,matches,selected,loading,error};
+  const picker=useRef({open,slash,choose,close,matches,selected,loading,error});picker.current={open,slash,choose,close,matches,selected,loading,error};
   useEffect(()=>{
     const e=editor.current!;e.setRootElement(root.current);const composition=observeComposition(document),plain=registerPlainText(e),history=registerHistory(e,createEmptyHistoryState(),300),decorated=e.registerDecoratorListener(setDecorators);
+    const format=e.registerNodeTransform(TextNode,node=>{
+      if (node.isComposing() || node !== $getRoot().getFirstDescendant()) return;
+      const text = node.getTextContent(), command = leadingCommand(text, handlers.current.commands);
+      if (command && text[command.name.length + 1] === " ") node.splitText(command.name.length + 1)[0].replace(new CommandToken(command.name));
+    });
     const update=e.registerUpdateListener(({editorState,tags})=>{
       editorState.read(()=>{
         if(!tags.has("external"))change.current($getRoot().getTextContent());
         const selection=$getSelection(),node=$isRangeSelection(selection)&&selection.isCollapsed()?selection.anchor.getNode():undefined;
-        const offset=$isRangeSelection(selection)?selection.anchor.offset:0,match=$isTextNode(node)&&!node.isToken()&&document.activeElement===root.current?node.getTextContent().slice(0,offset).match(/(?:^|\s)@([^@\n]{0,200})$/):null;
-        const next=match?{key:node!.getKey(),start:offset-match[1].length-1,end:offset,query:match[1]}:undefined;
-        const key=next?`${next.key}:${next.start}:${next.end}:${next.query}`:"";
-        if(key!==dismissed.current){dismissed.current="";setMention(current=>current?.key===next?.key&&current?.start===next?.start&&current?.end===next?.end&&current?.query===next?.query?current:next);}
+        let next: Mention | undefined;
+        if ($isTextNode(node) && !node.isToken() && $isRangeSelection(selection) && document.activeElement===root.current) {
+          const text = node.getTextContent(), end = selection.anchor.offset, prefix = text.slice(0,end);
+          const command = node === $getRoot().getFirstDescendant() && (end === text.length || text[end] === " ")
+            ? /^\/([^\s/\\@]{0,200})$/.exec(prefix) : null;
+          const match = command || /(?:^|\s)@([^@\n]{0,200})$/.exec(prefix);
+          if (match) next = { key:node.getKey(), start:end-match[1].length-1, end, query:match[1], trigger:command?"/":"@" };
+        }
+        const key = mentionKey(next);
+        if (key && key===dismissed.current) return;
+        dismissed.current="";
+        setMention(current=>mentionKey(current)===key?current:next);
       });
     });
     const paste=e.registerCommand(PASTE_COMMAND,event=>{
@@ -88,39 +157,71 @@ export function Editor({value,onChange,onSend,onFiles,onError,workspaceId,fileRe
       })().catch(error=>handlers.current.onError(error));return true;
     },COMMAND_PRIORITY_HIGH);
     const enter=e.registerCommand(KEY_ENTER_COMMAND,event=>{
-      if(!event||composition.guards(event)||e.isComposing())return false;
+      if(!event)return false;
+      const guarded=composition.guards(event);
+      if(event.isComposing||e.isComposing())return false;
+      if(guarded){event.preventDefault();return true;}
       event.preventDefault();const p=picker.current;
-      if(p.open&&!event.shiftKey){if(!p.loading&&!p.error&&p.matches[p.selected])p.choose(p.matches[p.selected]);return true;}
+      if(p.open&&!event.shiftKey){
+        const match=p.matches[p.selected];
+        if(!p.loading&&!p.error&&match){p.choose(match.value);return true;}
+        if(!p.slash)return true;
+      }
       if(event.shiftKey||(localStorage.getItem("pi-desk.enter")==="ctrl-enter"&&!event.ctrlKey&&!event.metaKey)){e.update(()=>{const selection=$getSelection();if($isRangeSelection(selection))selection.insertLineBreak();});}else send.current();return true;
     },COMMAND_PRIORITY_HIGH);
     const keys=e.registerCommand(KEY_DOWN_COMMAND,event=>{
       const p=picker.current;if(!p.open||event.isComposing||e.isComposing())return false;
       if(event.key==="Escape"){event.preventDefault();p.close();return true;}
-      if(event.key==="Tab"){if(!event.shiftKey&&!p.loading&&!p.error&&p.matches[p.selected]){event.preventDefault();p.choose(p.matches[p.selected]);return true;}p.close();return false;}
+      if(event.key==="Tab"){const match=p.matches[p.selected];if(!event.shiftKey&&!p.loading&&!p.error&&match){event.preventDefault();p.choose(match.value);return true;}p.close();return false;}
       if(!["ArrowDown","ArrowUp"].includes(event.key))return false;
       event.preventDefault();setSelected(index=>p.matches.length?(index+(event.key==="ArrowDown"?1:-1)+p.matches.length)%p.matches.length:0);return true;
     },COMMAND_PRIORITY_HIGH);
-    return()=>{plain();history();decorated();update();paste();enter();keys();composition.dispose();e.setRootElement(null);};
+    return()=>{plain();history();decorated();format();update();paste();enter();keys();composition.dispose();e.setRootElement(null);};
   },[]);
   useEffect(()=>{const e=editor.current!;e.setEditable(!disabled);setDecorators({...e.getDecorators()});},[disabled]);
-  useEffect(()=>{const e=editor.current!;if(e.getEditorState().read(()=>$getRoot().getTextContent())===value)return;e.update(()=>{$getRoot().clear().append($draftParagraph(value));},{tag:"external",onUpdate:()=>e.dispatchCommand(CLEAR_HISTORY_COMMAND,undefined)});setMention(undefined);},[value]);
+  useEffect(()=>{
+    const e=editor.current!;
+    const same=e.getEditorState().read(()=>$getRoot().getTextContent()===value);
+    if(same){
+      // Session resources can arrive after the saved draft.
+      if(document.activeElement!==root.current && e.getEditorState().read(()=>$isTextNode($getRoot().getFirstDescendant()) && Boolean(leadingCommand(value,commands)))) {
+        e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands));},{tag:"external"});
+      }
+      return;
+    }
+    e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands));},{tag:"external",onUpdate:()=>e.dispatchCommand(CLEAR_HISTORY_COMMAND,undefined)});
+    setMention(undefined);
+  },[value,commands]);
   useEffect(()=>{
     if(requested.current===fileRequest)return;requested.current=fileRequest;
     if(!fileRequest||!workspaceId||disabled)return;
     const frame=requestAnimationFrame(()=>editor.current!.focus(()=>editor.current!.update(()=>{const r=$getRoot();r.selectEnd().insertText((r.getTextContent()&&!/\s$/.test(r.getTextContent())?" ":"")+"@");})));return()=>cancelAnimationFrame(frame);
   },[fileRequest]);
+  const searchFiles = open && !slash;
+  useEffect(()=>{setSelected(0);},[mention?.trigger,mention?.query]);
   useEffect(()=>{
-    setMatches([]);setSelected(0);setError("");if(!open){setLoading(false);return;}
-    setLoading(true);const controller=new AbortController();const timer=setTimeout(()=>{
+    setPaths([]);setFileError("");if(!searchFiles){setFileLoading(false);return;}
+    setFileLoading(true);const controller=new AbortController();const timer=setTimeout(()=>{
       void api<{matches:string[]}>(`/files/${workspaceId}?search=${encodeURIComponent(mention!.query)}`,undefined,"GET",controller.signal).then(result=>{
         const query=mention!.query.toLowerCase(),rank=(path:string)=>{const name=path.split("/").at(-1)!.toLowerCase();return name===query?0:name.startsWith(query)?1:name.includes(query)?2:path.toLowerCase().includes(query)?3:4;};
-        if(!controller.signal.aborted)setMatches(result.matches.map(path=>path.replaceAll("\\","/")).sort((a,b)=>rank(a)-rank(b)||a.localeCompare(b)).slice(0,30));
-      }).catch(error=>{if(!controller.signal.aborted)setError(error.message);}).finally(()=>{if(!controller.signal.aborted)setLoading(false);});
+        if(!controller.signal.aborted)setPaths(result.matches.map(path=>path.replaceAll("\\","/")).sort((a,b)=>rank(a)-rank(b)||a.localeCompare(b)).slice(0,30));
+      }).catch(error=>{if(!controller.signal.aborted)setFileError(error.message);}).finally(()=>{if(!controller.signal.aborted)setFileLoading(false);});
     },150);return()=>{clearTimeout(timer);controller.abort();};
-  },[open,workspaceId,mention?.query]);
+  },[searchFiles,workspaceId,mention?.query]);
   useEffect(()=>{list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({block:"nearest"});},[selected]);
   return <div className={css.editorWrap} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node))close();}}>
-    {open&&<section className={css.filePicker} aria-label="引用项目文件"><header><FolderOpen size={14}/><span>项目文件</span><small>输入名称或路径</small></header><div className={css.filePickerList} ref={list} role="listbox" id={id} aria-label="项目文件搜索结果" aria-busy={loading}>{!loading&&!error&&matches.map((path,index)=><button type="button" role="option" id={`${id}-${index}`} aria-selected={selected===index} key={path} title={path} onMouseDown={event=>event.preventDefault()} onPointerMove={()=>setSelected(index)} onClick={()=>choose(path)}><FileCode2 size={18}/><span><strong>{path.split("/").at(-1)}</strong><small>{path.includes("/")?path.slice(0,path.lastIndexOf("/")):"项目根目录"}</small></span>{selected===index&&<kbd>↵</kbd>}</button>)}{(loading||error||!matches.length)&&<p role={error?"alert":"status"}>{loading?<><LoaderCircle size={14}/>正在搜索文件…</>:error?`无法搜索：${error}`:"未找到匹配文件，试试文件名或路径。"}</p>}</div><footer><span>↑ ↓ 选择 · Enter 插入</span><span>Esc 关闭</span></footer></section>}
+    {open&&<section className={css.filePicker} aria-label={slash?"调用指令":"引用项目文件"}>
+      <header>{slash?<TerminalSquare size={14}/>:<FolderOpen size={14}/>}<span>{slash?"可用指令":"项目文件"}</span><small>{slash?"输入指令名称":"输入名称或路径"}</small></header>
+      <div className={css.filePickerList} ref={list} role="listbox" id={id} aria-label={slash?"指令搜索结果":"项目文件搜索结果"} aria-busy={loading}>
+        {!loading&&!error&&matches.map((match,index)=><button type="button" role="option" id={`${id}-${index}`} aria-selected={selected===index} key={match.value} title={slash?"/"+match.value:match.value} onMouseDown={event=>event.preventDefault()} onPointerMove={()=>setSelected(index)} onClick={()=>choose(match.value)}>
+          {slash?<TerminalSquare size={18}/>:<FileCode2 size={18}/>}<span>
+            <strong>{match.label}{slash&&<code className={css.commandName}>{(match.label?" ":"")+"/"+match.value}</code>}</strong><small>{match.detail}</small>
+          </span>{selected===index&&<kbd>↵</kbd>}
+        </button>)}
+        {(loading||error||!matches.length)&&<p role={error?"alert":"status"}>{loading?<><LoaderCircle size={14}/>正在搜索文件…</>:error?`无法搜索：${error}`:slash?"没有匹配的指令":"未找到匹配文件，试试文件名或路径。"}</p>}
+      </div>
+      <footer><span>↑ ↓ 选择 · Enter 插入</span><span>Esc 关闭</span></footer>
+    </section>}
     <div ref={root} className={css.editor} role="textbox" aria-label="任务输入" aria-multiline="true" aria-disabled={disabled} aria-autocomplete="list" aria-controls={open?id:undefined} aria-expanded={open} aria-activedescendant={open&&!loading&&matches[selected]?`${id}-${selected}`:undefined} contentEditable={!disabled} suppressContentEditableWarning/>
     {!value&&<div className={css.placeholder} aria-hidden="true">{placeholder}</div>}
     {Object.entries(decorators).map(([key,node])=>{const element=editor.current!.getElementByKey(key);return element?createPortal(node,element,key):null;})}

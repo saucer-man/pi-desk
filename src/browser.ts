@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import type { BrowserContext, Page } from "playwright-core";
 import type { Runtime } from "./runtime.ts";
-import type { SessionRecord } from "./types.ts";
+import type { BrowserCapture, SessionRecord } from "./types.ts";
 import { deskDir } from "./storage.ts";
 
 export async function openExternal(value:string) {
@@ -38,7 +38,7 @@ export class BrowserHost {
     if(input.action==="stop"){if(owner)throw new Error("整个浏览器只能由用户关闭");await this.close();return {closed:true};}
     if(input.action==="open"){const url=this.url(input.url);const page=await(await this.start()).newPage();const id=this.track(page,owner);if(url!=="about:blank")await page.goto(url,{waitUntil:"domcontentloaded",timeout:20000});Object.assign(this.pages.get(id)!,{requestedUrl:url,openedUrl:page.url()});return {id,url:page.url()};}
     const page=this.page(input.id,owner);const url=page.url();if(url!=="about:blank")this.url(url);
-    if(["view","pointer","keyboard","scroll"].includes(input.action)){
+    if(["view","pointer","keyboard","scroll","pick"].includes(input.action)){
       if(owner)throw new Error("此操作仅供浏览器面板使用");
       if(input.action==="view"){
         const {width,height}=input;if(typeof width!=="number"||typeof height!=="number"||!Number.isInteger(width)||!Number.isInteger(height)||width<240||width>2560||height<160||height>1600)throw new Error("浏览器视口尺寸无效");
@@ -50,6 +50,7 @@ export class BrowserHost {
         else {if(!input.key||input.key.length>80)throw new Error("按键无效");await page.keyboard.press(input.key);}
       }else{
         if(!Number.isFinite(input.x)||!Number.isFinite(input.y)||Math.abs(input.x!)>10000||Math.abs(input.y!)>10000)throw new Error("浏览器坐标无效");
+        if(input.action==="pick")return this.capture(page,input);
         if(input.action==="pointer")await page.mouse.click(input.x!,input.y!);else await page.mouse.wheel(input.x!,input.y!);
       }
       return {url:page.url()};
@@ -67,6 +68,36 @@ export class BrowserHost {
     else if(input.action==="close"){await page.close();return {closed:true};}
     else throw new Error("未知浏览器操作");
     return {url:page.url(),title:await page.title().catch(()=>"")};
+  }
+  private async capture(page: Page, input: BrowserCommand): Promise<BrowserCapture> {
+    const { x, y, url, width, height } = input;
+    const viewport = page.viewportSize();
+    if (!viewport || viewport.width !== width || viewport.height !== height || page.url() !== url) throw new Error("页面已变化，请重新点选");
+    const picked = await page.evaluate(({ x, y, url, width, height }) => {
+      if (location.href !== url) return;
+      const hit = document.elementFromPoint(x, y);
+      const target = hit?.closest("button, a[href], [role=button]") ?? hit;
+      if (!target || target === document.body || target === document.documentElement) return;
+      const parts: string[] = [];
+      for (let node: Element | null = target; node; node = node.parentElement) {
+        const id = node.id && `#${CSS.escape(node.id)}`;
+        if (id && document.querySelectorAll(id).length === 1) { parts.unshift(id); break; }
+        let index = 1;
+        for (let prev = node.previousElementSibling; prev; prev = prev.previousElementSibling) {
+          if (prev.localName === node.localName && prev.namespaceURI === node.namespaceURI) index++;
+        }
+        parts.unshift(`${CSS.escape(node.localName)}:nth-of-type(${index})`);
+      }
+      const rect = target.getBoundingClientRect();
+      const left = Math.max(0, Math.floor(rect.left)), top = Math.max(0, Math.floor(rect.top));
+      const right = Math.min(width, Math.ceil(rect.right)), bottom = Math.min(height, Math.ceil(rect.bottom));
+      if (right <= left || bottom <= top) return;
+      return { selector: parts.join(" > "), clip: { x: left, y: top, width: right - left, height: bottom - top } };
+    }, { x: x!, y: y!, url, width: viewport.width, height: viewport.height });
+    if (!picked || !url) throw new Error("请点选网页中的可见元素");
+    const image = await page.screenshot({ clip: picked.clip, type: "jpeg", quality: 75, scale: "css", timeout: 10000 });
+    if (page.url() !== url) throw new Error("页面已变化，请重新点选");
+    return { url, selector: picked.selector, image: image.toString("base64") };
   }
   async close(){const context=this.context||await this.starting?.catch(()=>undefined);await context?.close();this.pages.clear();}
 }

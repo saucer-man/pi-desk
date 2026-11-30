@@ -16,9 +16,11 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const temp=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-composer-"))),project=join(temp,"project"),agent=join(temp,"agent");
   await mkdir(join(project,"src"),{recursive:true});await mkdir(join(project,"docs"));await mkdir(agent);
   for(const path of ["src/app.tsx","docs/app.tsx","docs/设计 (草稿) [v1].md"])await writeFile(join(project,path),"fixture content");
+  await writeFile(join(project,"AGENTS.md"),"Project instructions fixture");
   const answers:string[]=[],requests:any[]=[];
   let releaseSwitch!:()=>void,startedSwitch!:()=>void;const switchGate=new Promise<void>(resolve=>releaseSwitch=resolve),switchStarted=new Promise<void>(resolve=>startedSwitch=resolve);t.after(()=>releaseSwitch());
   let releaseFork!:()=>void;const forkGate=new Promise<void>(resolve=>releaseFork=resolve);t.after(()=>releaseFork());
+  let releaseChild!:()=>void;const childGate=new Promise<void>(resolve=>releaseChild=resolve);t.after(()=>releaseChild());
   const model=createServer(async(req,res)=>{
     if(req.url==="/mcp"&&req.method!=="POST"){res.writeHead(405).end();return;}
     let body="";for await(const chunk of req)body+=chunk;const request=JSON.parse(body);
@@ -31,6 +33,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
     }
     const last=request.messages.at(-1);requests.push(request);
     if(last.role!=="tool"&&JSON.stringify(last).includes("live-switch")){startedSwitch();await switchGate;}
+    if(last.role!=="tool"&&JSON.stringify(last).includes("question-delegate-child"))await childGate;
     res.writeHead(200,{"Content-Type":"text/event-stream"});
     if(last.role!=="tool"&&JSON.stringify(last).includes("live-fork")){
       res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",choices:[{index:0,delta:{role:"assistant",content:"fork-streaming-fixture"},finish_reason:null}]})}\n\n`);
@@ -47,6 +50,12 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await writeFile(join(agent,"models.json"),JSON.stringify({providers:{mock:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as {port:number}).port}/v1`,apiKey:"fixture",models:[{id:"mock",reasoning:true,contextWindow:100000,maxTokens:1000},{id:"plain",reasoning:false},{id:"limited",reasoning:true,thinkingLevelMap:{high:null,xhigh:"high"}}]}}}));
   await writeFile(join(agent,"settings.json"),JSON.stringify({defaultProvider:"mock",defaultModel:"mock"}));
   await mkdir(join(project,".pi"));await writeFile(join(project,".pi","settings.json"),JSON.stringify({defaultThinkingLevel:"minimal"}));
+  await mkdir(join(project,".pi","skills","slash-skill"),{recursive:true});
+  await mkdir(join(project,".pi","prompts"));
+  await mkdir(join(project,".pi","extensions"));
+  await writeFile(join(project,".pi","skills","slash-skill","SKILL.md"),"---\nname: slash-skill\ndescription: Skill fixture\n---\nSkill body.");
+  await writeFile(join(project,".pi","prompts","slash-template.md"),"Template fixture.");
+  await writeFile(join(project,".pi","extensions","slash-extension.ts"),`export default pi => { pi.registerCommand("slash-extension", { description: "Extension fixture", handler() {} }); pi.on("before_agent_start", (event, ctx) => { if (event.prompt === "question-delegate-child") ctx.ui.setWorkingMessage("正在检查子任务"); }); };`);
   const child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open"],{windowsHide:true,env:{...process.env,PI_DESK_SESSION_TIMING:"1",PI_DESK_DIR:join(temp,"desk"),PI_CODING_AGENT_DIR:agent,PI_CODING_AGENT_SESSION_DIR:join(agent,"sessions")},stdio:["ignore","pipe","pipe"]});
   let stderr="";child.stderr.setEncoding("utf8").on("data",chunk=>stderr+=chunk);
   const timings=()=>stderr.split(/\r?\n/).filter(line=>line.startsWith("[session-timing] ")&&line.endsWith("}")).map(line=>JSON.parse(line.slice(17)));
@@ -64,7 +73,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const request=async(path:string,data?:unknown,method=data?"POST":"GET")=>{const response=await authenticatedFetch(url+"/api"+path,{method,headers:data?{"Content-Type":"application/json"}:undefined,body:data?JSON.stringify(data):undefined});const body=await response.json();assert.ok(response.ok,JSON.stringify(body));return body;};
   const workspace=await request("/workspaces",{path:project});
   const browser=await chromium.launch({executablePath,headless:true});t.after(()=>browser.close());
-  const page=await browser.newPage({viewport:{width:1280,height:900}}),errors:string[]=[];page.setDefaultTimeout(8000);page.on("pageerror",error=>errors.push(error.message));
+  const context=await browser.newContext({viewport:{width:1280,height:900}});
+  const page=await context.newPage(),errors:string[]=[];page.setDefaultTimeout(8000);page.on("pageerror",error=>errors.push(error.message));
   let releaseCatalog!:()=>void;const catalogGate=new Promise<void>(resolve=>releaseCatalog=resolve);t.after(()=>releaseCatalog());
   await page.route("**/api/models{,?*}",async route=>{await catalogGate;await route.continue().catch(()=>{});});
   await page.goto(launchUrl);
@@ -76,7 +86,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   let failCatalog=true;await page.route("**/api/models{,?*}",async route=>{if(failCatalog)await route.fulfill({status:503,json:{error:"catalog unavailable fixture"}});else await route.continue();});
   await page.reload();await page.getByRole("button",{name:"选择模型",exact:true}).click();const failedThinking=page.getByRole("menuitem",{name:"推理等级",exact:true});await page.waitForFunction(()=>document.querySelector('[aria-label="推理等级"]')?.textContent?.includes("加载失败"));assert.equal(await failedThinking.isDisabled(),false);await failedThinking.click();
   failCatalog=false;await page.getByRole("menuitem",{name:"重新加载模型",exact:true}).click();await page.unroute("**/api/models{,?*}");
-  await mkdir(join(project,".pi","extensions"));const shutdownHook=join(project,".pi","extensions","shutdown.ts");await writeFile(shutdownHook,'export default function(pi){pi.on("session_shutdown",()=>new Promise(()=>{}));}');
+  const shutdownHook=join(project,".pi","extensions","shutdown.ts");await writeFile(shutdownHook,'export default function(pi){pi.on("session_shutdown",()=>new Promise(()=>{}));}');
   const emptyLoaded=page.waitForResponse(r=>r.request().method()==="GET"&&/\/api\/sessions\/[^/?]+$/.test(r.url())&&r.status()===200);
   await page.getByRole("button",{name:"新建任务",exact:true}).click();await emptyLoaded;await page.getByRole("button",{name:"更多操作：新会话",exact:true}).focus();await page.keyboard.press("Enter");await page.getByRole("menuitem",{name:"删除会话",exact:true}).click();
   const deletion=page.getByRole("dialog",{name:"删除会话",exact:true});await deletion.getByRole("button",{name:"确认删除",exact:true}).click();await deletion.waitFor({state:"detached",timeout:8000});assert.equal((await request("/state")).sessions.length,0);await unlink(shutdownHook);
@@ -90,11 +100,98 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await chooseModel("limited");await openThinking();assert.equal(await page.getByRole("menuitemradio",{name:"High",exact:true}).count(),0);await page.getByRole("menuitemradio",{name:"XHigh",exact:true}).waitFor();await page.keyboard.press("Escape");await page.keyboard.press("Escape");
   await chooseModel("mock");await openThinking();assert.equal(await page.getByRole("menuitemradio",{name:"High",exact:true}).getAttribute("aria-checked"),"true");await page.screenshot({path:join(temp,"new-session-reasoning.png")});await page.keyboard.press("Escape");await page.keyboard.press("Escape");
   assert.equal((await request("/state")).sessions.length,0);
+  const rolePicker=page.getByRole("button",{name:"选择角色",exact:true});
+  const modePicker=page.getByRole("button",{name:"运行模式",exact:true});
+  const manageRoles=async()=>{
+    await page.getByRole("button",{name:"设置",exact:true}).click();
+    const settings=page.getByRole("dialog",{name:"设置",exact:true});
+    await settings.getByRole("navigation",{name:"设置",exact:true}).getByRole("button",{name:"角色",exact:true}).click();
+    return settings;
+  };
+  const roleName="代码审查",initialRolePrompt="Conversation role fixture",updatedRolePrompt="Updated conversation role fixture";
+  await rolePicker.click();
+  const defaultRole=page.getByRole("menuitemradio",{name:"默认角色",exact:true});
+  assert.equal(await page.getByRole("menuitemradio",{name:"渗透测试",exact:true}).count(),1);
+  assert.equal(await defaultRole.getAttribute("aria-checked"),"true");
+  assert.equal(await page.getByRole("menuitem",{name:"管理角色",exact:true}).count(),0);
+  await page.keyboard.press("Escape");
+  const roleSettings=await manageRoles();
+  const settingsNav=roleSettings.getByRole("navigation",{name:"设置",exact:true});
+  await settingsNav.getByRole("button",{name:"agent设置",exact:true}).click();
+  await roleSettings.getByText("未发现可用的角色。",{exact:true}).waitFor();
+  assert.equal(await roleSettings.getByText(/^(worker|scout|reviewer)\.md$/).count(),0);
+  await settingsNav.getByRole("button",{name:"角色",exact:true}).click();
+  const defaultRoleDetails=roleSettings.getByLabel("默认角色",{exact:true});
+  await defaultRoleDetails.click();
+  const defaultPrompt=roleSettings.getByRole("textbox",{name:"角色提示词",exact:true});
+  await defaultPrompt.waitFor();
+  const originalDefaultPrompt=await defaultPrompt.inputValue(),customDefaultPrompt="Edited default preamble fixture";
+  assert.match(originalDefaultPrompt,/^You are a coding assistant running inside pi/);
+  assert.equal(await defaultPrompt.isEditable(),true);
+  const restoreDefault=roleSettings.getByRole("button",{name:"恢复默认",exact:true});
+  assert.equal(await restoreDefault.isDisabled(),true);
+  const promptClasses=await defaultPrompt.getAttribute("class");
+  await defaultPrompt.fill(customDefaultPrompt);
+  await roleSettings.getByRole("button",{name:"保存修改",exact:true}).click();
+  await roleSettings.getByText("已保存角色",{exact:true}).waitFor();
+  assert.ok((await request("/state")).preferences.roles.some((role:any)=>role.id==="default"&&role.prompt===customDefaultPrompt));
+  await defaultRoleDetails.click();
+  await roleSettings.getByRole("button",{name:"新建角色",exact:true}).click();
+  const createRole=roleSettings.getByRole("region",{name:"新建角色",exact:true});
+  await createRole.getByLabel("角色名称").fill(roleName);
+  await createRole.getByLabel("角色提示词").fill(initialRolePrompt);
+  await createRole.getByRole("button",{name:"创建角色",exact:true}).click();
+  const roleDetails=roleSettings.getByLabel(`展开角色 ${roleName}`,{exact:true});
+  await roleDetails.waitFor();
+  await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
+  await page.setViewportSize({width:375,height:812});
+  assert.ok((await rolePicker.boundingBox())!.x>(await modePicker.boundingBox())!.x);
+  await rolePicker.click();await page.getByRole("menuitemradio",{name:roleName,exact:true}).click();
+  assert.match(await rolePicker.innerText(),new RegExp(roleName));
+  await page.setViewportSize({width:1280,height:900});
+  const commandPicker=page.getByRole("listbox",{name:"指令搜索结果"});
+  await editor.press("/");
+  await commandPicker.waitFor();
+  await commandPicker.getByRole("option",{name:/设置目标/}).waitFor();
+  await editor.press("Escape");assert.equal(await commandPicker.count(),0);assert.equal((await editor.innerText()).trim(),"/");
   const invalid=await authenticatedFetch(url+"/api/sessions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({workspaceId:workspace.id,mode:"minimal",model:"mock/plain",thinking:"high"})});assert.equal(invalid.status,400);assert.equal((await request("/state")).sessions.length,0);
   await editor.fill("new-session-fixture");const created=page.waitForResponse(response=>response.url().endsWith("/api/sessions")&&response.request().method()==="POST");await page.getByRole("button",{name:"发送任务",exact:true}).click();const session=await(await created).json();
   await page.getByRole("button",{name:"停止运行及所有子任务",exact:true}).waitFor({state:"detached"});await page.getByText("回答已收到",{exact:true}).waitFor();
   assert.equal(session.thinking,"high");assert.equal((await request(`/sessions/${session.id}`)).thinking,"high");assert.equal(requests[0].reasoning_effort,"high");
+  const modelPrompt=(index:number)=>JSON.stringify(requests[index].messages.filter((message:any)=>["system","developer"].includes(message.role)));
+  const initialSystem=requests[0].messages.find((message:any)=>["system","developer"].includes(message.role)).content;
+  assert.ok(initialSystem.startsWith(initialRolePrompt+"\n\n<tools>"));
+  for(const section of ["<rules>","<docs>","<project_context>","Project instructions fixture","<skills>","<cwd>"])assert.ok(initialSystem.includes(section),section);
+  assert.doesNotMatch(initialSystem,/<addendum>|You are a coding assistant running inside pi/);
+  assert.ok((await request(`/sessions/${session.id}`)).systemPrompt.startsWith(initialRolePrompt+"\n\n<tools>"));
   await page.reload();await editor.waitFor();await page.waitForFunction(()=>document.querySelector('[aria-label="选择模型"]')?.textContent?.includes("High"));
+  assert.match(await rolePicker.innerText(),new RegExp(roleName));
+  await manageRoles();await roleDetails.click();
+  const editRole=roleSettings.getByRole("form",{name:`编辑角色 ${roleName}`,exact:true});
+  assert.equal(await editRole.getByLabel("角色提示词").getAttribute("class"),promptClasses);
+  await editRole.getByLabel("角色提示词").fill(updatedRolePrompt);
+  await defaultRoleDetails.click();
+  const discardRole=page.getByRole("dialog",{name:"放弃未保存的修改？",exact:true});
+  await discardRole.getByRole("button",{name:"继续编辑",exact:true}).click();
+  assert.equal(await editRole.getByLabel("角色提示词").inputValue(),updatedRolePrompt);
+  await editRole.getByRole("button",{name:"保存修改",exact:true}).click();
+  await roleDetails.getByText(updatedRolePrompt,{exact:true}).waitFor();
+  await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
+  await rolePicker.click();await defaultRole.click();
+  await page.waitForFunction(()=>document.querySelector('[aria-label="选择角色"]')?.textContent?.includes("默认"));
+  assert.ok((await request(`/sessions/${session.id}`)).systemPrompt.startsWith(customDefaultPrompt));
+  await request(`/sessions/${session.id}/prompt?wait=1`,{text:"Check the edited default role"});
+  assert.ok(modelPrompt(requests.length-1).includes(customDefaultPrompt));
+  await manageRoles();await defaultRoleDetails.click();
+  assert.equal(await defaultPrompt.inputValue(),customDefaultPrompt);
+  await restoreDefault.click();
+  await roleSettings.getByText("已恢复默认提示词",{exact:true}).waitFor();
+  assert.equal(await defaultPrompt.inputValue(),originalDefaultPrompt);
+  assert.ok(!(await request("/state")).preferences.roles.some((role:any)=>role.id==="default"));
+  await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
+  assert.match((await request(`/sessions/${session.id}`)).systemPrompt,/^You are a coding assistant running inside pi/);
+  await rolePicker.click();await page.getByRole("menuitemradio",{name:roleName,exact:true}).click();
+  await page.waitForFunction(name=>document.querySelector('[aria-label="选择角色"]')?.textContent?.includes(name),roleName);
   // Configuration changes must reach the composer without sending a message.
   await page.getByRole("button",{name:"选择模型",exact:true}).click();await page.getByRole("menuitem",{name:/^推理等级/}).click();
   await page.getByRole("menuitemradio",{name:"Low",exact:true}).click();
@@ -120,6 +217,9 @@ test("composer: project file search, references, file paste, reasoning sync and 
   // Hold an actual provider request while selecting settings for its automatic tool continuation.
   await request(`/sessions/${session.id}`,{thinking:"high"},"PATCH");const beforeSwitch=requests.length;
   await request(`/sessions/${session.id}/prompt`,{text:"live-switch"});await switchStarted;
+  assert.equal(await rolePicker.isDisabled(),true);
+  assert.match(modelPrompt(beforeSwitch),/Updated conversation role fixture/);
+  await request(`/roles/${session.roleId}`,{name:roleName,prompt:"Next-turn role fixture"},"PATCH");
   await chooseModel("limited");await page.waitForFunction(()=>document.querySelector('[aria-label="选择模型"]')?.textContent?.includes("limited"));
   await openThinking();await page.getByRole("menuitemradio",{name:"Low",exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('[aria-label="选择模型"]')?.textContent?.includes("Low"));
@@ -127,11 +227,14 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const modeChange=await authenticatedFetch(url+`/api/sessions/${session.id}`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:session.mode==="standard"?"minimal":"standard"})});assert.equal(modeChange.status,400);
   releaseSwitch();await page.getByRole("button",{name:"停止运行及所有子任务",exact:true}).waitFor({state:"detached"});
   assert.equal(requests[beforeSwitch+1].model,"limited");assert.equal(requests[beforeSwitch+1].reasoning_effort,"low");assert.equal(requests[beforeSwitch].reasoning_effort,"high");
+  assert.match(modelPrompt(beforeSwitch+1),/Updated conversation role fixture/);
+  assert.doesNotMatch(modelPrompt(beforeSwitch+1),/Next-turn role fixture/);
   await request(`/sessions/${session.id}`,{model:"mock/mock",thinking:"low"},"PATCH");
   // Fork persisted messages during a real stream; selecting a fork must leave the parent running.
   const parent=await request(`/sessions/${session.id}`),reply=parent.messages.find((m:any)=>m.role==="assistant"),user=parent.messages.find((m:any)=>m.role==="user");
   await request(`/sessions/${session.id}/prompt`,{text:"live-fork"});
   const streamingReply=page.locator("article").filter({hasText:"fork-streaming-fixture"});await streamingReply.waitFor();
+  assert.match(modelPrompt(requests.length-1),/Next-turn role fixture/);
   assert.equal(await streamingReply.getByRole("toolbar").count(),0,"unfinished replies have no fork action");
   assert.equal((await request(`/sessions/${session.id}`)).messages.at(-1).entryId,undefined);
   const invalidFork=await authenticatedFetch(url+`/api/sessions/${session.id}/fork`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({entryId:"unsaved-entry"})});assert.equal(invalidFork.status,400);
@@ -159,6 +262,14 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.equal(completed.record.status,"idle");assert.ok(JSON.stringify(completed.messages.at(-1).content).includes("fork-streaming-fixture回答已收到"),"the parent completes after switching to a fork");
   for(const branch of branchFiles)assert.equal(await readFile(branch.path,"utf8"),branch.text,"later parent output never enters existing forks");
   await page.getByTitle(parent.record.title,{exact:true}).click();await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
+  await manageRoles();await roleSettings.getByRole("button",{name:`删除角色 ${roleName}`,exact:true}).click();
+  await page.getByRole("dialog",{name:"删除角色",exact:true}).getByRole("button",{name:"确认删除",exact:true}).click();
+  await roleDetails.waitFor({state:"detached"});
+  await defaultRoleDetails.waitFor();
+  await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
+  assert.match(await rolePicker.innerText(),/默认/);
+  const afterRoleDeletion=await request(`/sessions/${session.id}`);
+  assert.equal(afterRoleDeletion.record.roleId,undefined);assert.doesNotMatch(afterRoleDeletion.systemPrompt,/role fixture/i);
   // Windows native file drops retain their absolute paths; blob-only pastes get a real cached path.
   const nativePath=join(project,"docs","设计 (草稿) [v1].md").replaceAll("\\","/");
   await page.route("**/api/files/*/attach",async route=>{if(route.request().postDataJSON().clipboard)await route.fulfill({json:{paths:[nativePath]}});else await route.continue();});
@@ -223,10 +334,32 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const interactive=await request("/sessions",{workspaceId:workspace.id,mode:"standard"});
   await request(`/sessions/${interactive.id}`,{title:"Question fixture"},"PATCH");await page.reload();
   const loaded=page.waitForResponse(response=>response.url().endsWith(`/sessions/${interactive.id}/composer`));await page.getByRole("region",{name:"工作区会话"}).getByRole("button",{name:/^Question fixture/}).click();await loaded;
+  await editor.press("/");
+  const goal=commandPicker.getByRole("option",{name:/设置目标/});
+  await goal.waitFor();
+  for (const command of ["/slash-template","/skill:slash-skill","/slash-extension"]) await commandPicker.getByRole("option",{name:new RegExp(command)}).waitFor();
+  await editor.pressSequentially("go");
+  await editor.press("Tab");
+  const removeGoal=editor.getByRole("button",{name:"移除指令 /goal"});
+  await removeGoal.waitFor();
+  assert.equal(await commandPicker.count(),0);
+  await editor.pressSequentially("fixture objective");
+  await page.waitForFunction(()=>document.querySelector('[aria-label="任务输入"]')?.textContent?.includes("fixture objective"));
+  await removeGoal.click();assert.equal((await editor.innerText()).trim(),"fixture objective");
+  await editor.fill("/goal keep this");
+  await removeGoal.waitFor();
+  await page.waitForFunction(()=>document.querySelector('[aria-label="任务输入"]')?.textContent?.endsWith("keep this"));
+  await editor.fill("/usr/bin");assert.equal(await commandPicker.count(),0);
+  await editor.fill("Inspect /goal");assert.equal(await commandPicker.count(),0);
   const card=page.getByRole("form",{name:"助手提问"}),answer=page.getByRole("textbox",{name:"提问回答"});
   const toolRows=page.getByRole("tabpanel",{name:"对话",exact:true}).locator("details").filter({has:page.locator(":scope > summary > code",{hasText:"request_user_input"})});
   for(const scenario of ["choice","text","cancel","stop","delegate"]){
-    await editor.fill(`question-${scenario}`);await page.getByRole("button",{name:"发送任务",exact:true}).click();await card.waitFor();
+    await editor.fill(`question-${scenario}`);await page.getByRole("button",{name:"发送任务",exact:true}).click();
+    if(scenario==="delegate"){
+      await page.getByRole("button",{name:/查看子任务：.*正在检查子任务/}).first().waitFor();
+      releaseChild();
+    }
+    await card.waitFor();
     if(scenario==="choice"){
       await page.screenshot({path:join(temp,"question-desktop.png")});await page.setViewportSize({width:375,height:812});
       const bounds=await card.boundingBox();assert.ok(bounds&&bounds.x>=0&&bounds.x+bounds.width<=375,"question card fits narrow screens");
@@ -245,14 +378,29 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await page.reload();await editor.waitFor();await page.getByRole("tabpanel",{name:"对话",exact:true}).getByLabel(/展开或收起执行过程/).click();
       await toolRows.waitFor();assert.equal(await toolRows.count(),1);assert.match(await toolRows.locator("summary").innerText(),/完成/);
     }
-    else if(scenario==="delegate")await card.getByRole("button",{name:"最小修改",exact:true}).click();
+    else if(scenario==="delegate"){
+      const pending=page.getByRole("region",{name:"待回复",exact:true});
+      await pending.getByRole("button",{name:/请选择实现方式/}).waitFor();
+      await page.getByRole("region",{name:"工作区会话"}).getByTitle("new-session-fixture · 分支",{exact:true}).first().click();
+      await card.waitFor({state:"detached"});
+      await pending.getByRole("button",{name:/请选择实现方式/}).click();
+      await page.waitForFunction(()=>document.activeElement?.getAttribute("aria-label")==="提问回答");
+      await card.getByRole("button",{name:"最小修改",exact:true}).click();
+      await pending.waitFor({state:"detached"});
+    }
     else if(scenario==="text"){await answer.fill("使用现有组件");await answer.press("Enter");}
     else if(scenario==="cancel")await card.getByRole("button",{name:"取消提问",exact:true}).click();
     else await page.getByRole("button",{name:"停止运行及所有子任务",exact:true}).click();
     await card.waitFor({state:"detached"});await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
   }
   assert.ok(answers.some(answer=>answer.includes("最小修改")));assert.ok(answers.some(answer=>answer.includes("使用现有组件")));assert.ok(answers.some(answer=>answer.includes("cancelled")));
-  assert.ok((await request("/state")).sessions.some((r:any)=>r.depth===2),"grandchild questions are answered from the root composer");
+  const grandchild=(await request("/state")).sessions.find((r:any)=>r.depth===2);
+  assert.ok(grandchild,"grandchild questions are answered from the root composer");
+  const childPage=await context.newPage();
+  try {
+    await childPage.goto(`${url}/?sessionId=${grandchild.id}`);
+    await childPage.getByRole("complementary",{name:"子 Agent 对话"}).getByText("回答已收到",{exact:true}).waitFor();
+  } finally { await childPage.close(); }
   const plugins=await request(`/plugins/${workspace.id}`);assert.ok(plugins.some((plugin:any)=>plugin.id==="builtin:question"&&plugin.enabled));
   await request(`/plugins/${workspace.id}`,{id:"builtin:question",enabled:false});assert.ok(!(await request(`/sessions/${interactive.id}`)).tools.includes("request_user_input"));
   await request(`/plugins/${workspace.id}`,{id:"builtin:question",enabled:true});assert.ok((await request(`/sessions/${interactive.id}`)).tools.includes("request_user_input"));

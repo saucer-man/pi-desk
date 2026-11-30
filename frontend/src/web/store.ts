@@ -1,5 +1,5 @@
 import { useRef, useSyncExternalStore } from "react";
-import type { State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
+import type { BrowserCapture, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
 
 export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal): Promise<T> {
   const res = await fetch("/api" + path, { method, signal, headers: data === undefined ? undefined : { "Content-Type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
@@ -13,6 +13,16 @@ function readCodePreferences(): CodePreferences {
   const theme = (value: unknown, fallback: string) => CODE_THEMES.some(([id])=>id===value) ? String(value) : fallback;
   return { lightTheme:theme(saved.lightTheme,"github-light"), darkTheme:theme(saved.darkTheme,"github-dark"), lineNumbers:saved.lineNumbers===true, wrap:saved.wrap===true, fontSize:typeof saved.fontSize==="number"&&Number.isInteger(saved.fontSize)&&saved.fontSize>=10&&saved.fontSize<=18?saved.fontSize:12 };
 }
+type HistoryMode = "push" | "replace";
+const missingSession = "会话不存在或已删除。";
+const sessionIdFromUrl = () => typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("sessionId") || "";
+function updateSessionUrl(id: string, mode: HistoryMode) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("sessionId") === (id || null)) return;
+  if (id) url.searchParams.set("sessionId", id); else url.searchParams.delete("sessionId");
+  window.history[mode === "push" ? "pushState" : "replaceState"](window.history.state, "", url);
+}
 interface AppState {
   code: CodePreferences; setCode: (update: Partial<CodePreferences>) => void;
   state?: State; activeId: string; workspaceId: string; page: "workbench" | "trajectory"; connected: boolean;
@@ -20,8 +30,9 @@ interface AppState {
   modelsLoading:boolean; modelsError:string; configuration?:SessionConfiguration & {sessionId:string};
   subagentId:string; subagentSnapshot?:SessionSnapshot;
   browserRequest?: { id?:string; url?:string; fresh?:boolean; version:number };
-  requests: UiRequest[]; auth?: OAuthState;
-  select: (id: string) => Promise<void>; refresh: () => Promise<void>; loadModels: (refresh?: boolean) => Promise<void>;
+  browserCapture?: BrowserCapture & { sessionId: string; workspaceId: string };
+  requests: UiRequest[]; subagentProgress: Record<string, string | undefined>; auth?: OAuthState;
+  select: (id: string, mode?: HistoryMode) => Promise<void>; refresh: () => Promise<void>; loadModels: (refresh?: boolean) => Promise<void>;
   setPage: (page: "workbench" | "trajectory") => void; fail: (error: unknown) => void;
   receive: (event: ServerEvent) => void;
 }
@@ -31,8 +42,12 @@ let pending: ReturnType<typeof setTimeout> | undefined;
 let selection: { id: string; controller: AbortController } | undefined;
 let modelsController: AbortController | undefined;
 const notify = () => { clearTimeout(pending); pending = undefined; for (const listener of listeners) listener(); };
-const set = (update: Update, streaming=false) => {
+const set = (update: Update, streaming=false, mode?: HistoryMode) => {
+  const previousId = state.subagentId || state.activeId;
   state = { ...state, ...(typeof update === "function" ? update(state) : update) };
+  if (!state.activeId && state.subagentId) { state.subagentId = ""; state.subagentSnapshot = undefined; }
+  const id = state.subagentId || state.activeId;
+  if (mode || id !== previousId) updateSessionUrl(id, mode ?? "push");
   if(selection&&selection.id!==state.activeId){selection.controller.abort();selection=undefined;}
   if(streaming)pending??=setTimeout(notify,32);else notify();
 };
@@ -45,18 +60,22 @@ let state: AppState = ({
   code: readCodePreferences(),
   modelsLoading:true,modelsError:"",
   setCode: update => { const code = { ...get().code, ...update }; localStorage.setItem("pi-desk.code", JSON.stringify(code)); set({ code }); },
-  activeId: localStorage.getItem("pi-desk.active") || "", subagentId:"", workspaceId: "", page: localStorage.getItem("pi-desk.page")==="trajectory"?"trajectory":"workbench", connected: false, loading: false, history:undefined, error: "", traces: {}, requests: [],
+  activeId: localStorage.getItem("pi-desk.active") || "", subagentId:"", workspaceId: "", page: localStorage.getItem("pi-desk.page")==="trajectory"?"trajectory":"workbench", connected: false, loading: false, history:undefined, error: "", traces: {}, requests: [], subagentProgress: {},
   fail: error => set({ error: error instanceof Error ? error.message : String(error) }),
   setPage: page => { localStorage.setItem("pi-desk.page",page);set({ page }); },
-  select: async id => {
-    const revision=++snapshotRevision;
+  select: async (id, mode) => {
     let record = get().state?.sessions.find(r => r.id === id);const subagentId=record?.parentId?id:"";
     while(record?.parentId){const parent=get().state?.sessions.find(r=>r.id===record!.parentId);if(!parent)break;record=parent;}
     id=record?.id||id;localStorage.setItem("pi-desk.active", id);
+    if (mode === "replace" && id === get().activeId && get().snapshot) {
+      set({ subagentId, subagentSnapshot: undefined, error: "" }, false, mode);
+      return;
+    }
+    const revision=++snapshotRevision;
     selection?.controller.abort();modelsController?.abort();
     const current={id,controller:new AbortController()};selection=current;
     const signal=AbortSignal.any([current.controller.signal,AbortSignal.timeout(15000)]);
-    set({ activeId: id, subagentId, subagentSnapshot:undefined, workspaceId: record?.workspaceId || get().workspaceId, snapshot: undefined, configuration:undefined, history:undefined, loading: true, error: "" });
+    set({ activeId: id, subagentId, subagentSnapshot:undefined, workspaceId: record?.workspaceId || get().workspaceId, snapshot: undefined, configuration:undefined, history:undefined, loading: true, error: "" }, false, mode);
     if (record && record.status!=="running") {
       void api<ChatMessage[]|null>(`/sessions/${id}?history=1`,undefined,"GET",signal).then(history=>{
         if (Array.isArray(history) && !signal.aborted && get().activeId===id && snapshotRevision===revision && !get().snapshot) set({history});
@@ -85,7 +104,8 @@ let state: AppState = ({
     const state=await api<State>("/state",undefined,"GET",signal).catch(error=>{throw loadError(error,"会话列表刷新超时，请重试。");});
     set({state});
     if(!id||get().activeId!==id)return;
-    if(!state.sessions.some(r=>r.id===id)){localStorage.removeItem("pi-desk.active");set({activeId:"",snapshot:undefined,history:undefined,loading:false});return;}
+    if(!state.sessions.some(r=>r.id===id)){localStorage.removeItem("pi-desk.active");set({activeId:"",snapshot:undefined,history:undefined,loading:false},false,"replace");return;}
+    if(get().subagentId&&!state.sessions.some(r=>r.id===get().subagentId))set({subagentId:"",subagentSnapshot:undefined},false,"replace");
     if(get().loading)return;
     const revision=++snapshotRevision;
     try{const snapshot=await api<SessionSnapshot>(`/sessions/${id}`,undefined,"GET",signal);if(get().activeId===id&&snapshotRevision===revision)set({snapshot,history:undefined});}
@@ -102,10 +122,18 @@ let state: AppState = ({
   receive: event => {
     if (event.type === "state") {
       const state = event.data as State; const current = get();
-      const activeId = state.sessions.some(r => r.id === current.activeId) ? current.activeId : current.state ? "" : state.sessions.find(r => !r.parentId && !r.archived)?.id || "";
-      const record = state.sessions.find(r => r.id === activeId);
-      set({ state, activeId, workspaceId: record?.workspaceId || state.workspaces.find(w=>w.id===current.workspaceId&&!w.hidden)?.id || state.workspaces.find(w=>!w.hidden)?.id || "", snapshot: current.snapshot && record ? { ...current.snapshot, record } : undefined, history:record?current.history:undefined, loading:Boolean(record&&current.loading) });
-      if (!current.snapshot && activeId && !current.loading && (!current.state||!current.error)) void get().select(activeId);
+      const linkedId = current.state ? "" : sessionIdFromUrl();
+      const record = state.sessions.find(r => r.id === (linkedId || current.activeId))
+        ?? (!current.state && !linkedId ? state.sessions.find(r => !r.parentId && !r.archived) : undefined);
+      const workspaceId = record?.workspaceId || state.workspaces.find(w=>w.id===current.workspaceId&&!w.hidden)?.id || state.workspaces.find(w=>!w.hidden)?.id || "";
+      if (!current.state && record) {
+        set({ state, workspaceId, ...(linkedId ? { page: "workbench" } : {}) });
+        void get().select(record.id, "replace");
+        return;
+      }
+      const subagentId = record && state.sessions.some(r => r.id === current.subagentId) ? current.subagentId : "";
+      set({ state, activeId: record?.id || "", subagentId, subagentSnapshot: subagentId ? current.subagentSnapshot : undefined, workspaceId, snapshot: current.snapshot && record ? { ...current.snapshot, record } : undefined, history:record?current.history:undefined, loading:Boolean(record&&current.loading), ...(linkedId ? { error: missingSession } : {}) }, false, "replace");
+      if (record && !current.snapshot && !current.loading && !current.error) void get().select(subagentId || record.id, "replace");
     }
     const snapshotKey=event.sessionId===get().activeId?"snapshot":event.sessionId===get().subagentId?"subagentSnapshot":undefined;
     if(event.type==="configuration"){
@@ -153,7 +181,17 @@ let state: AppState = ({
     }
     if (event.type === "notice") { const notice = event.data as { message: string }; set({ error: notice.message }); }
     if (event.type === "browser" && (event.sessionId === get().activeId || get().state?.sessions.some(r=>r.id===event.sessionId&&r.parentId===get().activeId))) set(s=>({browserRequest:{id:(event.data as {id?:string}|undefined)?.id,version:(s.browserRequest?.version||0)+1}}));
-    if (event.type === "ui") { const request = event.data as UiRequest; set(s => ({ requests: [...s.requests.filter(r => r.id !== request.id), request], ...(request.oauth&&(!s.auth||s.auth.provider!==request.oauth.provider||s.auth.status!=="waiting")?{auth:{provider:request.oauth.provider,url:request.url,status:"waiting" as const}}:{}) })); }
+    if (event.type === "activity") {
+      const { requestIds, subagentProgress } = event.data as { requestIds: string[]; subagentProgress: AppState["subagentProgress"] };
+      set(s => ({ requests: s.requests.filter(request => requestIds.includes(request.id)), subagentProgress }));
+    }
+    if (event.type === "ui") { const request = event.data as UiRequest; set(s => ({ requests: s.requests.some(r => r.id === request.id) ? s.requests : [...s.requests, request], ...(request.oauth&&(!s.auth||s.auth.provider!==request.oauth.provider||s.auth.status!=="waiting")?{auth:{provider:request.oauth.provider,url:request.url,status:"waiting" as const}}:{}) })); }
+    if (event.type === "subagent_progress" && event.sessionId && event.data !== get().subagentProgress[event.sessionId]) {
+      const progress = { ...get().subagentProgress };
+      if (typeof event.data === "string") progress[event.sessionId] = event.data;
+      else delete progress[event.sessionId];
+      set({ subagentProgress: progress });
+    }
     if (event.type === "ui_done") set(s => ({ requests: s.requests.filter(r => r.id !== (event.data as { id: string }).id) }));
     if (event.type === "models") set({ catalog: event.data as Catalog });
     if (event.type === "widget" && event.sessionId === get().activeId && get().snapshot) { const widget = event.data as { key: string; lines: string[] }; set(s => ({ snapshot: { ...s.snapshot!, widgets: { ...s.snapshot!.widgets, [widget.key]: widget.lines } } })); }
@@ -171,6 +209,18 @@ export const useApp = Object.assign(function useApp<T=AppState>(select:(state:Ap
 }, { getState: get, setState: set, subscribe });
 export function connect() {
   let events: EventSource | undefined, subscription = "";
+  const navigate = () => {
+    const { state, activeId, subagentId } = get();
+    const id = sessionIdFromUrl();
+    if (!state || id === (subagentId || activeId)) return;
+    if (id && state.sessions.some(record => record.id === id)) {
+      get().setPage("workbench");
+      void get().select(id, "replace");
+    } else {
+      localStorage.removeItem("pi-desk.active");
+      set({ activeId: "", snapshot: undefined, configuration: undefined, history: undefined, loading: false, error: id ? missingSession : "" }, false, "replace");
+    }
+  };
   const open = () => {
     const { activeId, subagentId } = get();
     const query = new URLSearchParams([["sessionId", activeId], ["sessionId", subagentId]]).toString();
@@ -182,6 +232,7 @@ export function connect() {
     source.onmessage = message => { if (events !== source) return; try { get().receive(JSON.parse(message.data)); } catch (error) { get().fail(error); } };
     source.onerror = () => { if (events === source) {reconnecting=true;set({ connected: false });} };
   };
+  if (typeof window !== "undefined") window.addEventListener("popstate", navigate);
   listeners.add(open); open();
-  void get().loadModels().catch(()=>{}); return () => { listeners.delete(open); events?.close(); events = undefined; };
+  void get().loadModels().catch(()=>{}); return () => { if (typeof window !== "undefined") window.removeEventListener("popstate", navigate); listeners.delete(open); events?.close(); events = undefined; };
 }

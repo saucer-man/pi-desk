@@ -14,6 +14,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const cwd = join(temp, "project"); await mkdir(join(cwd, ".pi", "extensions"), { recursive: true }); await mkdir(process.env.PI_CODING_AGENT_DIR, { recursive: true });
   let active = 0, peak = 0; const seenTools: string[][] = []; const seenUsers: string[] = []; const seenContexts:string[]=[];
   const retryRequests=new Map<string,number>();
+  const longChildReply = "x".repeat(32_000) + "完整回报末尾";
   const quotaMessage="已达到 5 小时的使用上限。您的限额将在 2026-11-23 17:02:32 重置。[2026112315111678c70492d3d54238]";
   let quotaRequests=0;
   const model = createServer(async (req, res) => {
@@ -27,12 +28,20 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     seenTools.push((request.tools || []).map((tool: any) => tool.function.name));
     const last = request.messages.at(-1); const content = [...request.messages].reverse().find((m: any) => m.role === "user")?.content; const user = Array.isArray(content) ? content.map((p: any) => p.text || "").join("") : String(content || "");
     seenUsers.push(user); seenContexts.push(JSON.stringify(request.messages));
+    if (user === "failed chain step") { res.writeHead(400, {"Content-Type":"application/json"}); res.end(JSON.stringify({error:{message:"invalid fixture"}})); return; }
     if(user.startsWith("retry-http")||user==="retry-invalid-auth") {
       const attempt=(retryRequests.get(user)||0)+1;retryRequests.set(user,attempt);
       if(user!=="retry-http-success"||attempt<=2){res.writeHead(user==="retry-invalid-auth"?401:503,{"Content-Type":"application/json"});res.end(JSON.stringify({error:{message:user==="retry-invalid-auth"?"Invalid API key":"Service temporarily unavailable"}}));return;}
     }
     const goalId=/<goal_id>([^<]+)<\/goal_id>/.exec(user)?.[1];
     const tool = last?.role !== "tool" && user.includes("complete-fixture") && goalId ? { name:"goal_complete", args:{goal_id:goalId,summary:"Fixture requirements verified"} }
+      : last?.role !== "tool" && user === "list settings roles fixture" ? {name:"subagent",args:{action:"list_roles"}}
+      : last?.role !== "tool" && user.startsWith("review material fixture") ? {name:"wiki_submit",args:{report:longChildReply}}
+      : last?.role !== "tool" && user.startsWith("read fixture path ") ? {name:"read",args:{path:user.slice("read fixture path ".length)}}
+      : last?.role !== "tool" && user === "delegate settings roles fixture" ? {name:"subagent",args:{tasks:[
+        {task:"selected role on minimal child",roleId:"role-fixture",mode:"minimal",access:"read"},
+        {task:"explicit default on standard child",roleId:"default",mode:"standard",access:"read"}
+      ]}}
       : last?.role !== "tool" && user.startsWith("todo-toggle") ? {name:"todo",args:{action:"toggle",id:1}}
       : last?.role !== "tool" && user.startsWith("write-file") ? { name: "write", args: { path: "created.txt", content: "written by an isolated SDK subagent\n" } }
       : last?.role !== "tool" && user === "nested-slow-parent" ? {name:"subagent",args:{mode:"parallel",tasks:[{task:"slow child A",access:"read"},{task:"slow child B",access:"read"}]}}
@@ -44,6 +53,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     await new Promise(resolve => setTimeout(resolve, user.includes("slow") ? 700 : 200));
     if (!res.destroyed) {
       if (tool) { send({ tool_calls: [{ index: 0, id: "call-" + Math.random(), type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.args) } }] }); send({}, "tool_calls"); }
+      else if (user === "nested-leaf") { send({ content: longChildReply }); send({}, "stop"); }
       else { if (user === "hello") { send({ reasoning_content: "Inspect the fixture before replying" }); await new Promise(resolve => setTimeout(resolve, 250)); } send({ content: "SDK " }); await new Promise(resolve => setTimeout(resolve, 20)); send({ content: "verified" }); send({}, "stop"); }
       res.write(`data: ${JSON.stringify({ id: "mock", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } })}\n\ndata: [DONE]\n\n`); res.end();
     }
@@ -231,14 +241,118 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   await runtime.changePlugin(cwd,{id:"builtin:browser",enabled:true});for(const id of [pluginSession.id,pluginChild.id,browserDisabled.id])assert.ok((await runtime.get(id)).session.getAllTools().some(t=>t.name==="desk_browser"));
   for(const record of [disabledChild,runtime.create("project","minimal")])assert.ok(!(await runtime.get(record.id)).session.getAllTools().some(t=>t.name==="desk_browser"));
   const {mutateResource,readResource}=await import("./resources.ts"),{agentDefinitions}=await import("./subagents.ts");
-  const defaultWorker=await readResource(cwd,"project","agents/worker.md");assert.equal(defaultWorker.builtin,true);await assert.rejects(access(join(cwd,".pi","agents","worker.md")),"viewing defaults must not create files");
+  assert.deepEqual(await agentDefinitions(cwd),[]);
+  await assert.rejects(readResource(cwd,"project","agents/worker.md"),{code:"ENOENT"});
   await mutateResource(cwd,"user",{operation:"save",path:"agents/worker.md",text:"---\nname: worker\n---\nUser worker role fixture"});
   await mutateResource(cwd,"project",{operation:"save",path:"agents/worker.md",text:"---\nname: worker\nmodel: mock/mock\n---\nProject worker role fixture"});
-  const roleParent=runtime.create("project","standard");const [roleResult]=await delegate(runtime,roleParent,{task:"role instructions fixture",access:"read"});
-  assert.match((await runtime.snapshot(roleResult.id)).systemPrompt,/Project worker role fixture/);assert.ok(seenContexts.some(context=>context.includes("Project worker role fixture")),"edited default worker reaches the model even when agent is omitted");
+  const roleParent=runtime.create("project","standard");const [roleResult]=await delegate(runtime,roleParent,{task:"role instructions fixture",agent:"worker",access:"read"});
+  assert.match((await runtime.snapshot(roleResult.id)).systemPrompt,/Project worker role fixture/);assert.ok(seenContexts.some(context=>context.includes("Project worker role fixture")),"explicitly selected agent files reach the model");
   assert.equal(runtime.store.record(roleResult.id).model,"mock/mock");
+  const settingsRole={id:"role-fixture",name:"审阅",prompt:"Selected child preamble fixture"};
+  const defaultOverride={id:"default",name:"默认角色",prompt:"Edited default child preamble fixture"};
+  runtime.saveRole(settingsRole.id,settingsRole);
+  runtime.saveRole("default",defaultOverride);
+  const listRoles=()=>delegate(runtime,roleParent,{action:"list_roles"});
+  const seededRoles = [{id:"default",name:"默认角色"},{id:"security-review",name:"渗透测试"}];
+  assert.deepEqual(await listRoles(),[...seededRoles,{id:settingsRole.id,name:settingsRole.name}]);
+  await runtime.prompt(roleParent.id,"list settings roles fixture");
+  const listResult=(await runtime.get(roleParent.id)).session.messages.find(message=>message.role==="toolResult"&&message.toolName==="subagent");
+  assert.deepEqual(listResult?.details,await listRoles());
+  await runtime.prompt(roleParent.id,"delegate settings roles fixture");
+  const roleChildren=runtime.store.state.sessions.filter(record=>record.parentId===roleParent.id);
+  const selectedChild=roleChildren.find(record=>record.roleId===settingsRole.id)!;
+  const defaultChild=roleChildren.find(record=>record.roleId==="default")!;
+  const selectedSnapshot=await runtime.snapshot(selectedChild.id);
+  assert.deepEqual(selectedSnapshot.tools,["read"]);assert.equal(selectedSnapshot.record.roleId,settingsRole.id);
+  assert.ok(selectedSnapshot.systemPrompt.startsWith(settingsRole.prompt));assert.doesNotMatch(selectedSnapshot.systemPrompt,/Project worker role fixture/);
+  assert.ok(seenContexts.some(context=>context.includes(settingsRole.prompt)&&context.includes("selected role on minimal child")));
+  assert.ok(seenContexts.some(context=>context.includes(defaultOverride.prompt)&&context.includes("explicit default on standard child")));
+  assert.equal((await runtime.snapshot(defaultChild.id)).record.roleId,"default");
+  assert.ok(!(await runtime.snapshot(roleResult.id)).systemPrompt.includes(defaultOverride.prompt));
+  runtime.saveRole(settingsRole.id);
+  assert.deepEqual(await listRoles(),seededRoles);
+  assert.ok((await runtime.snapshot(selectedChild.id)).systemPrompt.startsWith(defaultOverride.prompt));
+  const childCount=runtime.store.state.sessions.length;
+  await assert.rejects(delegate(runtime,roleParent,{mode:"parallel",tasks:[
+    {task:"valid first",roleId:"default"},{task:"stale role",roleId:settingsRole.id}
+  ]}),/角色不存在/);
+  assert.equal(runtime.store.state.sessions.length,childCount);
+  runtime.saveRole("default");
+  assert.ok(!(await runtime.snapshot(defaultChild.id)).systemPrompt.includes(defaultOverride.prompt));
   await mutateResource(cwd,"project",{operation:"delete",path:"agents/worker.md"});assert.equal((await agentDefinitions(cwd)).find(a=>a.name==="worker")?.instructions,"User worker role fixture");
-  await mutateResource(cwd,"user",{operation:"delete",path:"agents/worker.md"});assert.equal((await agentDefinitions(cwd)).find(a=>a.name==="worker")?.source,"builtin:worker");
+  await mutateResource(cwd,"user",{operation:"delete",path:"agents/worker.md"});assert.deepEqual(await agentDefinitions(cwd),[]);
+  await assert.rejects(delegate(runtime,roleParent,{task:"removed preset",agent:"reviewer"}),/未找到 agent 定义/);
+  await mutateResource(cwd,"project",{operation:"save",path:"agents/reviewer.md",text:"---\nname: reviewer\n---\nReview fixture"});
+  const [namedReviewer]=await delegate(runtime,roleParent,{task:"explicit writable agent",agent:"reviewer",access:"write"});
+  assert.equal(runtime.store.record(namedReviewer.id).readOnly,false);
+  await mutateResource(cwd,"project",{operation:"delete",path:"agents/reviewer.md"});
+  {
+    const chain = await delegate(runtime,roleParent,{mode:"chain",tasks:[
+      {task:"failed chain step",access:"read"},{task:"must not see failed output",access:"read"}
+    ]});
+    assert.deepEqual(chain.map(item=>item.status),["error","skipped"]);
+    assert.ok(!seenUsers.includes("must not see failed output"));
+    const parallel = await delegate(runtime,roleParent,{mode:"parallel",tasks:[
+      {task:"missing model",model:"missing/model",access:"read"},{task:"slow successful sibling",access:"read"}
+    ]});
+    assert.deepEqual(parallel.map(item=>item.status),["error","idle"]);
+    assert.ok(parallel.every(item=>runtime.store.record(item.id).status===item.status));
+    runtime.saveRole(settingsRole.id,settingsRole);
+    const inFlight = delegate(runtime,roleParent,{mode:"chain",tasks:[
+      {task:"slow before role deletion",roleId:"default",access:"read"},
+      {task:"never run with fallback",roleId:settingsRole.id,access:"read"}
+    ]});
+    for(let i=0;i<300&&!seenUsers.includes("slow before role deletion");i++) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.ok(seenUsers.includes("slow before role deletion"));
+    runtime.saveRole(settingsRole.id);
+    const late=await inFlight;assert.deepEqual(late.map(item=>item.status),["idle","error"]);
+    assert.ok(!seenUsers.includes("never run with fallback"));
+  }
+  {
+    const {wikiTool}=await import("./review-wiki.ts");
+    const primary=runtime.create("project","standard");
+    await runtime.selectRole(primary.id,"security-review");
+    assert.deepEqual(new Set((await runtime.snapshot(primary.id)).tools),new Set(["read","ls","grep","find","wiki_record","subagent"]));
+    const wiki=wikiTool(runtime,primary);
+    const add=(id:string,refs:string[],body="Observation")=>wiki.execute("record",{caseId:"S-001",id,refs,body,scope:"fixture",source:"config:1",acceptance:"check version"} as never);
+    await assert.rejects(add("C-001",["F-999"]));
+    const race=await Promise.allSettled([add("F-001",[]),add("F-001",[],"conflicting observation")]);
+    assert.equal(race.filter(r=>r.status==="fulfilled").length,1);
+    await add("C-001",["F-001"]);await add("I-001",["C-001"]);
+    const intent={caseId:"S-001",intentId:"I-001"};
+    const task={task:"review material fixture",reviewIntent:intent};
+    const replies=await delegate(runtime,primary,{mode:"parallel",tasks:[task,task]});
+    const assignment=seenUsers.find(user=>user.startsWith(task.task))!;
+    assert.ok(assignment.includes("事项 S-001") && assignment.includes("意图 I-001") && assignment.includes("llm-wiki/安全审阅/S-001/I-001.md"));
+    assert.deepEqual(replies.map(r=>r.status),["idle","idle"]);
+    assert.equal(runtime.store.state.sessions.filter(r=>r.parentId===primary.id).length,1);
+    const child=runtime.store.record(replies[0].id);
+    assert.deepEqual(new Set((await runtime.snapshot(child.id)).tools),new Set(["read","wiki_submit"]));
+    assert.equal(child.roleId,primary.roleId);assert.deepEqual(replies[0].report,replies[1].report);
+    assert.equal(await readFile(join(cwd,replies[0].report.path),"utf8"),longChildReply);
+    assert.equal(replies[0].report.sha256,createHash("sha256").update(longChildReply).digest("hex"));
+    const submit = wikiTool(runtime,child);
+    await submit.execute("retry",{report:longChildReply} as never);
+    await assert.rejects(submit.execute("conflict",{report:"different"} as never),/冲突/);
+    await assert.rejects(delegate(runtime,primary,{tasks:[{...task,roleId:"default"}]}),/同角色/);
+    await assert.rejects(delegate(runtime,primary,{tasks:[{...task,access:"write"}]}),/只读/);
+    await add("I-002",["C-001"]);
+    await assert.rejects(delegate(runtime,primary,{tasks:[{task:"no report fixture",reviewIntent:{...intent,intentId:"I-002"}}]}),/没有提交/);
+    const second={task:"review material fixture next step",reviewIntent:{...intent,intentId:"I-002"}};
+    const chain=await delegate(runtime,primary,{mode:"chain",tasks:[task,second]});
+    assert.ok(chain[0].reused);
+    const continuation=seenUsers.find(user=>user.startsWith(second.task))!;
+    assert.ok(continuation.includes("意图 I-002") && continuation.includes(replies[0].report.path) && continuation.includes(replies[0].report.sha256));
+    assert.ok(continuation.includes(longChildReply.slice(0,100)));
+    await add("I-003",["C-001"]);
+    const invalidPath=join(cwd,"llm-wiki","安全审阅",intent.caseId,"回报","I-003.md");
+    for(const bytes of [Buffer.alloc(0),Buffer.from(" \n"),Buffer.from([0xff])]) {
+      await writeFile(invalidPath,bytes);
+      await assert.rejects(delegate(runtime,primary,{tasks:[{...task,reviewIntent:{...intent,intentId:"I-003"}}]}),/Wiki 记录为空或不是有效/);
+      assert.deepEqual(await readFile(invalidPath),bytes);
+    }
+    await runtime.selectRole(primary.id,"default");assert.ok(!(await runtime.snapshot(primary.id)).tools.includes("wiki_record"));
+  }
   await runtime.changePlugin(cwd,{id:packagePath,enabled:true});assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="package_probe"));
   await runtime.changePlugin(cwd,{id:packagePath,enabled:false});assert.ok(!(await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="package_probe"));assert.ok((await runtime.snapshot(pluginSession.id)).resources.skills.some(s=>s.name==="package-fixture"));
   const todoPlugin=embeddedPlugins.find(p=>p.name==="pi-desk-todo")!;await runtime.changePlugin(cwd,{id:todoPlugin.id,enabled:false});assert.ok(!(await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="todo"));await runtime.changePlugin(cwd,{id:todoPlugin.id,enabled:true});
@@ -533,6 +647,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   for(let i=0;i<40;i++){if(runtime.store.state.sessions.filter(r=>r.parentId===cancelParent.id&&r.status==="running").length===2)break;await new Promise(resolve=>setTimeout(resolve,30));}
   await runtime.stop(cancelParent.id);await cancelRun;assert.equal(cancelParent.status,"paused");assert.ok(runtime.store.state.sessions.filter(r=>r.parentId===cancelParent.id).every(r=>r.status==="paused"));
   await delegate(runtime, parent, { task: "nested-parent", access: "read" });
+  assert.ok(seenContexts.at(-1)!.includes(longChildReply), "the parent model receives the complete child reply");
   const nestedParent=runtime.store.state.sessions.find(record=>record.parentId===parent.id&&record.title.endsWith("nested-parent"))!;
   const nestedChild=runtime.store.state.sessions.find(record=>record.parentId===nestedParent.id)!;
   assert.ok(nestedChild.parentToolCallId);assert.ok((await runtime.snapshot(nestedParent.id)).messages.some(message=>Array.isArray(message.content)&&message.content.some(part=>part.type==="toolCall"&&part.id===nestedChild.parentToolCallId)),"running and persisted children are linked to the exact parent tool call");
@@ -557,14 +672,112 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   await assert.rejects(delegate(runtime, parent, { action: "integrate", id: writer.id }), /未提交/);
   assert.equal(await readFile(join(cwd, "local-change.txt"), "utf8"), "keep user changes"); await unlink(join(cwd, "local-change.txt"));
   await git(writer.cwd, ["add", "--all"]); await git(writer.cwd, ["commit", "-m", "agent-owned commit"]);
+  const persist = runtime.changed.bind(runtime);
+  const saveIntegration = t.mock.method(runtime, "changed", function(record) {
+    if (record === writer && writer.worktree?.integrated) throw Error("interrupted final save");
+    return persist(record);
+  });
+  try { await assert.rejects(delegate(runtime,parent,{action:"integrate",id:writer.id}),/interrupted final save/); }
+  finally { saveIntegration.mock.restore(); }
+  assert.ok(!new Store().record(writer.id).worktree?.integrated);
+  const integratedHead = await git(cwd, ["rev-parse","HEAD"]);
   await delegate(runtime, parent, { action: "integrate", id: writer.id });
+  assert.equal(await git(cwd, ["rev-parse","HEAD"]),integratedHead);
   assert.match(await readFile(join(cwd, "created.txt"), "utf8"), /isolated SDK subagent/);
+  {
+    const [grandchild]=await delegate(runtime,writer,{task:"nested follow-up fixture",access:"write"});
+    await writeFile(join(grandchild.cwd,"from-grandchild.txt"),"nested change");
+    await delegate(runtime,writer,{action:"integrate",id:grandchild.id});
+    await delegate(runtime,parent,{action:"integrate",id:writer.id});
+    assert.equal(await readFile(join(cwd,"from-grandchild.txt"),"utf8"),"nested change");
+    await writeFile(join(writer.cwd,"from-grandchild.txt"),"later edit");
+    await delegate(runtime,parent,{action:"integrate",id:writer.id});
+    assert.equal(await readFile(join(cwd,"from-grandchild.txt"),"utf8"),"later edit");
+    await runtime.remove(grandchild.id,false);
+  }
   const cancelled = runtime.create("project", "minimal"); const pending = runtime.prompt(cancelled.id, "slow request");
   await new Promise(resolve => setTimeout(resolve, 100)); await runtime.stop(cancelled.id); await pending;
   assert.equal(cancelled.status, "paused");
   assert.ok(runtime.traces(cancelled.id).some(e=>e.type==="settled"&&e.label==="运行已停止"));
   const toolEvents=runtime.traces(writer.id).filter(e=>e.type.startsWith("tool_"));
   assert.ok(toolEvents.length);assert.ok(toolEvents.every(e=>!("args" in (e.data as object))&&!("result" in (e.data as object))));
+  {
+    const subdir=join(cwd,"packages","blue");await mkdir(subdir,{recursive:true});await writeFile(join(subdir,"material.md"),"fixture");
+    await git(cwd,["add","packages"]);await git(cwd,["commit","-m","nested project"]);
+    runtime.store.state.workspaces.push({id:"subdir",name:"Nested",path:subdir,trusted:true});runtime.changed();
+    const nestedProject=runtime.create("subdir","standard");
+    const [result]=await delegate(runtime,nestedProject,{task:"write-file nested",access:"write"});
+    const nestedWriter=runtime.store.record(result.id);
+    assert.equal(await readFile(join(nestedWriter.cwd,"material.md"),"utf8"),"fixture");
+    await delegate(runtime,nestedProject,{action:"integrate",id:result.id});
+    assert.match(await readFile(join(subdir,"created.txt"),"utf8"),/isolated SDK subagent/);
+    assert.deepEqual(await runtime.remove(result.id,false),{deleted:[result.id]});
+    await assert.rejects(access(nestedWriter.worktree!.path!),{code:"ENOENT"});
+    assert.equal(await git(cwd,["branch","--list",nestedWriter.worktree!.branch]),"");
+    const [conflict]=await delegate(runtime,nestedProject,{task:"conflicting change fixture",access:"write"});
+    await writeFile(join(conflict.cwd,"first-pick.txt"),"first change");
+    await git(conflict.cwd,["add","first-pick.txt"]);await git(conflict.cwd,["commit","-m","first clean pick"]);
+    await writeFile(join(conflict.cwd,"material.md"),"child revision");
+    await writeFile(join(subdir,"material.md"),"parent revision");
+    await git(subdir,["commit","-am","parent revision"]);
+    const beforeConflict=await git(cwd,["rev-parse","HEAD"]);
+    await assert.rejects(delegate(runtime,nestedProject,{action:"integrate",id:conflict.id}),/整合发生冲突/);
+    assert.equal(await git(cwd,["rev-parse","HEAD"]),beforeConflict);
+    await assert.rejects(access(join(subdir,"first-pick.txt")),{code:"ENOENT"});
+    assert.equal(await git(cwd,["status","--porcelain"]),"");
+    assert.equal(await readFile(join(subdir,"material.md"),"utf8"),"parent revision");
+    assert.ok((await runtime.remove(conflict.id,false)).retained?.length);
+    const [merged]=await delegate(runtime,nestedProject,{task:"merge history fixture",access:"write"});
+    await git(merged.cwd,["switch","-c","fixture-topic"]);
+    await writeFile(join(merged.cwd,"topic.md"),"topic");await git(merged.cwd,["add","topic.md"]);await git(merged.cwd,["commit","-m","topic"]);
+    await git(merged.cwd,["switch",merged.worktree.branch]);await git(merged.cwd,["merge","--no-ff","fixture-topic","-m","merge topic"]);
+    await assert.rejects(delegate(runtime,nestedProject,{action:"integrate",id:merged.id}),/包含合并提交/);
+    assert.equal(await git(cwd,["rev-parse","HEAD"]),beforeConflict);
+    await assert.rejects(access(join(cwd,".git","sequencer")),{code:"ENOENT"});
+    await assert.rejects(access(join(subdir,"topic.md")),{code:"ENOENT"});
+    await git(cwd,["switch","--detach","HEAD"]);
+    try {
+      const [detached]=await delegate(runtime,nestedProject,{task:"detached target fixture",access:"write"});
+      await writeFile(join(detached.cwd,"detached.md"),"fixture");
+      await git(cwd,["switch","--detach","HEAD~1"]);
+      const otherHead=await git(cwd,["rev-parse","HEAD"]);
+      await assert.rejects(delegate(runtime,nestedProject,{action:"integrate",id:detached.id}),/整合基线|detached HEAD/);
+      assert.equal(await git(cwd,["rev-parse","HEAD"]),otherHead);
+      await git(cwd,["switch","--detach",beforeConflict]);
+      await delegate(runtime,nestedProject,{action:"integrate",id:detached.id});
+      assert.equal(await readFile(join(subdir,"detached.md"),"utf8"),"fixture");
+    } finally { await git(cwd,["switch","main"]); }
+    let failedId="";
+    const failCreate=t.mock.method(runtime,"changed",function(record) {
+      if (record?.parentId===nestedProject.id && record.worktree && !failedId) { failedId=record.id; throw Error("failed child save"); }
+      return persist(record);
+    });
+    try { await assert.rejects(delegate(runtime,nestedProject,{task:"failed allocation fixture",access:"write"}),/failed child save/); }
+    finally { failCreate.mock.restore(); }
+    assert.ok(failedId);assert.ok(!runtime.store.state.sessions.some(r=>r.id===failedId));
+    assert.ok(!JSON.parse(await readFile(runtime.store.path,"utf8")).sessions.some((r:any)=>r.id===failedId));
+    assert.equal(await git(cwd,["branch","--list","pi-desk/"+failedId]),"");
+    await assert.rejects(access(join(process.env.PI_DESK_DIR!,"worktrees",failedId)),{code:"ENOENT"});
+    const broken=join(temp,"broken-project");await mkdir(broken);await writeFile(join(broken,".git"),"invalid-git-file");
+    runtime.store.state.workspaces.push({id:"broken",name:"Broken",path:broken,trusted:true});runtime.changed();
+    const brokenParent=runtime.create("broken","standard");
+    await assert.rejects(delegate(runtime,brokenParent,{task:"never write in shared tree",access:"write"}),/gitfile|invalid|fatal/i);
+    assert.ok(!runtime.store.state.sessions.some(r=>r.parentId===brokenParent.id));
+    const fork=await runtime.fork(writer.id);await runtime.selectRole(fork.id,"security-review");
+    const {wikiTool}=await import("./review-wiki.ts");
+    const receipt=await wikiTool(runtime,fork).execute("record",{caseId:"S-017",id:"F-1",refs:[],body:"shared wiki sentinel",source:"created.txt",scope:"fork"} as never);
+    assert.match(await readFile(receipt.details.absolutePath!,"utf8"),/shared wiki sentinel/);
+    await runtime.prompt(fork.id,"read fixture path "+receipt.details.path);
+    assert.match(JSON.stringify(JSON.parse(seenContexts.at(-1)!).at(-1).content),/shared wiki sentinel/);
+    await writeFile(join(writer.cwd,"fork-only.txt"),"checkout-only sentinel");
+    await runtime.prompt(fork.id,"read fixture path fork-only.txt");
+    assert.match(JSON.stringify(JSON.parse(seenContexts.at(-1)!).at(-1).content),/checkout-only sentinel/);
+    await runtime.remove(fork.id,false);
+    const dirtyPath=join(writer.cwd,"keep-local.txt");await writeFile(dirtyPath,"keep");
+    const removed=await runtime.remove(writer.id,false);
+    assert.deepEqual(removed.retained,[writer.worktree!.path]);
+    assert.equal(await readFile(dirtyPath,"utf8"),"keep");
+  }
   assert.ok(seenTools.some(tools => tools.includes("subagent"))); assert.ok(runtime.traces(parent.id).some(e => e.type === "subagent_end"));
   const nativeBefore=await runtime.snapshot(minimal.id),{SessionManager}=await import("@earendil-works/pi-coding-agent");
   const nativeWriter=SessionManager.open(minimal.sessionPath!);

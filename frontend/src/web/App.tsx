@@ -1,14 +1,30 @@
 import { useEffect, useRef, useState, useMemo, useId, memo, lazy, Suspense, type ReactNode } from "react";
 import { Activity, Pin, Edit, ArrowLeft, ArrowRight, ArrowUp, Archive, Check, ChevronDown, ChevronRight, Copy, File, FileCode2, Folder, FolderOpen,  GitFork, GripVertical, LayoutPanelLeft, LoaderCircle, MessageSquare, PanelRightClose, PanelRightOpen, Paperclip, Plus, Search, Settings2, ShieldCheck, Sparkles, Square, Trash2, MoreHorizontal, RotateCcw, TerminalSquare, Workflow, X, Zap, Sliders, List, ArchiveOff, Clock, Plugin, Database, Think, FolderAdd, Expand, type IconComponent } from "./icons";
 import { Button, Input, Textarea, Select, Badge, Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Menu, MenuItem, MenuLabel, MenuSeparator } from "./ui";
-import { Editor, fileReference } from "./Editor";
+import { Editor, fileReference, type CommandOption } from "./Editor";
 import css from "./App.module.css";
 import brandLogo from "./pi-desk-logo.png";
 import { version } from "../../../package.json";
 import { version as piVersion } from "../../../node_modules/@earendil-works/pi-coding-agent/package.json";
 import { renderMarkdown, resolveLink, markdownText, type LinkTarget } from "./lib/links";
 import { api, connect, useApp, CODE_THEMES, type Catalog } from "./store";
-import type { AgentForm, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftImage, Mode, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
+import type { AgentForm, BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftImage, Mode, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
+
+type ComposerCapture = NonNullable<ReturnType<typeof useApp.getState>["browserCapture"]>;
+
+// LAN HTTP pages do not have the secure-context UUID and clipboard APIs.
+const localId = () => crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
+async function copyText(text: string) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const onCopy = (event: ClipboardEvent) => {
+    event.clipboardData?.setData("text/plain", text);
+    event.preventDefault();
+  };
+  document.addEventListener("copy", onCopy);
+  try {
+    if (!document.execCommand("copy")) throw new Error("浏览器未能复制文本");
+  } finally { document.removeEventListener("copy", onCopy); }
+}
 
 const LazyCode = lazy(()=>import("./Code"));
 function Code(props:{text:string;path?:string;diff?:boolean}) { return <Suspense fallback={<pre className={css["file-preview"]}>{props.text}</pre>}><LazyCode {...props}/></Suspense>; }
@@ -61,7 +77,7 @@ function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};
   useEffect(()=>{setFile(undefined);if(resource?.kind!=="file"||!workspace)return;const controller=new AbortController();void api<FileData>(`/files/${workspace.id}/preview`,{path:resource.path},"POST",controller.signal).then(setFile).catch(error=>{if(!controller.signal.aborted)app.fail(error);});return()=>controller.abort();},[resource,workspace?.id]);
   return <Menu label="文件或链接操作" className={css["resource-menu-trigger"]} contextTarget={host} contextMenu={event=>{if(textSelected())return false;const target=resolve(event);if(!target)return false;setResource(target);return true;}}>
     {resource&&<><MenuItem disabled={resource.kind==="web"&&!app.browserEnabled} title={resource.kind==="web"&&!app.browserEnabled?"需要启用 desk_browser 插件":undefined} onClick={()=>openResource(resource)}>{resource.kind==="file"?"在右侧预览":"在右侧打开"}</MenuItem>
-    {resource.kind==="file"?<>{workspace&&!workspace.remote?<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>远端文件不支持用本机应用打开</MenuLabel>}<MenuSeparator/><MenuItem onClick={()=>void navigator.clipboard.writeText(resource.path).catch(app.fail)}>复制完整路径</MenuItem>{file?.text!==undefined&&<MenuItem onClick={()=>void navigator.clipboard.writeText(file.text!).catch(app.fail)}>复制文本内容</MenuItem>}{file?.unsupported&&<MenuLabel>{file.unsupported}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,true)}>在新标签中打开</MenuItem><MenuItem onClick={()=>void api("/open-url",{url:resource.url}).catch(app.fail)}>用系统默认浏览器打开</MenuItem><MenuSeparator/><MenuItem onClick={()=>void navigator.clipboard.writeText(resource.url).catch(app.fail)}>复制链接</MenuItem></>}</>}
+    {resource.kind==="file"?<>{workspace&&!workspace.remote?<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>远端文件不支持用本机应用打开</MenuLabel>}<MenuSeparator/><MenuItem onClick={()=>void copyText(resource.path).catch(app.fail)}>复制完整路径</MenuItem>{file?.text!==undefined&&<MenuItem onClick={()=>void copyText(file.text!).catch(app.fail)}>复制文本内容</MenuItem>}{file?.unsupported&&<MenuLabel>{file.unsupported}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,true)}>在新标签中打开</MenuItem><MenuItem onClick={()=>void api("/open-url",{url:resource.url}).catch(app.fail)}>用系统默认浏览器打开</MenuItem><MenuSeparator/><MenuItem onClick={()=>void copyText(resource.url).catch(app.fail)}>复制链接</MenuItem></>}</>}
   </Menu>;
 }
 const Markdown=memo(function Markdown({text,base}:{text:string;base?:string}) {
@@ -90,9 +106,21 @@ function mergeRepeatedErrors(messages:DisplayMessage[]):DisplayMessage[] {
   return merged.reverse();
 }
 const relativeTime=(value:string)=>{const minutes=Math.max(0,Math.floor((Date.now()-Date.parse(value))/60000));return minutes<1?"刚刚":minutes<60?`${minutes}分钟`:minutes<1440?`${Math.floor(minutes/60)}小时`:new Date(value).toLocaleDateString("zh-CN",{month:"numeric",day:"numeric"});};
+const defaultRoleName = "默认角色";
 function AgentModeMenu({mode,onChange,disabled=false,label="Agent 模式"}:{mode:Mode;onChange:(value:Mode)=>void;disabled?:boolean;label?:string}) {
   return <Menu label={label} buttonProps={{disabled,title:disabled?"等待当前运行结束后切换模式":undefined}} trigger={<>{mode==="minimal"?<Zap size={15}/>:<Sparkles size={15}/>}<span>{mode==="minimal"?"极简模式":"标准模式"}</span><ChevronDown size={12}/></>}><MenuItem selected={mode==="standard"} onClick={()=>{if(mode!=="standard")onChange("standard");}}>标准模式</MenuItem><MenuItem selected={mode==="minimal"} onClick={()=>{if(mode!=="minimal")onChange("minimal");}}>极简模式 · 仅四工具</MenuItem></Menu>;
 }
+function questionSessions(request: UiRequest, sessions: readonly SessionRecord[] = []) {
+  const chain: SessionRecord[] = [];
+  if (request.type !== "question" || request.oauth) return chain;
+  let record = sessions.find(r => r.id === request.sessionId);
+  while (record) {
+    chain.push(record);
+    record = sessions.find(r => r.id === record!.parentId);
+  }
+  return chain;
+}
+
 export default function App() {
   const app=useApp(({snapshot,history,subagentSnapshot,traces,...shell})=>shell);const [settings,setSettings]=useState(false);const [settingsTab,setSettingsTab]=useState("appearance");const [adding,setAdding]=useState(false);const [schedules,setSchedules]=useState(false);
   const [renaming,setRenaming]=useState<SessionRecord>();const [renameTitle,setRenameTitle]=useState("");const [renamePending,setRenamePending]=useState(false);const [renameError,setRenameError]=useState("");
@@ -104,6 +132,7 @@ export default function App() {
   const [archiveFilter,setArchiveFilter]=useState(()=>{const value=localStorage.getItem("pi-desk.dsh.archive");return value==="all"||value==="only"?value:"hide";});
   const [expandedWorkspaces,setExpandedWorkspaces]=useState<string[]>(()=>{try{const saved=JSON.parse(localStorage.getItem("pi-desk.expanded-workspaces")||"[]");return Array.isArray(saved)?saved.filter(id=>typeof id==="string"):[];}catch{return [];}});const [pinnedCollapsed,setPinnedCollapsed]=useState(()=>localStorage.getItem("pi-desk.pinned-collapsed")==="true");const [workspacesCollapsed,setWorkspacesCollapsed]=useState(()=>localStorage.getItem("pi-desk.workspaces-collapsed")==="true");
   const [sessionLimits,setSessionLimits]=useState<Record<string,number>>({});
+  const [questionTarget, setQuestionTarget] = useState<{ id: string }>();
   const [sidebarWidth,setSidebarWidth]=useState(()=>Number(localStorage.getItem("pi-desk.sidebar-width"))||260);const [viewport,setViewport]=useState(innerWidth);
   const [inspector,setInspector]=useState(()=>matchMedia("(min-width: 1100px)").matches&&localStorage.getItem("pi-desk.inspector")==="true");const [wide,setWide]=useState(matchMedia("(min-width: 1100px)").matches);const [panelWidth,setPanelWidth]=useState(()=>Number(localStorage.getItem("pi-desk.inspector-width"))||440);const [panelFull,setPanelFull]=useState(false);
   const active=app.state?.sessions.find(r=>r.id===app.activeId);const workspace=app.state?.workspaces.find(w=>w.id===(active?.workspaceId||app.workspaceId));
@@ -136,6 +165,22 @@ export default function App() {
   const patchSession=(record:SessionRecord,data:Record<string,unknown>)=>void api(`/sessions/${record.id}`,data,"PATCH").catch(app.fail);
   const changeMode=(value:Mode)=>{if(active)void api(`/sessions/${active.id}`,{mode:value},"PATCH").then(()=>app.refresh()).catch(app.fail);else setDraftMode(value);};
   const select=async(id:string)=>{app.setPage("workbench");await app.select(id);setNavOpen(false);};
+  const pendingQuestions = app.requests.flatMap(request => {
+    const chain = questionSessions(request, app.state?.sessions);
+    return chain.length ? [{ request, owner: chain[0], root: chain.at(-1)! }] : [];
+  });
+  const openQuestion = (id: string, sessionId: string) => {
+    setNavOpen(false);
+    if (app.subagentId || (!wide || panelFull) && inspector) closeInspector();
+    app.setPage("workbench");
+    setQuestionTarget({ id });
+    if (sessionId !== app.activeId) void app.select(sessionId);
+  };
+  const attachBrowserCapture = (capture: ComposerCapture) => {
+    if (!wide || panelFull) closeInspector();
+    app.setPage("workbench");
+    useApp.setState({ browserCapture: capture });
+  };
   const preference=(name:string,value:string,setter:(value:string)=>void)=>{setter(value);localStorage.setItem("pi-desk.dsh."+name,value);};
   const changeSessionLimit=(id:string,limit:number)=>setSessionLimits(current=>({...current,[id]:limit}));
   const query=search.trim().toLowerCase();
@@ -155,11 +200,11 @@ export default function App() {
   const bodyMatches=result?.ids?sessions.filter(r=>bodyIds.has(r.id)&&!nameIds.has(r.id)):[];
   const openSearchWorkspace=(id:string)=>{setSearch("");setShowSearch(false);setWorkspacesCollapsed(false);expandWorkspace(id);setNavOpen(false);app.setPage("workbench");localStorage.removeItem("pi-desk.active");useApp.setState({workspaceId:id,activeId:"",subagentId:"",subagentSnapshot:undefined,snapshot:undefined,configuration:undefined,history:undefined,loading:false,error:""});};
   const pinned=sessions.filter(r=>r.pinned);const unpinned=sessions.filter(r=>!r.pinned);
-  const row=(r:SessionRecord):ReactNode=><div key={r.id} className={classes(`session-row ${r.id===app.activeId?"selected":""}`)} style={{paddingInlineStart:r.pinned||group==="flat"||query?8:24}}><button className={css["session-open"]} title={r.title} aria-current={r.id===app.activeId?"page":undefined} onClick={()=>void select(r.id)}>{r.status==="running"&&<LoaderCircle size={12} className={css.spin}/>}<span>{r.title}</span>{r.unread&&<span className={css["unread-dot"]} role="img" aria-label="未读"/>}{r.pinned&&<Pin size={12} className={css["session-pin"]}/>}<small>{relativeTime(r.updatedAt)}</small></button><Menu contextMenu label={`更多操作：${r.title}`} className={css["session-more"]} trigger={<MoreHorizontal size={16}/>}>
+  const row=(r:SessionRecord):ReactNode=><div key={r.id} className={classes(`session-row ${r.id===app.activeId?"selected":""}`)}><button className={css["session-open"]} title={r.title} aria-current={r.id===app.activeId?"page":undefined} onClick={()=>void select(r.id)}>{r.status==="running"&&<LoaderCircle size={12} className={css.spin}/>}<span>{r.title}</span>{pendingQuestions.some(q=>q.root.id===r.id)&&<strong className={css["pending-label"]}>待回复</strong>}{r.unread&&<span className={css["unread-dot"]} role="img" aria-label="未读"/>}{r.pinned&&<Pin size={12} className={css["session-pin"]}/>}<small>{relativeTime(r.updatedAt)}</small></button><Menu contextMenu label={`更多操作：${r.title}`} className={css["session-more"]} trigger={<MoreHorizontal size={16}/>}>
     <MenuItem onClick={()=>patchSession(r,{pinned:!r.pinned})}><Pin size={16}/>{r.pinned?"取消置顶":"置顶会话"}</MenuItem>
     <MenuItem onClick={()=>rename(r)}><Edit size={16}/>重命名</MenuItem>
     <MenuItem disabled={!r.sessionPath} onClick={()=>void api<SessionRecord>(`/sessions/${r.id}/fork`,{}).then(fork=>select(fork.id)).catch(app.fail)}><GitFork size={16}/>分叉会话</MenuItem>
-    <MenuSeparator/><MenuItem onClick={()=>void navigator.clipboard.writeText(r.id).catch(app.fail)}><Copy size={16}/>复制 Session ID</MenuItem>
+    <MenuSeparator/><MenuItem onClick={()=>void copyText(r.id).catch(app.fail)}><Copy size={16}/>复制 Session ID</MenuItem>
     <MenuItem title={app.state?.workspaces.find(w=>w.id===r.workspaceId)?.remote?"SSH 工作区请使用右侧文件面板":undefined} disabled={!app.state?.workspaces.find(w=>w.id===r.workspaceId)||Boolean(app.state?.workspaces.find(w=>w.id===r.workspaceId)?.remote)} onClick={()=>void api(`/workspaces/${r.workspaceId}/open`,{applicationId:"file-manager",sessionId:r.id}).catch(app.fail)}><FolderOpen size={16}/>在文件夹显示</MenuItem>
     <MenuSeparator/><MenuItem disabled={r.status==="running"} onClick={()=>patchSession(r,{archived:!r.archived})}>{r.archived?<ArchiveOff size={16}/>:<Archive size={16}/>} {r.archived?"恢复会话":"归档会话"}</MenuItem>
     <MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={r.status==="running"} title={r.status==="running"?"请先停止此会话中的任务":undefined} onClick={()=>{setRemoving(r);setRemoveError("");}}><Trash2 size={16}/>删除会话</MenuItem>
@@ -176,6 +221,12 @@ export default function App() {
     <aside className={css.sidebar} aria-label="会话导航"><div className={css.brand}><img src={brandLogo} alt="PI DESK" width={132} height={44}/><IconButton icon={LayoutPanelLeft} label="收起侧边栏" onClick={()=>{setCollapsed(true);setNavOpen(false);}}/></div>
     <nav className={css["global-nav"]} aria-label="应用"><button onClick={()=>void createSession()}><MessageSquare size={18}/>新建任务</button><button onClick={()=>setSchedules(true)}><Clock size={18}/>定时任务</button></nav>
     <div className={css["session-list"]}>
+      {pendingQuestions.length > 0 && <section className={css["pending-questions"]} aria-label="待回复">
+        <div className={css["workspace-heading"]}><span>待回复 · {pendingQuestions.length}</span></div>
+        {pendingQuestions.map(({request,owner,root}) => <button type="button" key={request.id} onClick={()=>openQuestion(request.id,root.id)}>
+          <MessageSquare size={15} aria-hidden="true"/><span><strong>{request.title}</strong><small>{root.title}{owner !== root && ` · ${owner.title}`}</small></span><ChevronRight size={14} aria-hidden="true"/>
+        </button>)}
+      </section>}
       {!query&&pinned.length>0&&<section className={css["pinned-section"]} aria-label="置顶会话"><div className={css["workspace-heading"]}><button className={css["section-toggle"]} aria-expanded={!pinnedCollapsed} aria-controls="pinned-sessions" onClick={()=>setPinnedCollapsed(!pinnedCollapsed)}>置顶{pinnedCollapsed?<ChevronRight size={14}/>:<ChevronDown size={14}/>}</button></div><div id="pinned-sessions" hidden={pinnedCollapsed}>{pinned.map(r=>row(r))}</div></section>}
       <section aria-label="工作区会话">
     <div className={css["workspace-heading"]}><button className={css["section-toggle"]} disabled={Boolean(query)} aria-expanded={!workspacesCollapsed||Boolean(query)} aria-controls="workspace-sessions" onClick={()=>setWorkspacesCollapsed(!workspacesCollapsed)}>{query?"搜索结果":"工作区"}{!query&&(workspacesCollapsed?<ChevronRight size={14}/>:<ChevronDown size={14}/>)}</button><IconButton icon={Search} label="搜索会话" aria-expanded={showSearch} aria-controls="session-search" onClick={()=>{setShowSearch(true);requestAnimationFrame(()=>document.querySelector<HTMLInputElement>('[data-session-search]')?.focus());}}/><Menu label="视图选项" trigger={<Sliders size={16}/>}><MenuLabel>分组方式</MenuLabel>{[["workspace",Folder,"按工作区"],["flat",List,"单列表"]].map(([key,Icon,label])=>{const I=Icon as IconComponent;return <MenuItem key={String(key)} selected={group===key} onClick={()=>preference("group",String(key),setGroup)}><I size={18}/>{String(label)}</MenuItem>;})}<MenuSeparator/><MenuLabel>筛选会话</MenuLabel>{[["hide",ArchiveOff,"隐藏已归档"],["all",MessageSquare,"全部对话（显示已归档）"],["only",Archive,"仅显示已归档"]].map(([key,Icon,label])=>{const I=Icon as IconComponent;return <MenuItem key={String(key)} selected={archiveFilter===key} onClick={()=>preference("archive",String(key),setArchiveFilter)}><I size={18}/>{String(label)}</MenuItem>;})}</Menu><IconButton icon={FolderAdd} label="添加工作区" onClick={()=>setAdding(true)}/></div>
@@ -192,8 +243,8 @@ export default function App() {
     <main className={css["main-shell"]}>
     <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) 5px ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label="展开侧边栏" className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||"新会话"}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?"关闭右侧面板":"打开右侧面板"} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label="会话视图" onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>对话</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>轨迹</button></div></header>
     {app.error&&<div className={css["error-banner"]} role="alert"><span>{app.error}</span><IconButton icon={X} label="关闭提示" onClick={()=>useApp.setState({error:""})}/></div>}
-<Conversation workspace={workspace} mode={active?.mode||draftMode} onModeChange={changeMode} onAddWorkspace={()=>setAdding(true)} onSettings={()=>openSettings("models")} historyLimit={sessionLimits[workspace?.id||""]||10} onHistoryLimitChange={limit=>{if(workspace)changeSessionLimit(workspace.id,limit);}}/>{app.page==="trajectory"&&<Trajectory/>}</div>{inspector&&wide&&<><ResizeHandle label="调整右侧面板宽度" value={rightWidth} min={280} max={panelMax} direction={-1} onChange={setPanelWidth}/>{app.subagentId?<SubagentPanel onClose={closeInspector}/>:<Inspector workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector} full={panelFull} onExpand={()=>setPanelFull(!panelFull)}/>}</>}</div></main>
-    <Dialog open={inspector&&!wide} onOpenChange={open=>{if(!open)closeInspector();}}><DialogContent className={classes("mobile-inspector")}><DialogHeader><DialogTitle>{app.subagentId?"子 Agent 对话":"文件管理与预览"}</DialogTitle><DialogDescription>{app.subagentId?"查看子任务的对话与执行进度。":"浏览工作区文件与文件预览。"}</DialogDescription></DialogHeader>{app.subagentId?<SubagentPanel/>:<Inspector workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector}/>}</DialogContent></Dialog>
+<Conversation questionTarget={questionTarget} workspace={workspace} mode={active?.mode||draftMode} onModeChange={changeMode} onAddWorkspace={()=>setAdding(true)} onSettings={()=>openSettings("models")} historyLimit={sessionLimits[workspace?.id||""]||10} onHistoryLimitChange={limit=>{if(workspace)changeSessionLimit(workspace.id,limit);}}/>{app.page==="trajectory"&&<Trajectory/>}</div>{inspector&&wide&&<><ResizeHandle label="调整右侧面板宽度" value={rightWidth} min={280} max={panelMax} direction={-1} onChange={setPanelWidth}/>{app.subagentId?<SubagentPanel onClose={closeInspector}/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector} full={panelFull} onExpand={()=>setPanelFull(!panelFull)}/>}</>}</div></main>
+    <Dialog open={inspector&&!wide} onOpenChange={open=>{if(!open)closeInspector();}}><DialogContent className={classes("mobile-inspector")}><DialogHeader><DialogTitle>{app.subagentId?"子 Agent 对话":"文件管理与预览"}</DialogTitle><DialogDescription>{app.subagentId?"查看子任务的对话与执行进度。":"浏览工作区文件与文件预览。"}</DialogDescription></DialogHeader>{app.subagentId?<SubagentPanel/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector}/>}</DialogContent></Dialog>
     <Dialog open={Boolean(renaming)} onOpenChange={open=>{if(!open&&!renamePending)setRenaming(undefined);}}><DialogContent><form onSubmit={e=>{e.preventDefault();void saveName();}}><DialogHeader><DialogTitle>重命名会话</DialogTitle><DialogDescription>使用便于查找的任务名称。</DialogDescription></DialogHeader><Input aria-label="会话名称" data-modal-autofocus maxLength={200} value={renameTitle} disabled={renamePending} onChange={e=>setRenameTitle(e.target.value)}/>{renameError&&<p className={css["inline-error"]} role="alert">{renameError}</p>}<DialogFooter><Button variant="outline" disabled={renamePending} onClick={()=>setRenaming(undefined)}>取消</Button><Button type="submit" disabled={renamePending||!renameTitle.trim()}>保存名称</Button></DialogFooter></form></DialogContent></Dialog>
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!removePending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除会话</DialogTitle><DialogDescription>确认永久删除“{removing?.title}”{app.state?.sessions.some(r=>r.parentId===removing?.id)?"及其所有子任务":""}？会话记录将被删除，此操作无法撤销。</DialogDescription></DialogHeader>{removeError&&<p className={css["inline-error"]} role="alert">{removeError}</p>}<DialogFooter><Button variant="outline" disabled={removePending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={removePending} onClick={()=>void removeSession()}>{removePending&&<LoaderCircle size={14} className={css.spin}/>}确认删除</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(actionWorkspace&&workspaceAction)} onOpenChange={open=>{if(!open&&!workspacePending)setWorkspaceAction(undefined);}}><DialogContent><form onSubmit={e=>{e.preventDefault();if(workspaceAction?.kind!=="info")void saveWorkspace();}}><DialogHeader><DialogTitle>{workspaceAction?.kind==="rename"?"重命名工作区":workspaceAction?.kind==="delete"?"删除工作区":"SSH 连接信息"}</DialogTitle><DialogDescription>{workspaceAction?.kind==="rename"?"修改显示名称，目录路径保持不变。":workspaceAction?.kind==="delete"?`删除工作区“${actionWorkspace?.name}”及其全部会话和子任务，包含归档会话。会话记录将永久删除，无法撤销；项目文件保留，相关定时任务暂停。`:"连接信息来自本机 SSH 配置和当前状态，查看不会建立远端连接。"}</DialogDescription></DialogHeader>{workspaceAction?.kind==="rename"?<Input aria-label="工作区名称" data-modal-autofocus maxLength={100} value={workspaceName} disabled={Boolean(workspacePending)} onChange={e=>setWorkspaceName(e.target.value)}/>:workspaceAction?.kind==="info"?<dl className={css["ssh-info"]}><dt>连接别名</dt><dd>{actionWorkspace?.remote?.target}</dd><dt>状态</dt><dd>{actionWorkspace?.remote?.connected?"已连接":"已断开"}</dd><dt>远端目录</dt><dd>{actionWorkspace?.path}</dd>{sshInfo?<><dt>主机</dt><dd>{sshInfo.hostname}</dd><dt>用户名</dt><dd>{sshInfo.user}</dd><dt>端口</dt><dd>{sshInfo.port}</dd><dt>已知主机指纹</dt><dd>{sshInfo.hostFingerprints.join("\n")||"本机没有匹配的 known_hosts 记录"}</dd></>:!workspaceError&&<><dt>配置</dt><dd role="status">正在读取…</dd></>}{actionWorkspace?.remote?.error&&<><dt>最近连接提示</dt><dd>{actionWorkspace.remote.error}</dd></>}</dl>:<p className={css["settings-path"]}>{actionWorkspace?.path}</p>}{workspaceError&&<p className={css["inline-error"]} role="alert">{workspaceError}</p>}<DialogFooter><Button variant="outline" disabled={Boolean(workspacePending)} onClick={()=>setWorkspaceAction(undefined)}>{workspaceAction?.kind==="info"?"关闭":"取消"}</Button>{workspaceAction?.kind!=="info"&&<Button type="submit" variant={workspaceAction?.kind==="delete"?"destructive":"default"} disabled={Boolean(workspacePending)||workspaceAction?.kind==="rename"&&!workspaceName.trim()}>{workspacePending&&<LoaderCircle size={14} className={css.spin}/>} {workspaceAction?.kind==="delete"?"删除工作区":"保存名称"}</Button>}</DialogFooter></form></DialogContent></Dialog>
@@ -209,9 +260,12 @@ function OpenWith({workspace,record,filePath,asMenu=false}:{workspace?:Workspace
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),5000);return()=>clearTimeout(timer);},[notice]);
   const selected=apps.find(app=>app.id===choice)||(file?apps.find(app=>app.id==="vscode")||apps.find(app=>app.id==="cursor"):undefined)||apps[0];
   const target=file?"文件":"工作区",label=file?`用 ${selected?.name||"默认应用"} 打开`:`使用${selected?.name||"默认应用"}打开工作区`,remoteMessage=file?"SSH 文件暂不支持用本机应用打开":"SSH 工作区请使用右侧文件面板";
-  const open=async(id:string)=>{if(!workspace||pending)return;const name=apps.find(app=>app.id===id)?.name||"应用";setPending(true);setNotice(`正在启动 ${name}…`);try{await api(`/workspaces/${workspace.id}/open`,{applicationId:id,sessionId:record?.id,...(filePath?{path:filePath}:{})});setChoice(id);localStorage.setItem(storageKey,id);setNotice(`已请求在 ${name} 中打开${target}`);}catch(error){setNotice("");useApp.getState().fail(error);void api<typeof apps>("/applications").then(value=>setApps(file?value.filter(app=>["file-manager","cursor","vscode"].includes(app.id)):value)).catch(()=>{});}finally{setPending(false);}};
+  const open=async(id:string)=>{if(!workspace||pending)return;const name=apps.find(app=>app.id===id)?.name||"应用";setPending(true);setNotice(`正在启动 ${name}…`);try{await api(`/workspaces/${workspace.id}/open`,{applicationId:id,sessionId:record?.id,...(filePath?{path:filePath}:{})});if(!asMenu){setChoice(id);localStorage.setItem(storageKey,id);}setNotice(`已请求在 ${name} 中打开${target}`);}catch(error){setNotice("");useApp.getState().fail(error);void api<typeof apps>("/applications").then(value=>setApps(file?value.filter(app=>["file-manager","cursor","vscode"].includes(app.id)):value)).catch(()=>{});}finally{setPending(false);}};
   const image=(app?:typeof selected)=>app?.icon?<img src={app.icon} width={18} height={18} alt=""/>:app?.id==="powershell"?<TerminalSquare size={18}/>:<FolderOpen size={18}/>;
-  if(asMenu)return <Menu label="用应用打开" buttonProps={{disabled:pending||!apps.length||Boolean(workspace?.remote)}} trigger={<><span>用应用打开</span><ChevronRight size={14}/></>}>{apps.map(app=><MenuItem key={app.id} onClick={()=>void open(app.id)}>{image(app)}{app.name}</MenuItem>)}</Menu>;
+  if(asMenu)return <>
+    <MenuItem disabled={!selected} onClick={()=>selected&&void open(selected.id)}>用默认应用打开</MenuItem>
+    <MenuItem disabled={!apps.some(app=>app.id==="file-manager")} onClick={()=>void open("file-manager")}>在资源管理器打开</MenuItem>
+  </>;
   return <div className={css["open-with-container"]}><div className={css["open-with"]} role="group" aria-label="打开方式"><button aria-label={label} title={workspace?.remote?remoteMessage:label} disabled={pending||!selected||!workspace||Boolean(workspace.remote)} onClick={()=>selected&&void open(selected.id)}>{pending?<LoaderCircle size={16} className={css.spin}/>:image(selected)}</button><Menu label="选择打开方式" className={css["open-with-menu"]} trigger={<ChevronDown size={12}/>}>{apps.map(app=><MenuItem key={app.id} disabled={pending||!workspace||Boolean(workspace.remote)} title={workspace?.remote?remoteMessage:undefined} selected={selected?.id===app.id} onClick={()=>void open(app.id)}>{image(app)}{app.name}{selected?.id===app.id?"（默认）":""}</MenuItem>)}{!apps.length&&<MenuLabel>未检测到可用应用</MenuLabel>}</Menu></div>{notice&&<span className={css["open-with-status"]} role="status">{notice}</span>}</div>;
 }
 
@@ -264,13 +318,45 @@ function ConversationOutline({messages,scroll,onNavigate}:{messages:ChatMessage[
   </nav>;
 }
 
-function Conversation({ workspace, mode, onModeChange, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { workspace?: Workspace; mode:Mode; onModeChange:(value:Mode)=>void; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
+const sessionCommands = [
+  { name:"goal", label:"设置目标", type:"会话指令", description:"设置或查看当前会话的目标" },
+  { name:"todo", label:"查看待办", type:"会话指令", description:"查看当前任务的待办清单" },
+];
+
+function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { questionTarget?: { id: string }; workspace?: Workspace; mode:Mode; onModeChange:(value:Mode)=>void; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
   const app = useApp(({traces,subagentSnapshot,...conversation})=>conversation); const snapshot = app.snapshot; const record = app.state?.sessions.find(s => s.id === app.activeId);
+  const resources = snapshot?.resources, pluginOverrides = app.state?.preferences.pluginOverrides;
+  const commands = useMemo<CommandOption[]>(()=>{
+    const registered = new Set(resources?.commands?.map(command=>command.name));
+    const builtins = sessionCommands.filter(command=>resources?.commands ? registered.has(command.name)
+      : mode==="standard" && !Object.entries(pluginOverrides ?? {}).some(([path,enabled])=>!enabled && path.split(/[/\\]/).at(-1)===`pi-desk-${command.name}.ts`));
+    return [
+      ...builtins,
+      ...(resources?.prompts ?? []).filter(prompt=>!registered.has(prompt.name)).map(prompt=>({...prompt,type:"提示词模板"})),
+      ...(resources?.skills ?? []).map(skill=>({...skill,name:"skill:"+skill.name,type:"技能"})).filter(skill=>!registered.has(skill.name)),
+      ...(resources?.commands ?? []).filter(command=>!builtins.some(builtin=>builtin.name===command.name)).map(command=>({...command,type:"扩展指令"})),
+    ];
+  },[resources,mode,pluginOverrides]);
   const [draft, setDraft] = useState(""); const [images, setImages] = useState<DraftImage[]>([]); const [sending, setSending] = useState(false);
+  const [draftRoleId, setDraftRoleId] = useState<string>();
+  const [changingRole, setChangingRole] = useState(false);
+  const roles = app.state?.preferences.roles?.filter(role => role.id !== "default") || [];
+  const role = roles.find(role => role.id === (record ? record.roleId : draftRoleId));
+  const changeRole = async (id?: string) => {
+    if (id === role?.id) return;
+    if (!record) { setDraftRoleId(id); return; }
+    setChangingRole(true);
+    try {
+      await api(`/sessions/${record.id}/role`, { roleId: id ?? null });
+      await app.refresh();
+    } catch (error) { app.fail(error); }
+    finally { setChangingRole(false); }
+  };
   const [queueDrag, setQueueDrag] = useState<{id: string; targetId: string}>();
   const [composerReady, setComposerReady] = useState(""); const [fileRequest,setFileRequest]=useState(0);
   const composerRef = useRef<{ id: string; text: string; images: DraftImage[] } | undefined>(undefined);
   const [model, setModel] = useState("");const [thinking,setThinking]=useState<string>();const [changing,setChanging]=useState(false);
+  const composerArea = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null); const follow = useRef(true); const navigatingUntil=useRef(0); const attach = useRef<HTMLInputElement>(null); const draftRef = useRef(""); const pendingNew = useRef<string | undefined>(undefined);
   const [atBottom,setAtBottom]=useState(true);
   useEffect(() => {
@@ -297,7 +383,27 @@ function Conversation({ workspace, mode, onModeChange, onAddWorkspace, onSetting
     observer.observe(el);observer.observe(content);return()=>observer.disconnect();
   },[app.loading,Boolean(snapshot?.messages.length||app.history?.length)]);
   const childRecords = record ? app.state?.sessions.filter(s => s.parentId === record.id && s.status === "running") || [] : [];
-  const question=app.requests.find(request=>{if(request.type!=="question"||!record)return false;let id=request.sessionId;while(id){if(id===record.id)return true;id=app.state?.sessions.find(r=>r.id===id)?.parentId;}return false;});
+  const questions = record ? app.requests.filter(request => questionSessions(request, app.state?.sessions).some(r => r.id === record.id)) : [];
+  const question = questions.find(request => request.id === questionTarget?.id) ?? questions[0];
+  useEffect(() => {
+    const capture = app.browserCapture;
+    if (!capture || app.page !== "workbench") return;
+    if (capture.sessionId !== app.activeId || capture.workspaceId !== workspace?.id) {
+      useApp.setState({ browserCapture: undefined });
+      return;
+    }
+    if (sending || capture.sessionId && composerReady !== capture.sessionId) return;
+    const context = `网页元素\n页面：${capture.url}\n选择器：${capture.selector}`;
+    const text = draftRef.current ? `${draftRef.current}\n\n${context}` : context;
+    draftRef.current = text;
+    setDraft(text);
+    const image: DraftImage = { type: "image", id: localId(), name: "网页元素截图", mimeType: "image/jpeg", data: capture.image };
+    setImages(current => [...current, image]);
+    useApp.setState({ browserCapture: undefined });
+    requestAnimationFrame(() => {
+      if (useApp.getState().activeId === capture.sessionId) composerArea.current?.querySelector<HTMLElement>('[role="textbox"][aria-label="任务输入"]')?.focus();
+    });
+  }, [app.browserCapture, app.activeId, app.page, workspace?.id, composerReady, sending]);
   const history = !record && workspace ? (app.state?.sessions || []).filter(s=>s.workspaceId===workspace.id&&!s.parentId&&!s.archived).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)) : [];
   const setText = (text: string) => { setDraft(text); draftRef.current = text; };
   const addFiles = async (files: File[]):Promise<string[]> => {
@@ -309,24 +415,24 @@ function Conversation({ workspace, mode, onModeChange, onAddWorkspace, onSetting
         if(!workspace)throw Error("请先选择工作区");
         const result=await api<{paths:string[]}>(`/files/${workspace.id}/attach`,{files:[{name:file.name,data}]});paths.push(...result.paths);continue;
       }
-      setImages(current => [...current, { type: "image", id: crypto.randomUUID(), data, mimeType: file.type, name: file.name }]);
+      setImages(current => [...current, { type: "image", id: localId(), data, mimeType: file.type, name: file.name }]);
     }
     return paths;
   };
   const waitingModel=!app.catalog?.models.length&&!snapshot?.model&&(app.loading||app.modelsLoading);
   const send = async () => {
-    if (!workspace) { onAddWorkspace(); return; } if (waitingModel) return; if (!app.catalog?.models.length && !snapshot?.model) { onSettings(); return; } if (!draft.trim() && !images.length || sending) return;
+    if (!workspace) { onAddWorkspace(); return; } if (waitingModel) return; if (!app.catalog?.models.length && !snapshot?.model) { onSettings(); return; } if (!draft.trim() && !images.length || sending || changingRole) return;
     if (images.some(i => i.missing || !i.data)) { app.fail("图片附件已丢失，请移除缺失图片后再发送。草稿文本已保留。"); return; }
     const text = draft; const attachments = images; let targetId = record?.id; setSending(true);
     try {
       let id = record?.id;
-      if (!id) { const created = await api<SessionRecord>("/sessions", { workspaceId: workspace.id, mode, model:selectedModelId, thinking:thinkingLevel }); id = created.id; targetId = id; pendingNew.current = id; await app.select(id); }
+      if (!id) { const created = await api<SessionRecord>("/sessions", { workspaceId: workspace.id, mode, model:selectedModelId, thinking:thinkingLevel, roleId:role?.id }); id = created.id; targetId = id; pendingNew.current = id; await app.select(id); setDraftRoleId(undefined); }
       await api(`/sessions/${id}/prompt`, { text, images: attachments.map(({ type, data, mimeType }) => ({ type, data, mimeType })), behavior: "followUp" });
       if (useApp.getState().activeId === targetId) { if (draftRef.current === text) setText(""); setImages([]); }
     } catch (error) { app.fail(error); } finally { pendingNew.current = undefined; setSending(false); }
   };
   const queueAction = async (id: string, operation: "edit" | "send" | "delete" | "move", targetId?: string) => {
-    if (!record || sending || composerReady !== record.id) return;
+    if (!record || sending || changingRole || composerReady !== record.id) return;
     const sessionId = record.id; setSending(true);
     try {
       const composer = await api<{ text: string; images: DraftImage[] }>(`/sessions/${sessionId}/queue`, { operation, id, targetId, ...(operation === "edit" ? { draft, images } : {}) });
@@ -383,14 +489,17 @@ function Conversation({ workspace, mode, onModeChange, onAddWorkspace, onSetting
         return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>{round.filter(m=>m.role==="user").map((m,i)=>render(m,i))}{process.length>0?<details className={css["turn-process"]} open={!finished}><summary className={css["turn-status"]} aria-label={`${label}，展开或收起执行过程`}>{label}<ChevronDown size={12}/></summary><div className={css["turn-process-body"]}>{process.map((m,i)=>render(m,i))}</div></details>:finished&&final&&<div className={css["turn-status"]}>{label}</div>}{final&&render({...final,content:finalParts.filter(p=>p.type!=="thinking")},round.length,round)}</div>;
       })}{busy && <RunningIndicator retry={snapshot?.execution?.retry}/>}</div>}
     </div>{!atBottom&&messages.length>0&&<Button className={css["jump-latest"]} variant="outline" size="sm" onClick={()=>{follow.current=true;navigatingUntil.current=0;scroll.current!.scrollTop=scroll.current!.scrollHeight;setAtBottom(true);}}><ChevronDown size={14}/>回到最新</Button>}</div>
-    {childRecords.length > 0 && <div className={classes("child-strip")}><GitFork size={14} /><span>子任务</span>{childRecords.map(child => <button key={child.id} onClick={() => openSubagent(child.id)}><span className={classes(`tiny-dot ${child.status}`)} />{child.title}<ChevronRight size={12} /></button>)}</div>}
-    <div className={classes("composer-area")}><QuestionCard request={question}/><div className={css["composer-context"]} role="group" aria-label="任务项目与运行模式"><Menu label="选择工作区" buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||"选择工作区"}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>切换项目以新建任务</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>添加工作区</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)useApp.setState({workspaceId:w.id,activeId:"",snapshot:undefined,history:undefined,loading:false});}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu label="运行模式" mode={mode} onChange={onModeChange} disabled={busy||sending}/></div>{Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label="待发送队列"><div className={css["queue-heading"]}><Workflow size={12}/><span>待发送 · {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
+    {childRecords.length > 0 && <div className={classes("child-strip")}><GitFork size={14} /><span>子任务</span>{childRecords.map(child => <SubagentEntry key={child.id} child={child} compact/>)}</div>}
+    <div ref={composerArea} className={classes("composer-area")}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label="任务项目、运行模式与角色"><Menu label="选择工作区" buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||"选择工作区"}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>切换项目以新建任务</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>添加工作区</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)useApp.setState({workspaceId:w.id,activeId:"",snapshot:undefined,history:undefined,loading:false});}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu label="运行模式" mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label="选择角色" buttonProps={{disabled:busy||sending||changingRole,title:busy?"等待当前运行结束后切换角色":role?.name}} trigger={<><span>{role ? `角色：${role.name}` : defaultRoleName}</span><ChevronDown size={12}/></>}>
+      <MenuItem selected={!role} onClick={()=>void changeRole()}>{defaultRoleName}</MenuItem>
+      {roles.map(item=><MenuItem key={item.id} title={item.name} selected={role?.id===item.id} onClick={()=>void changeRole(item.id)}><span className={css["workspace-option-name"]}>{item.name}</span></MenuItem>)}
+    </Menu></div>{Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label="待发送队列"><div className={css["queue-heading"]}><Workflow size={12}/><span>待发送 · {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
         onDragOver={e=>{if(!queueDrag||sending)return;e.preventDefault();e.dataTransfer.dropEffect="move";if(queueDrag.targetId!==item.id)setQueueDrag({...queueDrag,targetId:item.id});}}
         onDrop={e=>{if(!queueDrag)return;e.preventDefault();const id=queueDrag.id;setQueueDrag(undefined);if(id!==item.id)void queueAction(id,"move",item.id);}}>
         <Menu label={`调整第 ${index+1} 条待发送消息顺序`} className={css["queue-sort-handle"]} trigger={<GripVertical size={14}/>} buttonProps={{title:"拖动排序，或点击上移 / 下移",draggable:!sending,disabled:sending||record!.pending!.length<2,onDragStart:e=>{e.dataTransfer.setData("application/x-pi-desk-queue",item.id);e.dataTransfer.effectAllowed="move";setQueueDrag({id:item.id,targetId:item.id});},onDragEnd:()=>setQueueDrag(undefined)}}><MenuItem disabled={sending||index===0} onClick={()=>void queueAction(item.id,"move",record!.pending![index-1].id)}>上移</MenuItem><MenuItem disabled={sending||index===record!.pending!.length-1} onClick={()=>void queueAction(item.id,"move",record!.pending![index+1].id)}>下移</MenuItem></Menu><span className={css["queue-text"]} title={item.text}><small>{index+1}.</small><span>{item.text||"图片任务"}</span>{item.images.length>0&&<small>{item.images.length} 张图片</small>}{item.paused&&<small>已暂停</small>}</span><div className={css["queue-actions"]}><IconButton icon={Edit} label={`重新编辑第 ${index+1} 条待发送消息`} disabled={sending||composerReady!==record!.id} onClick={()=>void queueAction(item.id,"edit")}/><IconButton icon={ArrowUp} label={`立即发送第 ${index+1} 条待发送消息`} title="立即发送，在当前工具调用结束后处理" disabled={sending} onClick={()=>void queueAction(item.id,"send")}/><IconButton icon={Trash2} label={`删除第 ${index+1} 条待发送消息`} disabled={sending} onClick={()=>void queueAction(item.id,"delete")}/></div></div>)}</div></section>}<div className={classes("composer")} onDragOver={e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); void addFiles(Array.from(e.dataTransfer.files)).then(paths=>{if(paths.length)setText(draftRef.current+" "+paths.map(fileReference).join(" ")+" ");}).catch(app.fail); } }}>
       {images.length > 0 && <div className={classes("attachment-list")}>{images.map((image,i) => <div key={image.id}>{image.missing ? <span className={classes("inline-error")}>图片丢失：{image.name}</span> : <ImagePreview src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} />}<IconButton icon={X} label={`移除 ${image.name}`} onClick={() => setImages(images.filter((_,j) => i !== j))} /></div>)}</div>}
-      <Editor key={record?.id||workspace?.id} workspaceId={workspace?.id} fileRequest={fileRequest} value={draft} disabled={sending} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?"补充说明或创建下一条任务，@ 引用文件…":"发消息或创建任务，@ 引用文件"}/>
-      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label="添加文件或调用指令" trigger={<Plus size={18}/>}><MenuItem onClick={()=>attach.current?.click()}><Paperclip size={16}/>添加图片</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>引用项目文件</MenuItem><MenuSeparator/><MenuLabel>调用指令</MenuLabel>{(snapshot?.resources.prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{mode==="standard"&&<><MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>设置目标 /goal</MenuItem><MenuItem onClick={()=>setText("/todo")}><List size={16}/>待办 /todo</MenuItem></>}</Menu><button className={classes("permission-label")} title={workspace?.remote?"命令在 SSH 远端执行，本机插件与 MCP 在本机运行。目录不构成系统沙箱。":"Agent 可以在本机执行命令。目录不构成系统沙箱。"}><ShieldCheck size={14}/><span>完全权限</span></button></div><div className={classes("composer-options")}><Menu label="选择模型" buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||"选择模型"}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">保存中</small>}<ChevronDown size={12}/></>}><Menu label="模型" buttonProps={{disabled:changing||sending}} trigger={<><span>模型</span><span className={css["model-menu-value"]}>{selectedModel?.name||"未选择"}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>尚无可用模型</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>模型设置</MenuItem></Menu><Menu label="推理等级" buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length&&!app.modelsError,"aria-busy":thinkingLoading||changing}} trigger={<><span>推理等级</span><span className={css["model-menu-value"]}>{thinkingLoading?"加载中":thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?"加载失败":"不可用"}</span>{changing&&<small role="status">保存中</small>}<ChevronRight size={14}/></>}>{app.modelsError&&<><MenuLabel>{app.modelsError}</MenuLabel><MenuItem onClick={()=>void app.loadModels().catch(()=>{})}>重新加载模型</MenuItem><MenuSeparator/></>}{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==thinkingLevel){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e=>{void addFiles(Array.from(e.target.files||[])).catch(app.fail);e.target.value="";}}/>{busy&&<button className={classes("send-button stop-button")} aria-label="停止运行及所有子任务" onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?"加入发送队列":"发送任务"} disabled={sending||waitingModel||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
+      <Editor key={record?.id||workspace?.id} workspaceId={workspace?.id} fileRequest={fileRequest} value={draft} disabled={sending} commands={commands} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?"补充说明或创建下一条任务，@ 引用文件…":"发消息或创建任务，@ 引用文件，/ 调用指令"}/>
+      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label="添加文件或调用指令" trigger={<Plus size={18}/>}><MenuItem onClick={()=>attach.current?.click()}><Paperclip size={16}/>添加图片</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>引用项目文件</MenuItem><MenuSeparator/><MenuLabel>调用指令</MenuLabel>{(snapshot?.resources.prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{mode==="standard"&&<><MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>设置目标 /goal</MenuItem><MenuItem onClick={()=>setText("/todo")}><List size={16}/>待办 /todo</MenuItem></>}</Menu><button className={classes("permission-label")} title={workspace?.remote?"命令在 SSH 远端执行，本机插件与 MCP 在本机运行。目录不构成系统沙箱。":"Agent 可以在本机执行命令。目录不构成系统沙箱。"}><ShieldCheck size={14}/><span>完全权限</span></button></div><div className={classes("composer-options")}><Menu label="选择模型" buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||"选择模型"}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">保存中</small>}<ChevronDown size={12}/></>}><Menu label="模型" buttonProps={{disabled:changing||sending}} trigger={<><span>模型</span><span className={css["model-menu-value"]}>{selectedModel?.name||"未选择"}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>尚无可用模型</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>模型设置</MenuItem></Menu><Menu label="推理等级" buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length&&!app.modelsError,"aria-busy":thinkingLoading||changing}} trigger={<><span>推理等级</span><span className={css["model-menu-value"]}>{thinkingLoading?"加载中":thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?"加载失败":"不可用"}</span>{changing&&<small role="status">保存中</small>}<ChevronRight size={14}/></>}>{app.modelsError&&<><MenuLabel>{app.modelsError}</MenuLabel><MenuItem onClick={()=>void app.loadModels().catch(()=>{})}>重新加载模型</MenuItem><MenuSeparator/></>}{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==thinkingLevel){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e=>{void addFiles(Array.from(e.target.files||[])).catch(app.fail);e.target.value="";}}/>{busy&&<button className={classes("send-button stop-button")} aria-label="停止运行及所有子任务" onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?"加入发送队列":"发送任务"} disabled={sending||changingRole||waitingModel||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
     </div>
       {record && (snapshot||app.loading) && <Stats key={record.id} snapshot={snapshot} tasks={tasks} />}
     </div>
@@ -417,12 +526,26 @@ function FileChanges({messages}:{messages:ChatMessage[]}) {
   return <section className={css["changed-files"]} aria-label="本轮修改文件"><header><FileCode2 size={15}/><strong>本轮修改 {files.size} 个文件</strong></header>{[...files.values()].map(file=><details key={file.path}><summary><File size={14}/><code>{file.path}</code><span>{[file.edit?`编辑 ${file.edit} 次`:"",file.write?`写入 ${file.write} 次`:""].filter(Boolean).join(" · ")}</span><ChevronDown size={12}/></summary>{file.diffs.length?<Code text={file.diffs.join("\n\n")} diff/>:<p>此工具记录未保存可展示的修改内容。</p>}</details>)}<p>依据本轮成功的 edit / write 调用汇总。</p></section>;
 }
 function openSubagent(id:string) {if(useApp.getState().subagentId!==id)useApp.setState({subagentId:id,subagentSnapshot:undefined});}
+function SubagentEntry({ child, compact = false }: { child: SessionRecord; compact?: boolean }) {
+  const status = { running: "执行中", idle: "已完成", paused: "已暂停", error: "失败" }[child.status];
+  const waiting = useApp(s => s.requests.some(request => questionSessions(request, s.state?.sessions).some(r => r.id === child.id)));
+  const progress = useApp(s => s.subagentProgress[child.id]);
+  const summary = waiting ? "待回复" : child.status === "running" ? progress : undefined;
+  return <button type="button" aria-label={`查看子任务：${child.title}${summary ? `，${summary}` : compact ? "" : `，${status}`}`} onClick={() => openSubagent(child.id)}>
+    <span className={classes(`tiny-dot ${child.status}`)} aria-hidden="true"/>
+    <span className={css["subagent-entry"]}><span>{child.title}</span>{summary && <small title={summary}>{summary}</small>}</span>
+    {!compact && !waiting && <small>{status}</small>}<ChevronRight size={12} aria-hidden="true"/>
+  </button>;
+}
 function SubagentCall({call,result,parentId}:{call:Content;result?:ChatMessage;parentId:string}) {
-  const app=useApp(({state})=>({state}));let ids:string[]=[];
-  try {const content=typeof result?.content==="string"?result.content:result?.content.filter(part=>part.type==="text").map(part=>part.text).join("\n");const value=JSON.parse(content||"[]");ids=(Array.isArray(value)?value:[value]).map(item=>item.id).filter((id:unknown)=>typeof id==="string");}catch{}
+  const app=useApp(({state})=>({state}));
+  let outcomes:{id?:string;status?:string;result?:string;started?:boolean;reused?:boolean}[]=[];
+  try {const content=typeof result?.content==="string"?result.content:result?.content.filter(part=>part.type==="text").map(part=>part.text).join("\n");const value=JSON.parse(content||"[]");outcomes=(Array.isArray(value)?value:[value]).filter(item=>item && typeof item==="object");}catch{}
+  const ids=outcomes.map(item=>item.id);
   const children=(app.state?.sessions||[]).filter(record=>record.parentId===parentId&&(record.parentToolCallId===call.id&&Boolean(call.id)||ids.includes(record.id)));
-  const status:Record<string,string>={running:"执行中",idle:"已完成",paused:"已暂停",error:"失败"};
-  return <div className={classes("tool-call subagent-call")}><button type="button" disabled={!children.length} aria-label="查看 subagent 对话" onClick={()=>openSubagent(children[0].id)}><GitFork size={14}/><code>subagent</code><span>{children.length?`${children.length} 个子任务`:result?.isError?"委派失败":"正在创建子任务…"}</span><ChevronRight size={14}/></button>{children.map(child=><button type="button" key={child.id} aria-label={`查看子任务：${child.title}`} onClick={()=>openSubagent(child.id)}><span className={classes(`tiny-dot ${child.status}`)}/><span>{child.title}</span><small>{status[child.status]}</small><ChevronRight size={12}/></button>)}{result?.isError&&<p role="alert" className={css["inline-error"]}>{typeof result.content==="string"?result.content:result.content.map(part=>part.text||"").join("\n")}</p>}</div>;
+  return <div className={classes("tool-call subagent-call")}><button type="button" disabled={!children.length} aria-label="查看 subagent 对话" onClick={()=>openSubagent(children[0].id)}><GitFork size={14}/><code>subagent</code><span>{children.length?`${children.length} 个子任务`:result?.isError?"委派失败":result?"委派已结束":"正在创建子任务…"}</span><ChevronRight size={14}/></button>{children.map(child=><SubagentEntry key={child.id} child={child}/>)}
+    {outcomes.map((item,index)=>(item.status==="skipped"||item.started===false||item.reused)&&<p key={index}>第 {index+1} 项 · {item.result}</p>)}
+    {result?.isError&&<p role="alert" className={css["inline-error"]}>{typeof result.content==="string"?result.content:result.content.map(part=>part.text||"").join("\n")}</p>}</div>;
 }
 function RunningIndicator({retry,children="正在处理任务…"}:{retry?:TraceEntry;children?:ReactNode}) {
   const [now,setNow]=useState(Date.now);
@@ -459,9 +582,9 @@ function Message({message,execution,footer,busy,calls,results,sessionId,readOnly
   const mutate=async(resend=false)=>{const app=useApp.getState();if(!action||!message.entryId||pending)return;setPending(true);setError("");try{await api(`/sessions/${app.activeId}/message`,{operation:resend?"resend":action,entryId:message.entryId,text:action==="edit"?text:undefined});setAction(undefined);await app.refresh();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   if(message.role==="compactionSummary")return <details className={css["compaction-divider"]} data-message-role={message.role} data-message-id={message.entryId}><summary aria-label="上下文已压缩，展开或收起压缩摘要"><span className={css["compaction-label"]}><ChevronRight size={14}/><strong>上下文已压缩</strong>{message.tokensBefore!==undefined&&<span>· 压缩前 {message.tokensBefore.toLocaleString("zh-CN")}</span>}{message.estimatedTokensAfter!==undefined&&<span>· 压缩后约 {message.estimatedTokensAfter.toLocaleString("zh-CN")}</span>}{message.timestamp!==undefined&&<time dateTime={new Date(message.timestamp).toISOString()}>· {new Date(message.timestamp).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})}</time>}</span></summary><div className={css["compaction-summary"]}><Markdown text={message.summary||""}/></div></details>;
   if(message.role==="toolResult")return calls.has(message.toolCallId||"")?null:<ToolCall result={message}/>;
-  return <article className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>思考过程<ChevronDown size={12}/></summary><Markdown text={part.thinking||""}/></details>:part.type==="toolCall"&&part.name==="subagent"?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt="消息附件"/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> · 连续出现 {message.errorCount} 次</small>}</p>}</div>
+  return <article className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>思考过程<ChevronDown size={12}/></summary><Markdown text={part.thinking||""}/></details>:part.type==="toolCall"&&part.name==="subagent"&&(part.arguments as {action?:string} | undefined)?.action!=="list_roles"?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt="消息附件"/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> · 连续出现 {message.errorCount} 次</small>}</p>}</div>
     {message.contextExcluded&&message.errorMessage!=="Connection error."&&<p className={css["excluded-note"]}>已从上下文排除</p>}
-    {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?"用户消息操作":"回复操作"}><IconButton icon={copied?Check:Copy} label={copied?"已复制":"复制"} disabled={!allText} onClick={()=>void navigator.clipboard.writeText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label="编辑" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label="删除" disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label="从上下文中排除" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={`从此${noun}创建分支`} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{new Date(message.timestamp).toLocaleString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false})}</time>}</span></div>}
+    {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?"用户消息操作":"回复操作"}><IconButton icon={copied?Check:Copy} label={copied?"已复制":"复制"} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label="编辑" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label="删除" disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label="从上下文中排除" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={`从此${noun}创建分支`} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{new Date(message.timestamp).toLocaleString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false})}</time>}</span></div>}
     <Dialog open={Boolean(action)} onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?`编辑${noun}`:action==="delete"?`删除${noun}`:"从上下文中排除"}</DialogTitle><DialogDescription>{action==="edit"?canResend?"保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。":"保存后，后续轮次将使用修改后的内容，不会自动重新执行。":action==="delete"?`从当前对话及后续上下文移除这条${noun}。Pi 原始历史记录仍会保留。`:`保留这条${noun}在页面中的显示，后续模型请求不再使用它。`}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={`${noun}内容`} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>取消</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?"正在保存…":action==="edit"?"保存修改":action==="delete"?"确认删除":"确认排除"}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>保存并重发</Button>}</DialogFooter></DialogContent></Dialog>
   </article>;
 }
@@ -546,9 +669,13 @@ function PdfPreview({base64}:{base64:string}){
   return url?<iframe className={css["pdf-preview"]} title="PDF 文件预览" src={url}/>:null;
 }
 interface BrowserTab {id:string;title:string;url:string;requestedUrl?:string}
-function BrowserPanel({tab,onTabs}:{tab:BrowserTab;onTabs:(tabs:BrowserTab[])=>void}) {
+function BrowserPanel({tab,onTabs,onCapture}:{tab:BrowserTab;onTabs:(tabs:BrowserTab[])=>void;onCapture:(capture:ComposerCapture)=>void}) {
   const selected=tab.id;const [address,setAddress]=useState(""),[available,setAvailable]=useState(true),[error,setError]=useState(""),[pending,setPending]=useState(false);
-  const [frame,setFrame]=useState<{id:string;image:string;width:number;height:number}>();
+  const [frame,setFrame]=useState<{id:string;url:string;image:string;width:number;height:number}>();
+  const [picking, setPicking] = useState(false);
+  const captureRequest = useRef<AbortController>(undefined);
+  const canPick = useApp(s => Boolean(s.workspaceId) && !s.loading);
+  const screen = useRef<HTMLTextAreaElement>(null);
   const viewport=useRef<HTMLDivElement>(null),current=useRef(selected),queue=useRef(Promise.resolve()),refresh=useRef<()=>Promise<void>>(async()=>{});
   const actual=tab.url;
   useEffect(()=>{setAddress(actual&&actual!=="about:blank"?actual:"");},[actual,selected]);
@@ -565,25 +692,47 @@ function BrowserPanel({tab,onTabs}:{tab:BrowserTab;onTabs:(tabs:BrowserTab[])=>v
     };
     refresh.current=update;
     const tick=async()=>{try{await update();}catch(e){if(!controller.signal.aborted)setError((e as Error).message);}finally{if(!controller.signal.aborted)timer=setTimeout(tick,1000);}};
-    void tick();return()=>{controller.abort();clearTimeout(timer);};
+    void tick();return()=>{controller.abort();captureRequest.current?.abort();clearTimeout(timer);};
   },[]);
   const command=(action:string,extra:Record<string,unknown>={})=>{
     const id=current.current;setPending(true);setError("");
     queue.current=queue.current.then(async()=>{await api("/browser",{action,id,...extra});if(!["pointer","keyboard","scroll"].includes(action))await refresh.current();}).catch(e=>{if((e as Error).name!=="AbortError")setError((e as Error).message);}).finally(()=>setPending(false));
   };
+  const pick = async (x: number, y: number) => {
+    if (!frame || !canPick || pending || captureRequest.current) return;
+    const { activeId, workspaceId } = useApp.getState();
+    const controller = captureRequest.current = new AbortController();
+    setPending(true);
+    setError("");
+    try {
+      const { id, url, width, height } = frame;
+      const capture = await api<BrowserCapture>("/browser", { action: "pick", id, url, width, height, x, y }, "POST", controller.signal);
+      const current = useApp.getState();
+      if (!controller.signal.aborted && current.activeId === activeId && current.workspaceId === workspaceId) {
+        setPicking(false);
+        onCapture({ ...capture, sessionId: activeId, workspaceId });
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setError((error as Error).message);
+    } finally {
+      captureRequest.current = undefined;
+      if (!controller.signal.aborted) setPending(false);
+    }
+  };
   return <section className={css["browser-panel"]} role="tabpanel" aria-label="浏览器">
-    <form className={css["browser-toolbar"]} onSubmit={e=>{e.preventDefault();if(address.trim())command("navigate",{url:/^https?:\/\//i.test(address.trim())?address.trim():"https://"+address.trim()});}}><IconButton icon={ArrowLeft} label="浏览器后退" disabled={!selected||pending} onClick={()=>command("back")}/><IconButton icon={ArrowRight} label="浏览器前进" disabled={!selected||pending} onClick={()=>command("forward")}/><IconButton icon={RotateCcw} label="刷新浏览器页面" disabled={!selected||pending} onClick={()=>command("reload")}/><Input aria-label="浏览器地址" placeholder="输入网址" value={address} onChange={e=>setAddress(e.target.value)} disabled={!available}/><IconButton icon={ArrowRight} label="打开网址" type="submit" disabled={!available||!address.trim()||pending}/></form>
+    <form className={css["browser-toolbar"]} onSubmit={e=>{e.preventDefault();if(address.trim())command("navigate",{url:/^https?:\/\//i.test(address.trim())?address.trim():"https://"+address.trim()});}}><IconButton icon={ArrowLeft} label="浏览器后退" disabled={!selected||pending} onClick={()=>command("back")}/><IconButton icon={ArrowRight} label="浏览器前进" disabled={!selected||pending} onClick={()=>command("forward")}/><IconButton icon={RotateCcw} label="刷新浏览器页面" disabled={!selected||pending} onClick={()=>command("reload")}/><IconButton icon={Search} label="点选网页元素" aria-pressed={picking} disabled={!canPick||pending||!frame||frame.url==="about:blank"} onClick={()=>{setPicking(!picking);setError("");if(!picking)screen.current?.focus();}}/><Input aria-label="浏览器地址" placeholder="输入网址" value={address} onChange={e=>setAddress(e.target.value)} disabled={!available}/><IconButton icon={ArrowRight} label="打开网址" type="submit" disabled={!available||!address.trim()||pending}/></form>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
     <div ref={viewport} className={css["browser-viewport"]}>
-      {frame?.id===selected?<textarea className={css["browser-screen"]} aria-label="浏览器页面，点击后可输入或滚动" defaultValue="" spellCheck={false} style={{backgroundImage:`url("${frame.image}")`}}
-        onPointerDown={e=>{if(e.button!==0)return;const rect=e.currentTarget.getBoundingClientRect();command("pointer",{x:(e.clientX-rect.left)*frame.width/rect.width,y:(e.clientY-rect.top)*frame.height/rect.height});}}
-        onChange={e=>{if((e.nativeEvent as InputEvent).isComposing)return;if(e.target.value)command("keyboard",{text:e.target.value});e.target.value="";}}
-        onKeyDown={e=>{if(e.nativeEvent.isComposing||["Shift","Control","Alt","Meta","Dead","Process"].includes(e.key))return;if(e.key==="Tab"||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="v")return;e.stopPropagation();if(e.key.length===1&&!e.ctrlKey&&!e.metaKey&&!e.altKey)return;e.preventDefault();command("keyboard",{key:[e.ctrlKey?"Control":"",e.metaKey?"Meta":"",e.altKey?"Alt":"",e.shiftKey?"Shift":"",e.key===" "?"Space":e.key].filter(Boolean).join("+")});}}
-        onWheel={e=>command("scroll",{x:e.deltaX,y:e.deltaY})}/>:<div className={css["file-loading"]}>{!available?"未找到 Chrome / Edge / Chromium，请先安装浏览器。":selected?<><LoaderCircle size={20} className={css.spin}/><span>正在加载网页…</span></>:<span>输入网址，或等待 Agent 打开网页。</span>}</div>}
+      {picking&&<p className={css["browser-pick-hint"]} role="status">{pending?"正在截取元素…":"点击网页元素以添加到草稿。Enter 选中画面中心，Esc 退出。"}</p>}
+      {frame?.id===selected?<textarea ref={screen} className={css["browser-screen"]} data-picking={picking||undefined} aria-label={picking?"点选元素，或按 Enter 选中画面中心":"浏览器页面，点击后可输入或滚动"} defaultValue="" spellCheck={false} style={{backgroundImage:`url("${frame.image}")`}}
+        onPointerDown={e=>{if(e.button!==0)return;const rect=e.currentTarget.getBoundingClientRect();const x=(e.clientX-rect.left)*frame.width/rect.width,y=(e.clientY-rect.top)*frame.height/rect.height;if(picking){e.preventDefault();void pick(x,y);}else command("pointer",{x,y});}}
+        onChange={e=>{if((e.nativeEvent as InputEvent).isComposing)return;if(e.target.value&&!picking)command("keyboard",{text:e.target.value});e.target.value="";}}
+        onKeyDown={e=>{if(picking){if(e.key==="Tab")return;e.stopPropagation();e.preventDefault();if(e.key==="Escape"&&!pending){setPicking(false);setError("");}else if(e.key==="Enter")void pick(frame.width/2,frame.height/2);return;}if(e.nativeEvent.isComposing||["Shift","Control","Alt","Meta","Dead","Process"].includes(e.key))return;if(e.key==="Tab"||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="v")return;e.stopPropagation();if(e.key.length===1&&!e.ctrlKey&&!e.metaKey&&!e.altKey)return;e.preventDefault();command("keyboard",{key:[e.ctrlKey?"Control":"",e.metaKey?"Meta":"",e.altKey?"Alt":"",e.shiftKey?"Shift":"",e.key===" "?"Space":e.key].filter(Boolean).join("+")});}}
+        onWheel={e=>{if(!captureRequest.current)command("scroll",{x:e.deltaX,y:e.deltaY});}}/>:<div className={css["file-loading"]}>{!available?"未找到 Chrome / Edge / Chromium，请先安装浏览器。":selected?<><LoaderCircle size={20} className={css.spin}/><span>正在加载网页…</span></>:<span>输入网址，或等待 Agent 打开网页。</span>}</div>}
     </div>
   </section>;
 }
-function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled}:{workspace?:Workspace;onClose?:()=>void;onExpand?:()=>void;full?:boolean;request?:{workspaceId:string;path:string};onRequestHandled?:()=>void}) {
+function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onBrowserCapture}:{workspace?:Workspace;onBrowserCapture:(capture:ComposerCapture)=>void;onClose?:()=>void;onExpand?:()=>void;full?:boolean;request?:{workspaceId:string;path:string};onRequestHandled?:()=>void}) {
   const app=useApp(),browserEnabled=app.state?.preferences.pluginOverrides?.["builtin:browser"]!==false;
   const [selectedPanel,setPanel]=useState("start"),[filesOpen,setFilesOpen]=useState(false),[browsers,setBrowsers]=useState<BrowserTab[]>([]);
   const [files,setFiles]=useState<(FileData&{id:string;version:number})[]>([]),[active,setActive]=useState(""),[directories,setDirectories]=useState<Record<string,FileData>>({}),[expanded,setExpanded]=useState<string[]>([]),[fileView,setFileView]=useState("preview"),[error,setError]=useState(""),[pending,setPending]=useState(false),[loadingDirs,setLoadingDirs]=useState<string[]>([]),[ready,setReady]=useState("");
@@ -612,13 +761,13 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled}:{w
   const loadDirectory=async(path:string)=>{if(!workspace)return;const generation=epoch.current;setLoadingDirs(value=>[...value,path]);try{const result=await list(path);if(generation===epoch.current)setDirectories(value=>({...value,[result.path]:result}));}catch(e){if(generation===epoch.current){lastPath.current=path;setError((e as Error).message);}}finally{if(generation===epoch.current)setLoadingDirs(value=>value.filter(p=>p!==path));}};
   useEffect(()=>{if(!showTree||!path||!workspace||/^(?:[A-Za-z]:|\/)/.test(path))return;const parts=path.split("/").slice(0,-1),parents=parts.map((_,i)=>parts.slice(0,i+1).join("/"));setExpanded(value=>[...new Set([...value,...parents])]);for(const path of ["",...parents])if(!directories[path])void loadDirectory(path);},[showTree,path,workspace?.id]);
   useEffect(()=>{if(showTree)previewTree.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({block:"nearest"});},[showTree,active,directories]);
-  const open=async(path:string)=>{if(!workspace)return;const generation=epoch.current,token=++selection.current;lastPath.current=path;setPanel(path?"file":"files");setError("");setPending(true);try{const file=await read(path);if(generation!==epoch.current||token!==selection.current)return;if(file.entries){setFilesOpen(true);setPanel("files");setDirectories(value=>({...value,[file.path]:file}));setExpanded(value=>[...new Set([...value,...file.path.split("/").map((_,i)=>file.path.split("/").slice(0,i+1).join("/"))])]);}else{const existing=files.find(f=>f.id===active&&f.path===file.path)||files.find(f=>f.path===file.path),item={...file,id:existing?existing.id:crypto.randomUUID(),version:Date.now()};setFiles(value=>value.some(f=>f.id===item.id)?value.map(f=>f.id===item.id?item:f):[...value,item]);setActive(item.id);if(!existing&&/\.html?$/i.test(file.path))setFileView("preview");setPanel("file");}}catch(e){if(generation===epoch.current&&token===selection.current)setError((e as Error).message);}finally{if(generation===epoch.current&&token===selection.current)setPending(false);}};
+  const open=async(path:string)=>{if(!workspace)return;const generation=epoch.current,token=++selection.current;lastPath.current=path;setPanel(path?"file":"files");setError("");setPending(true);try{const file=await read(path);if(generation!==epoch.current||token!==selection.current)return;if(file.entries){setFilesOpen(true);setPanel("files");setDirectories(value=>({...value,[file.path]:file}));setExpanded(value=>[...new Set([...value,...file.path.split("/").map((_,i)=>file.path.split("/").slice(0,i+1).join("/"))])]);}else{const existing=files.find(f=>f.id===active&&f.path===file.path)||files.find(f=>f.path===file.path),item={...file,id:existing?existing.id:localId(),version:Date.now()};setFiles(value=>value.some(f=>f.id===item.id)?value.map(f=>f.id===item.id?item:f):[...value,item]);setActive(item.id);if(!existing&&/\.html?$/i.test(file.path))setFileView("preview");setPanel("file");}}catch(e){if(generation===epoch.current&&token===selection.current)setError((e as Error).message);}finally{if(generation===epoch.current&&token===selection.current)setPending(false);}};
   useEffect(()=>{
     const generation=++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);setDirectories({});setError("");setLoadingDirs([]);setPending(Boolean(workspace));
     if(!workspace)return;
     if(workspace.remote&&!workspace.remote.connected){setPending(false);setError("SSH 未连接，连接后可浏览远端文件。");return;}
     const saved=inspectorLayout(workspace.id);setFileView(saved.view);setExpanded(saved.expanded);
-    void Promise.all([Promise.allSettled(["",...saved.expanded].map(list)),Promise.allSettled(saved.paths.map(read))]).then(([dirs,previews])=>{if(generation!==epoch.current)return;const loaded=previews.flatMap(r=>r.status==="fulfilled"&&!r.value.entries?[r.value]:[]).map(file=>({...file,id:crypto.randomUUID(),version:Date.now()}));setFiles(loaded);setDirectories(Object.fromEntries(dirs.flatMap(r=>r.status==="fulfilled"?[[r.value.path,r.value]]:[])));setActive((loaded.find(f=>f.path===saved.active.replace(/\\/g,"/"))||loaded.at(-1))?.id||"");if(dirs[0].status==="rejected")setError(String(dirs[0].reason.message));setPending(false);setReady(workspace.id);});
+    void Promise.all([Promise.allSettled(["",...saved.expanded].map(list)),Promise.allSettled(saved.paths.map(read))]).then(([dirs,previews])=>{if(generation!==epoch.current)return;const loaded=previews.flatMap(r=>r.status==="fulfilled"&&!r.value.entries?[r.value]:[]).map(file=>({...file,id:localId(),version:Date.now()}));setFiles(loaded);setDirectories(Object.fromEntries(dirs.flatMap(r=>r.status==="fulfilled"?[[r.value.path,r.value]]:[])));setActive((loaded.find(f=>f.path===saved.active.replace(/\\/g,"/"))||loaded.at(-1))?.id||"");if(dirs[0].status==="rejected")setError(String(dirs[0].reason.message));setPending(false);setReady(workspace.id);});
     return()=>{epoch.current++;};
   },[workspace?.id,workspace?.remote?.connected]);
   useEffect(()=>{if(workspace&&ready===workspace.id)localStorage.setItem("pi-desk.layout."+workspace.id,JSON.stringify({tab:"files",paths:files.map(f=>f.path).slice(-20),active:path,view:fileView,expanded}));},[workspace?.id,ready,files,active,fileView,expanded]);
@@ -634,7 +783,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled}:{w
     {files.map(f=><div key={f.id} className={panel==="file"&&f.id===active?css.active:""}><button role="tab" aria-selected={panel==="file"&&f.id===active} tabIndex={panel==="file"&&f.id===active?0:-1} title={f.path} onClick={()=>select(f.id)}>{/\.(?:md|markdown)$/i.test(f.path)?<span aria-hidden="true" className={css["file-type-icon"]}>MD</span>:<File size={15}/>}<span>{f.name||f.path.split("/").at(-1)}</span></button><IconButton icon={X} label={`关闭 ${f.name||f.path}`} onClick={()=>closeFile(f.id)}/></div>)}
     {browserEnabled&&browsers.map(tab=><div key={tab.id} className={browser?.id===tab.id?css.active:""}><button role="tab" aria-selected={browser?.id===tab.id} tabIndex={browser?.id===tab.id?0:-1} title={tab.url} onClick={()=>setPanel(`browser:${tab.id}`)}><LayoutPanelLeft size={15}/><span>{tab.title||"新建浏览器"}</span></button><IconButton icon={X} label={`关闭浏览器：${tab.title||"新建浏览器"}`} onClick={()=>void closeBrowser(tab.id)}/></div>)}
     </div><Menu label="打开工具" className={css["document-add"]} trigger={<Plus size={16}/>}><MenuItem disabled={!workspace} onClick={()=>select("")}><FolderOpen size={16}/>工作区文件</MenuItem>{browserEnabled&&<MenuItem disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={16}/>新建浏览器</MenuItem>}</Menu><div className={css["document-actions"]}>{onExpand&&<IconButton icon={Expand} label={full?"还原右侧面板":"最大化右侧面板"} onClick={onExpand}/>} {onClose&&<IconButton icon={PanelRightClose} label="收起右侧面板" onClick={onClose}/>}</div></div>
-    {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label="开始"><div className={css["inspector-start-actions"]}><Activity size={56}/><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>工作区文件</strong><small>浏览会话工作区的文件</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>新建浏览器</strong><small>打开网页，与 Agent 协同操作</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers}/>:!workspace?<Empty icon={FolderOpen} title="尚未选择工作区"/>:<>
+    {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label="开始"><div className={css["inspector-start-actions"]}><Activity size={56}/><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>工作区文件</strong><small>浏览会话工作区的文件</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>新建浏览器</strong><small>打开网页，与 Agent 协同操作</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers} onCapture={onBrowserCapture}/>:!workspace?<Empty icon={FolderOpen} title="尚未选择工作区"/>:<>
     <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.path:shownPath}</span>{panel==="file"&&path&&<small>{file?.pdf?"PDF":file?.image?"图片":isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||"文本"}</small>}<IconButton icon={RotateCcw} label={panel==="file"?"刷新文件":"刷新文件列表"} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&(isMarkdown||isHtml)&&<Menu label="文件显示方式" className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?"远端 HTML 暂不支持网页效果":file.unsupported||"当前文件不支持网页效果":undefined} onClick={()=>setFileView("preview")}>{isHtml?"网页效果":"Markdown 预览"}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>源代码</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?"隐藏目录树":"显示目录树"} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>setShowTree(!showTree)}/></>}</div>
     <div className={css["file-preview-body"]}>{error?<div className={css["file-error"]} role="alert"><p>无法预览文件：{error}</p><Button variant="outline" size="sm" onClick={()=>void open(lastPath.current)}>重试</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>正在读取…</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):"工作区文件"}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title="HTML 网页预览" sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
     {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label="目录树">{tree("")}</aside>}</div>
@@ -684,10 +833,10 @@ function SettingsDialog({open,onOpenChange,initialTab="appearance"}:{open:boolea
   const enableNotifications=async()=>{setError("");if(notifications){setNotifications(false);localStorage.setItem("pi-desk.notifications","false");return;}try{if(!("Notification" in window))throw Error("当前浏览器不支持通知");const permission=await Notification.requestPermission();if(permission!=="granted")throw Error("未获得通知权限，请在浏览器站点设置中允许通知");setNotifications(true);localStorage.setItem("pi-desk.notifications","true");}catch(error){fail(error);}};
   const [fontSize,setFontSize]=useState(()=>Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14)));const [textFont,setTextFont]=useState(()=>localStorage.getItem("pi-desk.text-font")||"");const [codeFont,setCodeFont]=useState(()=>localStorage.getItem("pi-desk.code-font")||"");const [enter,setEnter]=useState(()=>localStorage.getItem("pi-desk.enter")||"enter");
   useEffect(()=>{let alive=true;if(open){setTab(initialTab);const id=app.activeId;void (id?api<NonNullable<typeof app.snapshot>>(`/sessions/${id}/reload`,{}).then(snapshot=>{if(useApp.getState().activeId===id)useApp.setState({snapshot});}):Promise.resolve()).then(()=>app.loadModels()).catch(error=>{if(alive)fail(error);});}return()=>{alive=false;};},[open,initialTab]);
-  const titles:Record<string,string>={appearance:"外观",agent:"agent设置",models:"模型管理",prompts:"prompt管理",skills:"skills管理",mcp:"mcp管理",plugins:"插件管理",about:"关于软件"};
+  const titles:Record<string,string>={appearance:"外观",agent:"agent设置",roles:"角色",models:"模型管理",prompts:"prompt管理",skills:"skills管理",mcp:"mcp管理",plugins:"插件管理",about:"关于软件"};
   const size=(value:number)=>{const n=Math.max(12,Math.min(18,value));setFontSize(n);document.body.style.setProperty("--ui-font-scale",String(n/14));localStorage.setItem("pi-desk.font-size",String(n));document.body.style.setProperty("--dsh-content-font-size",n+"px");document.body.style.setProperty("--dsh-content-font-delta",n-14+"px");};
   const font=(kind:"text"|"code",value:string)=>{localStorage.setItem(`pi-desk.${kind}-font`,value);document.body.style.setProperty(`--dsh-font-family-${kind}`,value||`var(--dsh-font-family-${kind}-default)`);};
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>设置</DialogTitle><DialogDescription className={classes("sr-only")}>Pi Desk 的外观、agent、模型、prompt、skills、MCP、插件与软件信息。</DialogDescription><nav className={classes("settings-nav")} aria-label="设置">{[["appearance",Sliders],["agent",Sparkles],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
+  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>设置</DialogTitle><DialogDescription className={classes("sr-only")}>Pi Desk 的外观、agent、角色、模型、prompt、skills、MCP、插件与软件信息。</DialogDescription><nav className={classes("settings-nav")} aria-label="设置">{[["appearance",Sliders],["agent",Sparkles],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
     {tab==="appearance"&&<>
       <section className={css["agent-settings-section"]}><h3>界面设置</h3>
@@ -704,6 +853,7 @@ function SettingsDialog({open,onOpenChange,initialTab="appearance"}:{open:boolea
         <div className={css["setting-row"]}><div><strong>代码字号</strong><p>调整文件预览和差异视图的默认字号。</p></div><Select aria-label="代码字号" value={app.code.fontSize} onValueChange={value=>app.setCode({fontSize:Number(value)})}>{[10,11,12,13,14,15,16,17,18].map(n=><option value={n} key={n}>{n} px</option>)}</Select></div>
       </section>
     </>}
+    {tab==="roles"&&<RoleSettings/>}
     {tab==="models"&&<ModelSettings/>}
     {tab==="skills"&&<SkillList key={app.workspaceId}/>}
     {tab==="mcp"&&<McpManager key={app.workspaceId}/>}
@@ -907,36 +1057,178 @@ function PluginManager() {
   return <><p className={css.muted}>开关对所有会话和子 agent 生效；运行中的任务结束后应用。极简模式不加载插件。</p>{error&&<p className={css["inline-error"]} role="alert">{error}</p>}{!plugins&&!error&&<p className={css.muted} role="status">正在发现插件…</p>}{plugins?.length?<div className={css["skill-list"]} aria-label="插件列表">{plugins.map(plugin=><div key={plugin.id} className={css["skill-row"]}><details className={css["skill-item"]} onToggle={e=>{const item=e.currentTarget;if(item.open)void expand(plugin.id).then(()=>requestAnimationFrame(()=>{if(item.isConnected&&item.open)item.scrollIntoView({block:"start"});}));}}><summary aria-label={`插件详情：${plugin.name}`}><span><strong>{plugin.name}</strong><span title={plugin.description}>{plugin.description}</span></span><ChevronRight size={16}/></summary><div className={css["skill-detail"]}><div className={css["skill-path"]}><span>类型</span><span>{plugin.type}</span><span>来源</span><code>{plugin.source}</code><span>路径</span><code>{plugin.path}</code></div>{contents[plugin.id]?.loading?<p className={css.muted} role="status">正在读取详情…</p>:contents[plugin.id]?.error?<p className={css["inline-error"]} role="alert">{contents[plugin.id].error}</p>:contents[plugin.id]?.text!==undefined&&<pre className={css["skill-content"]} tabIndex={0} aria-label={`插件内容：${plugin.name}`}>{contents[plugin.id].text}</pre>}</div></details><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={`启用 ${plugin.name}`} title={`对所有会话启用或禁用 ${plugin.name}`} checked={changing?.id===plugin.id?changing.enabled:app.state?.preferences.pluginOverrides?.[plugin.id]??plugin.enabled} disabled={pending} onChange={e=>void toggle(plugin,e.target.checked)}/></label></div></div>)}</div>:plugins&&<p className={css.muted}>未发现可用插件。</p>}{notice&&<p className={css.muted} role="status">{notice}</p>}</>;
 }
 
+function RoleSettings() {
+  const roles = useApp(s => s.state?.preferences.roles);
+  const [expanded, setExpanded] = useState<string>();
+  const [editor, setEditor] = useState<{ draft: ConversationRole; original: ConversationRole }>();
+  const [removing, setRemoving] = useState<ConversationRole>();
+  const [nextRole, setNextRole] = useState<ConversationRole | "default">();
+  const [defaultPreview, setDefaultPreview] = useState<{ preamble?: string; error?: string }>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const defaultOverride = roles?.find(role => role.id === "default");
+  const draft = editor?.draft ?? (expanded === "default"
+    ? defaultOverride ?? (defaultPreview?.preamble ? { id: "default", name: defaultRoleName, prompt: defaultPreview.preamble } : undefined)
+    : undefined);
+  const dirty = editor && (editor.draft.name !== editor.original.name || editor.draft.prompt !== editor.original.prompt);
+  const creating = expanded === "";
+
+  const showRole = (role: ConversationRole | "default") => {
+    const id = role === "default" ? role : role.id;
+    setExpanded(id);
+    if (draft?.id === id) return;
+    setError("");
+    setNotice("");
+    setEditor(role === "default" ? undefined : { draft: role, original: role });
+    if (role === "default" && !defaultOverride && !defaultPreview?.preamble) {
+      setDefaultPreview(undefined);
+      void api<{ preamble: string }>("/roles/default").then(setDefaultPreview).catch(error => setDefaultPreview({ error: error.message }));
+    }
+  };
+  const openRole = (role: ConversationRole | "default") => {
+    if (pending) return;
+    const id = role === "default" ? role : role.id;
+    if (expanded === id) setExpanded(undefined);
+    else if (dirty && draft?.id !== id) setNextRole(role);
+    else showRole(role);
+  };
+  const closeEditor = () => {
+    setExpanded(undefined);
+    setEditor(undefined);
+    setError("");
+  };
+  const updateDraft = (change: Partial<Pick<ConversationRole, "name" | "prompt">>) => {
+    if (draft) setEditor({ original: editor?.original ?? draft, draft: { ...draft, ...change } });
+  };
+  const mutate = async (role: ConversationRole, operation: "save" | "delete" | "restore" = "save") => {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    setNotice("");
+    try {
+      const endpoint = role.id ? `/roles/${role.id}` : "/roles";
+      if (operation === "delete") {
+        await api(endpoint, undefined, "DELETE");
+        if (draft?.id === role.id) closeEditor();
+        setRemoving(undefined);
+      } else {
+        const saved = operation === "restore"
+          ? await api<ConversationRole>(endpoint, undefined, "DELETE")
+          : await api<ConversationRole>(endpoint, { name: role.name, prompt: role.prompt }, role.id ? "PATCH" : "POST");
+        setEditor({ draft: saved, original: saved });
+        setExpanded(saved.id);
+      }
+      setNotice({ save: "已保存角色", delete: "已删除角色", restore: "已恢复默认提示词" }[operation]);
+      const app = useApp.getState();
+      void app.refresh().catch(app.fail);
+    } catch (error) { setError((error as Error).message); }
+    finally { setPending(false); }
+  };
+
+  const sourceEditor = draft && <form className={css["role-editor"]} aria-label={draft.id ? `编辑角色 ${editor?.original.name ?? draft.name}` : undefined} onSubmit={event => {
+    event.preventDefault();
+    void mutate(draft);
+  }}>
+    {draft.id !== "default" && <><label className={css["field-label"]} htmlFor="conversation-role-name">角色名称</label>
+    <Input id="conversation-role-name" required maxLength={80} value={draft.name} disabled={pending} autoFocus={creating}
+      onChange={event => updateDraft({ name: event.target.value })}/></>}
+    <label className={css["field-label"]} htmlFor="conversation-role-prompt">角色提示词</label>
+    <Textarea id="conversation-role-prompt" className={css["resource-editor"]} required maxLength={64 * 1024} value={draft.prompt}
+      disabled={pending} onChange={event => updateDraft({ prompt: event.target.value })}/>
+    <div className={css["settings-actions"]}>
+      <Button type="submit" disabled={pending || !dirty || !draft.name.trim() || !draft.prompt.trim()}>
+        {pending && !removing && <LoaderCircle size={14} className={css.spin}/>}
+        {draft.id ? "保存修改" : "创建角色"}
+      </Button>
+      {creating && <Button variant="outline" disabled={pending} onClick={closeEditor}>取消</Button>}
+      {draft.id === "default" && <Button variant="outline" disabled={pending || !defaultOverride && !dirty}
+        onClick={() => void mutate(draft, "restore")}>恢复默认</Button>}
+    </div>
+    {error && !removing && <p className={css["inline-error"]} role="alert">{error}</p>}
+  </form>;
+  const rows: (ConversationRole | "default")[] = ["default", ...(roles || []).filter(role => role.id !== "default")];
+  return <div className={css["resource-manager"]}>
+    <div className={css["section-heading"]}>
+      <p style={{ flexBasis: "100%" }}>点击角色查看或编辑提示词。修改从下一轮请求生效。</p>
+      <Button size="sm" variant="outline" disabled={pending || creating} onClick={() => openRole({ id: "", name: "", prompt: "" })}><Plus size={14}/>新建角色</Button>
+    </div>
+    {creating && <section className={css["resource-create"]} aria-label="新建角色">{sourceEditor}</section>}
+    <div className={css["skill-list"]} aria-label="角色列表">
+      {rows.map(role => {
+        const builtin = role === "default";
+        const id = builtin ? role : role.id;
+        const name = builtin ? defaultRoleName : role.name;
+        const summary = builtin ? defaultOverride?.prompt || "Pi SDK 默认系统提示词" : role.prompt;
+        return <div className={classes("skill-row resource-file-row")} key={id}>
+          <details className={css["skill-item"]} open={expanded === id}>
+            <summary aria-label={builtin ? name : `展开角色 ${name}`} aria-disabled={pending} onClick={event => { event.preventDefault(); openRole(role); }}>
+              <span><strong title={name}>{name}</strong><span>{summary}</span></span><ChevronRight size={16}/>
+            </summary>
+            {expanded === id && <div className={css["skill-detail"]} style={{ paddingTop: 12 }}>{sourceEditor ||
+              (defaultPreview?.error ? <p className={css["inline-error"]} role="alert">{defaultPreview.error}</p> :
+                <p className={css.muted} role="status">正在读取提示词…</p>)}</div>}
+          </details>
+          {!builtin && <div className={css["skill-actions"]}>
+            <IconButton icon={Trash2} label={`删除角色 ${name}`} disabled={pending} onClick={() => { setRemoving(role); setError(""); }}/>
+          </div>}
+        </div>;
+      })}
+    </div>
+    <Dialog open={Boolean(removing)} onOpenChange={open => { if (!open && !pending) { setRemoving(undefined); setError(""); } }}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>删除角色</DialogTitle><DialogDescription>删除「{removing?.name}」后，使用该角色的会话将切回默认角色。</DialogDescription></DialogHeader>
+        {error && <p className={css["inline-error"]} role="alert">{error}</p>}
+        <DialogFooter>
+          <Button variant="outline" disabled={pending} onClick={() => { setRemoving(undefined); setError(""); }}>取消</Button>
+          <Button variant="destructive" disabled={pending} onClick={() => removing && void mutate(removing, "delete")}>
+            {pending && <LoaderCircle size={14} className={css.spin}/>}确认删除
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog open={nextRole !== undefined} onOpenChange={open => { if (!open) setNextRole(undefined); }}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>放弃未保存的修改？</DialogTitle><DialogDescription>当前修改尚未保存，切换条目会丢弃这些修改。</DialogDescription></DialogHeader>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => setNextRole(undefined)}>继续编辑</Button>
+          <Button variant="destructive" onClick={() => { if (nextRole) showRole(nextRole); setNextRole(undefined); }}>放弃修改</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    {notice && <p className={css["resource-status"]} role="status">{notice}</p>}
+  </div>;
+}
+
 function ResourceManager({mode="prompts"}:{mode?:"prompts"|"agents"}) {
   const roles=mode==="agents",label=roles?"角色":"prompt";
   const app=useApp();const workspace=app.state?.workspaces.find(w=>w.id===app.workspaceId);const [scope,setScope]=useState("project");
-  const [data,setData]=useState<Record<string,{root:string;files:string[];agentDefaults:Record<string,string>}>>();const [path,setPath]=useState("");const [content,setContent]=useState("");const [pending,setPending]=useState(false);const [error,setError]=useState("");const [notice,setNotice]=useState("");const [overwriting,setOverwriting]=useState(false);const [removing,setRemoving]=useState<{file:string;scope:string}>();const [expanded,setExpanded]=useState(""),[creating,setCreating]=useState(false),[original,setOriginal]=useState("");const [nextFile,setNextFile]=useState<{file:string;scope:string}>();const [builtin,setBuiltin]=useState(false);const readVersion=useRef(0);
+  const [data,setData]=useState<Record<string,{root:string;files:string[]}>>();const [path,setPath]=useState("");const [content,setContent]=useState("");const [pending,setPending]=useState(false);const [error,setError]=useState("");const [notice,setNotice]=useState("");const [overwriting,setOverwriting]=useState(false);const [removing,setRemoving]=useState<{file:string;scope:string}>();const [expanded,setExpanded]=useState(""),[creating,setCreating]=useState(false),[original,setOriginal]=useState("");const [nextFile,setNextFile]=useState<{file:string;scope:string}>();const readVersion=useRef(0);
   const endpoint=(source:string)=>`/resources/${workspace?.id}?scope=${source}`;
-  useEffect(()=>{let alive=true;readVersion.current++;setExpanded("");setCreating(false);setNextFile(undefined);setOriginal("");setData(undefined);setPath("");setContent("");setOverwriting(false);setBuiltin(false);setRemoving(undefined);setError("");setNotice("");if(workspace){setPending(true);void Promise.all(["project","user"].map(async source=>[source,await api<{root:string;files:string[];agentDefaults:Record<string,string>}>(endpoint(source))] as const)).then(entries=>{if(alive)setData(Object.fromEntries(entries));}).catch(e=>{if(alive)setError(e.message);}).finally(()=>{if(alive)setPending(false);});}return()=>{alive=false;readVersion.current++;};},[workspace?.id,mode]);
-  const selectFile=async(value:string,source=scope)=>{const version=++readVersion.current;setScope(source);setPath(value);setOverwriting(false);setBuiltin(false);setContent("");setOriginal("");setNotice("");setError("");if(!value)return;setPending(true);try{const result=await api<{text:string;builtin?:boolean;agent:AgentForm}>(endpoint(source)+`&path=${encodeURIComponent(value)}`);if(version===readVersion.current){const text=roles?JSON.stringify(result.agent):result.text;setContent(text);setOriginal(text);setOverwriting(true);setBuiltin(Boolean(result.builtin));}}catch(e){if(version===readVersion.current)setError((e as Error).message);}finally{if(version===readVersion.current)setPending(false);}};
+  useEffect(()=>{let alive=true;readVersion.current++;setExpanded("");setCreating(false);setNextFile(undefined);setOriginal("");setData(undefined);setPath("");setContent("");setOverwriting(false);setRemoving(undefined);setError("");setNotice("");if(workspace){setPending(true);void Promise.all(["project","user"].map(async source=>[source,await api<{root:string;files:string[]}>(endpoint(source))] as const)).then(entries=>{if(alive)setData(Object.fromEntries(entries));}).catch(e=>{if(alive)setError(e.message);}).finally(()=>{if(alive)setPending(false);});}return()=>{alive=false;readVersion.current++;};},[workspace?.id,mode]);
+  const selectFile=async(value:string,source=scope)=>{const version=++readVersion.current;setScope(source);setPath(value);setOverwriting(false);setContent("");setOriginal("");setNotice("");setError("");if(!value)return;setPending(true);try{const result=await api<{text:string;agent:AgentForm}>(endpoint(source)+`&path=${encodeURIComponent(value)}`);if(version===readVersion.current){const text=roles?JSON.stringify(result.agent):result.text;setContent(text);setOriginal(text);setOverwriting(true);}}catch(e){if(version===readVersion.current)setError((e as Error).message);}finally{if(version===readVersion.current)setPending(false);}};
   const showFile=(file:string,source=scope)=>{setCreating(!file);setExpanded(file?source+":"+file:"");if(!file||file!==path||source!==scope)void selectFile(file,source);};
   const openFile=(file:string,source=scope)=>{if((file!==path||source!==scope||creating)&&(overwriting&&content!==original||creating&&Boolean(path||content)))setNextFile({file,scope:source});else showFile(file,source);};
   const fullPath=(file:string,source=scope)=>{const root=data?.[source]?.root;return root?root+(root.includes("\\")?"\\":"/")+file.replaceAll("/",root.includes("\\")?"\\":"/"):file;};
-  const mutate=async(value:Record<string,unknown>,source=scope)=>{setPending(true);setError("");setNotice("");try{if((value.operation==="save"||value.operation==="delete")&&!String(value.path).startsWith(mode+"/"))throw Error(`相对路径必须位于 ${mode}/ 内`);const result=await api<{root:string;files:string[];agentDefaults:Record<string,string>}>(endpoint(source),value);setData(current=>({...current,[source]:result}));setRemoving(undefined);if(value.operation==="delete"&&value.path===path&&source===scope){setExpanded("");setPath("");setContent("");setOriginal("");setOverwriting(false);setBuiltin(false);}if(value.operation==="save"){setOriginal(content);setOverwriting(true);setBuiltin(false);setCreating(false);setExpanded(source+":"+String(value.path));}setNotice(value.operation==="delete"?(roles?"已移除；同名用户角色或内置配置将继续生效":"已移除"):roles?"已保存，下次委派时生效":"已保存");}catch(e){setError((e as Error).message);}finally{setPending(false);}};
+  const mutate=async(value:Record<string,unknown>,source=scope)=>{setPending(true);setError("");setNotice("");try{if((value.operation==="save"||value.operation==="delete")&&!String(value.path).startsWith(mode+"/"))throw Error(`相对路径必须位于 ${mode}/ 内`);const result=await api<{root:string;files:string[]}>(endpoint(source),value);setData(current=>({...current,[source]:result}));setRemoving(undefined);if(value.operation==="delete"&&value.path===path&&source===scope){setExpanded("");setPath("");setContent("");setOriginal("");setOverwriting(false);}if(value.operation==="save"){setOriginal(content);setOverwriting(true);setCreating(false);setExpanded(source+":"+String(value.path));}setNotice(value.operation==="delete"?"已移除":roles?"已保存，下次委派时生效":"已保存");}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   const role:AgentForm=roles&&content?JSON.parse(content):{name:"",description:"",model:"",instructions:""};
   const updateRole=(field:keyof AgentForm,value:string)=>{setContent(JSON.stringify({...role,[field]:value}));if(creating&&field==="name")setPath(value.trim()?`agents/${value.trim()}.md`:"");};
   if(!workspace)return <p className={classes("muted")}>请先在左侧选择工作区，再管理全局或项目资源。</p>;
-  const files=Object.entries(data||{}).flatMap(([source,group])=>group.files.filter(file=>file.startsWith(mode+"/")).map(file=>({file,scope:source,defaultFile:false})));
-  if(roles&&data)for(const file of Object.keys(data.project?.agentDefaults||{}))if(!files.some(row=>row.file===file))files.push({file,scope,defaultFile:true});
+  const files=Object.entries(data||{}).flatMap(([source,group])=>group.files.filter(file=>file.startsWith(mode+"/")).map(file=>({file,scope:source})));
   const confirmRemove=<><p>确认永久删除 {removing?.file}？</p><div className={css["settings-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={pending} onClick={()=>removing&&void mutate({operation:"delete",path:removing.file},removing.scope)}>确认删除</Button></div></>;
-  const sourceEditor=<form className={roles?css["role-editor"]:undefined} onSubmit={event=>{event.preventDefault();void mutate({operation:"save",path,...(roles?{agent:role}:{text:content}),overwrite:overwriting&&!builtin});}}>{roles&&builtin&&<label className={css["field-label"]}>保存位置<Select aria-label="角色保存位置" value={scope} disabled={pending} onValueChange={value=>{setScope(value);setExpanded(value+":"+path);}}><option value="project">项目 .pi</option><option value="user">用户 ~/.pi/agent</option></Select></label>}{roles?<><label className={css["field-label"]} htmlFor="role-name">名称</label><Input id="role-name" aria-label="角色名称" required pattern={creating?"(?:[A-Za-z0-9_]|[\u4e00-\u9fff]|-)+":undefined} title={creating?"支持中文、字母、数字、下划线和连字符":undefined} value={role.name} disabled={pending} onChange={event=>updateRole("name",event.target.value)}/><label className={css["field-label"]} htmlFor="role-description">说明</label><Textarea id="role-description" aria-label="角色说明" rows={2} value={role.description} disabled={pending} onChange={event=>updateRole("description",event.target.value)}/><label className={css["field-label"]} htmlFor="role-model">模型</label><Select id="role-model" aria-label="角色模型" value={role.model} disabled={pending} onValueChange={value=>updateRole("model",value)}><option value="">继承父会话模型</option>{app.catalog?.models.map(model=><option key={`${model.provider}/${model.id}`} value={`${model.provider}/${model.id}`}>{model.name} · {model.provider}</option>)}{role.model&&!app.catalog?.models.some(model=>`${model.provider}/${model.id}`===role.model)&&<option value={role.model}>{role.model}（当前配置）</option>}</Select><label className={css["field-label"]} htmlFor="role-instructions">提示词</label><Textarea id="role-instructions" aria-label="角色提示词" required rows={8} value={role.instructions} disabled={pending} onChange={event=>updateRole("instructions",event.target.value)}/></>:<><label className={css["field-label"]} htmlFor="resource-source">源码</label><Textarea id="resource-source" aria-label="prompt源码" className={css["resource-editor"]} value={content} disabled={pending} onChange={event=>setContent(event.target.value)}/></>}<div className={css["settings-actions"]}><Button type="submit" disabled={pending||!data||!path||!creating&&!overwriting||roles&&(!role.name.trim()||!role.instructions.trim())}>{overwriting?"保存修改":roles?"创建角色":"创建资源"}</Button>{creating&&<Button variant="outline" disabled={pending} onClick={()=>{setCreating(false);void selectFile("");}}>取消</Button>}</div></form>;
-  return <div className={css["resource-manager"]}><div className={css["section-heading"]}><p>{roles?"分别编辑名称、说明、模型和提示词；项目同名角色优先，保存后下次委派生效。":"用户和项目 prompt；点击条目查看或编辑，保存后在新会话或再次打开设置后生效。"}</p><Button size="sm" variant="outline" disabled={pending||!data||creating} onClick={()=>openFile("")}><Plus size={14}/>新建{label}</Button></div>
-    {roles&&<p className={css.muted}>名称用于调用角色；模型默认继承父会话。scout 和 reviewer 始终只读，已有角色的工具权限保持不变。</p>}
-    {creating&&<section className={css["resource-create"]} aria-label={`新建${label}`}><div className={css["resource-controls"]}><label>保存位置<Select aria-label={`${label}保存位置`} value={scope} disabled={pending} onValueChange={setScope}><option value="project">项目 .pi</option><option value="user">用户 ~/.pi/agent</option></Select></label></div><p className={css["settings-path"]}>{data?.[scope]?.root}</p>{!roles&&<><label className={css["field-label"]} htmlFor="resource-path">相对路径</label><Input id="resource-path" value={path} disabled={pending} onChange={e=>{setPath(e.target.value.replaceAll("\\","/"));setOverwriting(false);setBuiltin(false);}} placeholder="prompts/review.md"/></>}{sourceEditor}</section>}
-    {files.length?<div className={css["skill-list"]} aria-label={`${label}列表`}>{files.map(({file,scope:source,defaultFile})=>{const key=source+":"+file;return <div key={key} className={classes("skill-row resource-file-row")}><details className={css["skill-item"]} open={expanded===key}><summary aria-label={`展开${source==="user"?"用户":"项目"}${label}：${file}`} aria-disabled={pending} onClick={e=>{e.preventDefault();if(!pending){if(expanded===key)setExpanded("");else openFile(file,source);}}}><span><strong title={file}>{file.split("/").at(-1)}</strong><span title={fullPath(file,source)}>{defaultFile?"内置默认":source==="user"?"用户":"项目"} · {file}</span></span><ChevronRight size={16}/></summary>{expanded===key&&<div className={css["skill-detail"]}><div className={css["skill-path"]}><span>路径</span><code>{fullPath(file,source)}</code></div>{pending&&!overwriting?<p role="status" className={css.muted}>正在读取内容…</p>:overwriting?sourceEditor:error&&<p className={css["inline-error"]} role="alert">{error}</p>}</div>}</details>{!defaultFile&&<div className={css["skill-actions"]}><IconButton icon={Trash2} label={`删除${source==="user"?"用户":"项目"}${label}：${file}`} disabled={pending} onClick={()=>{setRemoving({file,scope:source});setError("");}}/></div>}</div>;})}</div>:data?<p className={css.muted}>未发现可用的{label}。</p>:!error&&<p className={css.muted} role="status">正在读取{label}…</p>}
+  const sourceEditor=<form className={roles?css["role-editor"]:undefined} onSubmit={event=>{event.preventDefault();void mutate({operation:"save",path,...(roles?{agent:role}:{text:content}),overwrite:overwriting});}}>{roles?<><label className={css["field-label"]} htmlFor="role-name">名称</label><Input id="role-name" aria-label="角色名称" required pattern={creating?"(?:[A-Za-z0-9_]|[\u4e00-\u9fff]|-)+":undefined} title={creating?"支持中文、字母、数字、下划线和连字符":undefined} value={role.name} disabled={pending} onChange={event=>updateRole("name",event.target.value)}/><label className={css["field-label"]} htmlFor="role-description">说明</label><Textarea id="role-description" aria-label="角色说明" rows={2} value={role.description} disabled={pending} onChange={event=>updateRole("description",event.target.value)}/><label className={css["field-label"]} htmlFor="role-model">模型</label><Select id="role-model" aria-label="角色模型" value={role.model} disabled={pending} onValueChange={value=>updateRole("model",value)}><option value="">继承父会话模型</option>{app.catalog?.models.map(model=><option key={`${model.provider}/${model.id}`} value={`${model.provider}/${model.id}`}>{model.name} · {model.provider}</option>)}{role.model&&!app.catalog?.models.some(model=>`${model.provider}/${model.id}`===role.model)&&<option value={role.model}>{role.model}（当前配置）</option>}</Select><label className={css["field-label"]} htmlFor="role-instructions">提示词</label><Textarea id="role-instructions" aria-label="角色提示词" required rows={8} value={role.instructions} disabled={pending} onChange={event=>updateRole("instructions",event.target.value)}/></>:<><label className={css["field-label"]} htmlFor="resource-source">源码</label><Textarea id="resource-source" aria-label="prompt源码" className={css["resource-editor"]} value={content} disabled={pending} onChange={event=>setContent(event.target.value)}/></>}<div className={css["settings-actions"]}><Button type="submit" disabled={pending||!data||!path||!creating&&!overwriting||roles&&(!role.name.trim()||!role.instructions.trim())}>{overwriting?"保存修改":roles?"创建角色":"创建资源"}</Button>{creating&&<Button variant="outline" disabled={pending} onClick={()=>{setCreating(false);void selectFile("");}}>取消</Button>}</div></form>;
+  return <div className={css["resource-manager"]}><div className={css["section-heading"]}><p>{roles?"按名称委派时使用这些 Agent 文件。项目同名文件优先。":"用户和项目 prompt；点击条目查看或编辑，保存后在新会话或再次打开设置后生效。"}</p><Button size="sm" variant="outline" disabled={pending||!data||creating} onClick={()=>openFile("")}><Plus size={14}/>新建{label}</Button></div>
+    {roles&&<p className={css.muted}>未指定模型时，子 Agent 继承父会话的模型。</p>}
+    {creating&&<section className={css["resource-create"]} aria-label={`新建${label}`}><div className={css["resource-controls"]}><label>保存位置<Select aria-label={`${label}保存位置`} value={scope} disabled={pending} onValueChange={setScope}><option value="project">项目 .pi</option><option value="user">用户 ~/.pi/agent</option></Select></label></div><p className={css["settings-path"]}>{data?.[scope]?.root}</p>{!roles&&<><label className={css["field-label"]} htmlFor="resource-path">相对路径</label><Input id="resource-path" value={path} disabled={pending} onChange={e=>{setPath(e.target.value.replaceAll("\\","/"));setOverwriting(false);}} placeholder="prompts/review.md"/></>}{sourceEditor}</section>}
+    {files.length?<div className={css["skill-list"]} aria-label={`${label}列表`}>{files.map(({file,scope:source})=>{const key=source+":"+file;return <div key={key} className={classes("skill-row resource-file-row")}><details className={css["skill-item"]} open={expanded===key}><summary aria-label={`展开${source==="user"?"用户":"项目"}${label}：${file}`} aria-disabled={pending} onClick={e=>{e.preventDefault();if(!pending){if(expanded===key)setExpanded("");else openFile(file,source);}}}><span><strong title={file}>{file.split("/").at(-1)}</strong><span title={fullPath(file,source)}>{source==="user"?"用户":"项目"} · {file}</span></span><ChevronRight size={16}/></summary>{expanded===key&&<div className={css["skill-detail"]}><div className={css["skill-path"]}><span>路径</span><code>{fullPath(file,source)}</code></div>{pending&&!overwriting?<p role="status" className={css.muted}>正在读取内容…</p>:overwriting?sourceEditor:error&&<p className={css["inline-error"]} role="alert">{error}</p>}</div>}</details><div className={css["skill-actions"]}><IconButton icon={Trash2} label={`删除${source==="user"?"用户":"项目"}${label}：${file}`} disabled={pending} onClick={()=>{setRemoving({file,scope:source});setError("");}}/></div></div>;})}</div>:data?<p className={css.muted}>未发现可用的{label}。</p>:!error&&<p className={css.muted} role="status">正在读取{label}…</p>}
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除{label}</DialogTitle><DialogDescription>永久删除所选{label}文件。</DialogDescription></DialogHeader><p className={css["settings-path"]}>{removing&&fullPath(removing.file,removing.scope)}</p>{confirmRemove}{error&&<p className={css["inline-error"]} role="alert">{error}</p>}</DialogContent></Dialog><Dialog open={nextFile!==undefined} onOpenChange={open=>{if(!open)setNextFile(undefined);}}><DialogContent><DialogHeader><DialogTitle>放弃未保存的修改？</DialogTitle><DialogDescription>当前修改尚未保存，切换条目会丢弃这些修改。</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={()=>setNextFile(undefined)}>继续编辑</Button><Button variant="destructive" onClick={()=>{const next=nextFile!;setNextFile(undefined);showFile(next.file,next.scope);}}>放弃修改</Button></DialogFooter></DialogContent></Dialog>
     {error&&<p className={classes("inline-error")} role="alert">{error}</p>}{notice&&<p className={classes("resource-status")} role="status">{notice}</p>}
   </div>;
 }
-function QuestionCard({request}:{request?:UiRequest}) {
+function QuestionCard({request,focusTarget}:{request?:UiRequest;focusTarget?:{id:string}}) {
   const [value,setValue]=useState(""),[pending,setPending]=useState(false),[error,setError]=useState("");
   const input=useRef<HTMLInputElement>(null);
-  useEffect(()=>{setValue("");setError("");setPending(false);if(request)input.current?.focus();},[request?.id]);
+  useEffect(()=>{if(request)input.current?.focus();},[request?.id,focusTarget]);
   const respond=async(answer?:string)=>{if(!request||pending)return;setPending(true);setError("");try{await api(`/ui/${request.id}`,{value:answer});}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   if(!request)return null;
   return <form className={css["question-card"]} aria-label="助手提问" onSubmit={e=>{e.preventDefault();if(value.trim())void respond(value.trim());}}>

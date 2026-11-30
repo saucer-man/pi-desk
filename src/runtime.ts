@@ -4,18 +4,20 @@ import { Agent, ProxyAgent, fetch as proxyFetch } from "undici";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { dirname, join, resolve, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, ModelRuntime, Theme, getPackageDir,
   estimateTokens, convertToLlm, sessionEntryToContextMessages, buildSessionProjection, parseSessionEntries,
   type CompactionEntry, type SessionHeader, type SessionInfo,
-  defineTool, type AgentSession, type AgentSessionEvent, type ExtensionUIContext,
+  defineTool, type AgentSession, type AgentSessionEvent, type ExtensionUIContext, type NormalizedBuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, type AssistantMessage, type SystemMessage } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
-import { Store, agentDir, deskDir, sessionRoot, safeError, inside } from "./storage.ts";
-import type { Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog } from "./types.ts";
-import { subagentTool } from "./subagents.ts";
+import { Store, agentDir, deskDir, sessionRoot, safeError, inside, reviewRoleId } from "./storage.ts";
+import type { Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole } from "./types.ts";
+import { cleanupWorktree, subagentTool } from "./subagents.ts";
+import { reviewReaders, wikiTool } from "./review-wiki.ts";
 import { skillCatalog, pluginCatalog, embeddedPlugins, modelDraft } from "./resources.ts";
 import { Scheduler } from "./schedules.ts";
 import { RemoteManager } from "./remote.ts";
@@ -26,6 +28,8 @@ import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
 const themeTokens = JSON.parse(readFileSync(join(getPackageDir(), "dist/modes/interactive/theme/dark.json"), "utf8")).colors;
 const plainColors = Object.fromEntries(Object.keys(themeTokens).map(key => [key, ""]));
 const webTheme = new Theme(plainColors as ConstructorParameters<typeof Theme>[0], plainColors as ConstructorParameters<typeof Theme>[1], "truecolor", { name: "web", appearance: "light" });
+const { buildSystemPromptSections } = await import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js");
+export const defaultPreamble = buildSystemPromptSections({ cwd: "" }).preamble;
 const sessionKey = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 function sessionVersion(path?: string) { const stat = path && statSync(path, { throwIfNoEntry: false }); return stat ? `${stat.mtimeMs}:${stat.size}` : undefined; }
 
@@ -70,10 +74,12 @@ globalThis.fetch = (input, init) => {
 
 interface Live {
   session: AgentSession; loader: DefaultResourceLoader; metrics: RunMetrics;
+  refreshRole: () => void;
   runId: string; started: number; turnStarted: number; firstDelta?: number;
   lastDelta?: number; generationMs: number; output: number;
   tools: Map<string, { started: number; trace: TraceEntry }>;
   widgets: Record<string, string[]>;
+  workingMessage?: string;
   progressTimer?: ReturnType<typeof setTimeout>;
   modelNeedsSelection?: boolean;
   resourcesStale?: boolean;
@@ -291,12 +297,58 @@ export class Runtime {
       }
     }
   }
+  resolveRoleId(value: unknown) {
+    if (value === null || value === undefined || value === "default") return undefined;
+    const role = this.store.state.preferences.roles?.find(role => role.id === value);
+    if (!role) throw new Error("角色不存在");
+    return role.id;
+  }
+  saveRole(id: string, role?: ConversationRole) {
+    const preferences = this.store.state.preferences, previous = preferences.roles;
+    const builtin = id === "default";
+    const sessions = this.store.state.sessions.filter(record => record.roleId === id || (builtin && !record.roleId && !record.parentId));
+    const clearSelection = !builtin && !role;
+    const roles = [...(previous || [])], index = roles.findIndex(item => item.id === id);
+    if (index < 0 && role) roles.push(role);
+    if (index >= 0) roles.splice(index, 1, ...(role ? [role] : []));
+    preferences.roles = roles;
+    if (clearSelection) for (const record of sessions) record.roleId = record.parentId ? "default" : undefined;
+    try { this.changed(); }
+    catch (error) {
+      preferences.roles = previous;
+      if (clearSelection) for (const record of sessions) record.roleId = id;
+      throw error;
+    }
+    for (const record of sessions) {
+      const live = this.live.get(record.id);
+      if (clearSelection && id === reviewRoleId && live) live.resourcesStale = true;
+      this.progress(record.id);
+    }
+  }
+  async selectRole(id: string, value: unknown) {
+    const record = this.store.record(id), { session } = await this.get(id);
+    if (!session.isIdle || record.status === "running") throw new Error("请先停止运行，再切换角色");
+    const previous = record.roleId;
+    if (record.reviewIntent && value !== reviewRoleId) throw Error("已派单的回报会话必须保留材料审阅角色");
+    record.roleId = this.resolveRoleId(value) ?? (record.parentId ? "default" : undefined);
+    try { this.changed(record); } catch (error) { record.roleId = previous; throw error; }
+    if (previous !== record.roleId && [previous, record.roleId].includes(reviewRoleId)) this.live.get(id)!.resourcesStale = true;
+    this.progress(id);
+    return record;
+  }
   create(workspaceId: string, mode: Mode, extra: Partial<SessionRecord> = {}) {
     const w = this.store.state.workspaces.find(w => w.id === workspaceId);
     if (!w) throw new Error("工作区不存在");
     const now = new Date().toISOString(); const defaults = SettingsManager.create(w.remote ? join(deskDir,"ssh-workspaces",w.id) : w.path, agentDir).getSettings();
     const record: SessionRecord = { id: randomUUID(), title: "新会话", workspaceId, cwd: w.path, mode, model: defaults.defaultProvider && defaults.defaultModel ? `${defaults.defaultProvider}/${defaults.defaultModel}` : undefined, depth: 0, draft: "", createdAt: now, updatedAt: now, status: "idle", ...extra };
-    this.store.state.sessions.unshift(record); this.changed(record); return record;
+    this.store.state.sessions.unshift(record);
+    try { this.changed(record); }
+    catch (error) {
+      this.store.state.sessions = this.store.state.sessions.filter(item => item !== record);
+      this.store.save();
+      throw error;
+    }
+    return record;
   }
   async get(id: string): Promise<Live> {
     const pending = this.creating.get(id); if (pending) return measureSessionLoad("runtime.wait-existing-load", () => pending);
@@ -331,9 +383,14 @@ export class Runtime {
     const contextCwd=workspace.remote?await this.remote.anchor(workspace):record.cwd;
     if(workspace.remote&&record.sessionPath&&!existsSync(record.sessionPath))throw new Error("SSH 历史尚未完整导入，拒绝创建空会话");
     const diskSettings = SettingsManager.create(contextCwd, agentDir);
-    const minimal = record.mode === "minimal";
+    const review = record.roleId === reviewRoleId || Boolean(record.reviewIntent);
+    const minimal = review || record.mode === "minimal";
     const overrides={...this.store.state.preferences.pluginOverrides};
-    if(record.worktree&&!workspace.remote)for(const [path,enabled] of Object.entries(overrides))if(!path.startsWith("builtin:")&&inside(workspace.path,path))overrides[resolve(record.cwd,relative(workspace.path,path))]=enabled;
+    if (!workspace.remote && (record.worktree || inside(join(deskDir, "worktrees"), record.cwd))) {
+      for (const [path, enabled] of Object.entries(overrides)) {
+        if (!path.startsWith("builtin:") && inside(workspace.path, path)) overrides[resolve(record.cwd, relative(workspace.path, path))] = enabled;
+      }
+    }
     const plugins=minimal?[]:await measureSessionLoad("plugins.discover", () => pluginCatalog(contextCwd,overrides));
     const settings = minimal ? SettingsManager.inMemory({ ...diskSettings.getSettings(), packages: [], extensions: [], skills: [] }) : diskSettings;
     if(this.store.state.preferences.maxRetries!==undefined)settings.applyOverrides({retry:{enabled:true,maxRetries:this.store.state.preferences.maxRetries}});
@@ -349,6 +406,11 @@ export class Runtime {
     });
     const nativeSkills=loader.getSkills.bind(loader);
     loader.getSkills=()=>{const result=nativeSkills();return {...result,skills:result.skills.filter(s=>!this.store.state.preferences.disabledSkills?.includes(s.name)&&existsSync(s.filePath))};};
+    const rolePrompt = () => {
+      const id = record.roleId ?? (record.parentId ? undefined : "default");
+      return this.store.state.preferences.roles?.find(role => role.id === id)?.prompt;
+    };
+    let appliedRolePrompt = rolePrompt();
     await measureSessionLoad("resources.reload", () => loader.reload({ resolveProjectTrust: async () => true }));
     const manager = record.sessionPath && existsSync(record.sessionPath)
       ? measureSessionLoad("history.open", () => SessionManager.open(record.sessionPath!, undefined, contextCwd))
@@ -388,18 +450,48 @@ export class Runtime {
       const answer=await this.ask({sessionId:id,type:"question",title:args.question,options:args.options},signal);
       return {content:[{type:"text" as const,text:answer===undefined?"The user cancelled this question.":String(answer)}],details:{answer,cancelled:answer===undefined}};
     }});
-    const customTools = [...(remote?.tools||[]),...(minimal?[]:[...(subagents?[subagentTool(this,record)]:[]),...(overrides["builtin:question"]!==false?[question]:[]),...(!record.readOnly&&overrides["builtin:browser"]!==false?[browserTool(this,record)]:[])])];
+    const reviewTools = record.reviewIntent ? ["read", "wiki_submit"] : ["read", "find", "grep", "ls", ...(!record.readOnly && !record.parentId ? ["wiki_record"] : []), ...(subagents && record.mode === "standard" && !record.parentId ? ["subagent"] : [])];
+    const customTools = review
+      ? [...reviewReaders(this, workspace, record, contextCwd, remote?.tools).filter(tool => reviewTools.includes(tool.name)), wikiTool(this, record), ...(reviewTools.includes("subagent") ? [subagentTool(this, record)] : [])]
+      : [...(remote?.tools||[]),...(minimal?[]:[...(subagents?[subagentTool(this,record)]:[]),...(overrides["builtin:question"]!==false?[question]:[]),...(!record.readOnly&&overrides["builtin:browser"]!==false?[browserTool(this,record)]:[])])];
     const result = await measureSessionLoad("sdk.create", () => createAgentSession({ cwd: contextCwd, agentDir, sessionManager: manager, settingsManager: settings, resourceLoader: loader, modelRuntime, model,
-      tools: record.readOnly ? (minimal ? ["read"] : ["read", "grep", "find", "ls", ...(subagents ? ["subagent"] : []),...(overrides["builtin:question"]!==false?["request_user_input"]:[])]) : minimal ? ["read", "bash", "edit", "write"] : undefined,
+      tools: review ? reviewTools : record.readOnly ? (minimal ? ["read"] : ["read", "grep", "find", "ls", ...(subagents ? ["subagent"] : []),...(overrides["builtin:question"]!==false?["request_user_input"]:[])]) : minimal ? ["read", "bash", "edit", "write"] : undefined,
       customTools, excludeTools: workspace.remote?["powershell"]:undefined,
     }));
     if (result.extensionsResult.errors.length) { result.session.dispose(); throw new Error("扩展加载失败：" + result.extensionsResult.errors.map(e => safeError(e.error)).join("；")); }
+    const { session } = result;
+    const replacePreamble = (prompt: string, customPrompt?: string) => {
+      const preamble = customPrompt || defaultPreamble;
+      if (!appliedRolePrompt || prompt === appliedRolePrompt || prompt.startsWith(appliedRolePrompt + "\n\n")) return prompt;
+      return prompt === preamble || prompt.startsWith(preamble + "\n\n")
+        ? appliedRolePrompt + prompt.slice(preamble.length) : prompt;
+    };
+    const readPrompt = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(session), "systemPrompt")!.get!;
+    Object.defineProperty(session, "systemPrompt", { get: () => {
+      const options = session["_runSystemPromptOptions"] ?? session["_baseSystemPromptOptions"];
+      return replacePreamble(readPrompt.call(session), options.customPrompt);
+    } });
+    // Pi's customPrompt suppresses built-in tools, rules and docs. Keep its normal section diff and replace only the preamble.
+    const prepareLoadout = session["_preparePromptAndToolLoadout"].bind(session);
+    session["_preparePromptAndToolLoadout"] = (options: NormalizedBuildSystemPromptOptions, messages = session.messages) => {
+      const update: SystemMessage | undefined = prepareLoadout(options, messages);
+      if (!appliedRolePrompt) return update;
+      if (options.forceSystemPrompt !== undefined) options.forceSystemPrompt = replacePreamble(options.forceSystemPrompt, options.customPrompt);
+      const sections = { ...update?.sections };
+      if (getCurrentSystemMessage(messages)?.sections?.preamble === appliedRolePrompt) delete sections.preamble;
+      else sections.preamble = appliedRolePrompt;
+      if (Object.keys(sections).length) return { role: "system", content: "", sections, timestamp: update?.timestamp ?? Date.now() };
+    };
     // Pi 1.6 recognizes Z.ai HTTP code 1308, but treats its Responses stream equivalent as throttling.
     const isRetryable=result.session["_isRetryableError"].bind(result.session);
     result.session["_isRetryableError"]=(message:AssistantMessage)=>isRetryable(message)&&!/\brate_limit_exceeded\b.*(?:已达到\s*\d+\s*小时的使用上限|usage limit.{0,120}reset)/is.test(message.errorMessage||"");
     const selected = record.model && modelRuntime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === record.model);
     if (selected && selected !== result.session.model) await result.session.setModel(selected);
-    const live: Live = { session: result.session, loader, metrics: {}, runId: "", started: 0, turnStarted: 0, generationMs: 0, output: 0, tools: new Map(), widgets: {}, modelNeedsSelection: Boolean(record.model && !selected || result.modelFallbackMessage || !record.model&&!record.sessionPath&&selection&&!model) };
+    const live: Live = { session: result.session, loader, metrics: {}, runId: "", started: 0, turnStarted: 0, generationMs: 0, output: 0, tools: new Map(), widgets: {}, modelNeedsSelection: Boolean(record.model && !selected || result.modelFallbackMessage || !record.model&&!record.sessionPath&&selection&&!model),
+      refreshRole: () => {
+        if (session.isIdle && record.status !== "running") appliedRolePrompt = rolePrompt();
+      },
+    };
     this.live.set(id, live);
     live.metrics = (this.traces(id).filter(e => e.type === "settled").at(-1)?.data as RunMetrics) || {};
     result.session.subscribe(event => this.onEvent(record, live, event));
@@ -454,7 +546,7 @@ export class Runtime {
     if (event.type === "tool_execution_end") { const tool = live.tools.get(event.toolCallId); this.trace(record.id, event.isError ? "tool_error" : "tool_end", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }, tool ? now - tool.started : undefined); live.tools.delete(event.toolCallId); }
     if (["compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end"].includes(event.type)) this.trace(record.id, event.type, event.type.startsWith("compaction") ? "上下文压缩" : "自动重试", Object.fromEntries(Object.entries(event).filter(([key]) => key !== "type" && key !== "result")));
     if (event.type === "agent_settled") {
-      live.streaming = undefined; live.tools.clear();
+      live.streaming = undefined; live.tools.clear(); live.workingMessage = undefined;
       record.status = record.error ? "error" : event.aborted ? "paused" : "idle";
       live.metrics.endedAt = new Date().toISOString(); live.metrics.durationMs = live.started ? now - live.started : undefined;
       record.unread = true; record.updatedAt = live.metrics.endedAt; this.trace(record.id, "settled", event.aborted ? "运行已停止" : "运行结束", live.metrics); this.changed(record); this.progress(record.id);
@@ -463,7 +555,16 @@ export class Runtime {
       live.fileVersion = sessionVersion(live.session.sessionManager.getSessionFile());
       record.sessionPath = live.fileVersion ? live.session.sessionManager.getSessionFile() : undefined;
     }
+    if (record.parentId && (event.type === "tool_execution_start" || event.type === "tool_execution_end" || event.type === "agent_settled")) {
+      this.emit({ type: "subagent_progress", sessionId: record.id, data: this.subagentProgress(record) });
+    }
     this.emit({ type: "event", sessionId: record.id, data: event });
+  }
+  subagentProgress(record: SessionRecord): string | undefined {
+    if (!record.parentId || record.status !== "running") return;
+    const live = this.live.get(record.id);
+    const tool = live && Array.from(live.tools.values()).at(-1)?.trace.label;
+    return live?.workingMessage || (tool ? `正在执行 ${tool}` : undefined);
   }
   trace(id: string, type: string, label: string, data?: unknown, durationMs?: number) {
     const live = this.live.get(id); if (!live) throw new Error("会话尚未初始化，无法记录运行事件");
@@ -545,7 +646,8 @@ export class Runtime {
   }
   async snapshot(id: string): Promise<SessionSnapshot> {
     const record = this.store.record(id);
-    const { session, loader, metrics, streaming, tools } = await this.get(id);
+    const { session, loader, metrics, streaming, tools, refreshRole } = await this.get(id);
+    refreshRole();
     const stats = measureSessionLoad("snapshot.stats", () => session.getSessionStats());
     const traces = measureSessionLoad("snapshot.traces", () => this.traces(id));
     const retry=traces.findLast(trace=>["auto_retry_start","auto_retry_end","settled","run_start"].includes(trace.type));
@@ -597,7 +699,12 @@ export class Runtime {
     for (const message of pending) if (!known.has(key(message))) { messages.push(message); known.add(key(message)); }
     return { record, messages, stats: own, aggregate, metrics, execution: { streaming, runningTools: [...tools.keys()], retry:record.status==="running"&&retry?.type==="auto_retry_start"?retry:undefined }, widgets: this.live.get(id)!.widgets, thinkingLevels: session.getAvailableThinkingLevels(), systemPrompt: session.systemPrompt,
       tools: session.getActiveToolNames(), model: session.model && `${session.model.provider}/${session.model.id}`, thinking: session.thinkingLevel,
-      resources: { skills: loader.getSkills().skills.map(s => ({ name: s.name, description: s.description })), extensions: loader.getExtensions().extensions.filter(e=>!e.hidden).map(e => e.path), prompts: loader.getPrompts().prompts.map(p => ({ name: p.name, description: p.description })) },
+      resources: {
+        skills: loader.getSkills().skills.map(s => ({ name: s.name, description: s.description })),
+        extensions: loader.getExtensions().extensions.filter(e=>!e.hidden).map(e => e.path),
+        prompts: session.promptTemplates.map(p => ({ name: p.name, description: p.description })),
+        commands: session.extensionRunner.getRegisteredCommands().map(c => ({ name: c.invocationName, description: c.description })),
+      },
       queue: { steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() },
     };
   }
@@ -619,9 +726,10 @@ export class Runtime {
     const workspace=this.remote.workspaceFor(id);if(workspace)await this.remote.connect(workspace);
     return live;
   }
-  async prompt(id: string, text: string, images?: { type: "image"; data: string; mimeType: string }[], behavior: "steer" | "followUp" = "followUp", signal?: AbortSignal, preserveDraft=false) {
+  async prompt(id: string, text: string, images?: { type: "image"; data: string; mimeType: string }[], behavior: "steer" | "followUp" = "followUp", signal?: AbortSignal, preserveDraft=false, expectedRole?: string) {
     const record = this.store.record(id);
     const live = await this.preparePrompt(id);
+    if (expectedRole && record.roleId !== expectedRole || record.reviewIntent && record.roleId !== reviewRoleId) throw Error("派单的角色已变更，子任务未执行");
     signal?.throwIfAborted();
     if (record.archived) throw new Error("请先恢复归档会话");
     if (!text.trim() && !images?.length) throw new Error("请输入消息或添加图片");
@@ -635,6 +743,8 @@ export class Runtime {
       if (queuedText) (record.pending ??= []).push({ id: randomUUID(), text, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, queuedText, paused: false });
       record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1; record.updatedAt = new Date().toISOString(); this.changed(record); return;
     }
+    live.refreshRole();
+    live.workingMessage = undefined;
     record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1;
     record.status = "running"; record.error = undefined; if(!preserveDraft){record.draft = ""; record.draftImages = [];} record.updatedAt = new Date().toISOString();
     if (record.title === "新会话") { record.title = text.trim().slice(0, 64) || "图片任务"; live.session.setSessionName(record.title); }
@@ -743,7 +853,7 @@ export class Runtime {
     const path = reader.createBranchedSession(leaf);
     if (!path) throw new Error("无法创建会话分支");
     SessionManager.open(path).appendSessionInfo(parent.title + " · 分支");
-    return this.create(parent.workspaceId, parent.mode, { cwd: parent.cwd, title: parent.title + " · 分支", sessionPath: path, model: parent.model });
+    return this.create(parent.workspaceId, parent.mode, { cwd: parent.cwd, title: parent.title + " · 分支", sessionPath: path, model: parent.model, roleId: parent.roleId });
   }
   async remove(id: string | string[], descendants: boolean) {
     const ids = new Set(Array.isArray(id) ? id : [id]); for (const key of ids) this.store.record(key);
@@ -754,8 +864,16 @@ export class Runtime {
     const files = [...new Set(records.flatMap(r => r.sessionPath ? [r.sessionPath] : []))].filter(file => !this.store.state.sessions.some(r => !ids.has(r.id) && r.sessionPath === file));
     for (const file of files) if (existsSync(file) && (!inside(realpathSync(sessionRoot), realpathSync(file)) || !file.endsWith(".jsonl"))) throw new Error("原生会话位于 Pi 会话目录之外，请手动检查文件后删除");
     for (const record of records) { const live = this.live.get(record.id); if (live) await this.release(live, "quit"); this.live.delete(record.id); }
+    const retained: string[] = [];
+    for (const record of records.sort((a, b) => b.depth - a.depth)) {
+      if (!record.worktree) continue;
+      try { const path = await cleanupWorktree(this, record, ids); if (path) retained.push(path); }
+      catch (error) { retained.push(`${record.worktree.path ?? record.cwd}（${safeError(error)}）`); }
+    }
     for (const file of files) { if (existsSync(file)) unlinkSync(file); this.sessionOwners.delete(process.platform === "win32" ? file.toLowerCase() : file); }
-    this.store.state.sessions = this.store.state.sessions.filter(r => !ids.has(r.id)); this.changed(); return { deleted: [...ids] };
+    this.store.state.sessions = this.store.state.sessions.filter(r => !ids.has(r.id)); this.changed();
+    if (retained.length) this.emit({ type: "notice", data: { message: "已保留子任务工作区，请手动检查：" + retained.join("、") } });
+    return { deleted: [...ids], ...(retained.length && { retained }) };
   }
   async pauseQueue(id: string) {
     const record = this.store.record(id); const { session } = await this.get(id);
@@ -822,14 +940,22 @@ export class Runtime {
   }
   private ui(sessionId: string): ExtensionUIContext {
     const ask = (type: string, title: string, extra = {}, opts?: { signal?: AbortSignal }) => this.ask({ sessionId, type, title, ...extra }, opts?.signal);
+    const setStatus = (key: string, text: string | undefined) => {
+      this.emit({ type: "status", sessionId, data: { key, text } });
+      if (key !== "working") return;
+      const live = this.live.get(sessionId), record = this.store.state.sessions.find(r => r.id === sessionId);
+      if (!live || !record?.parentId || record.status !== "running") return;
+      live.workingMessage = text?.trim().replace(/\s+/g, " ").slice(0, 180);
+      this.emit({ type: "subagent_progress", sessionId, data: this.subagentProgress(record) });
+    };
     const unsupported = () => { throw new Error("此扩展需要原生终端 UI，Web 暂不支持。请选择支持文本问答的扩展。"); };
     return { select: async (title, options, opts) => await ask("select", title, { options }, opts) as string | undefined,
       confirm: async (title, message, opts) => Boolean(await ask("confirm", title, { message }, opts)),
       input: async (title, placeholder, opts) => await ask("input", title, { message: placeholder }, opts) as string | undefined,
       notify: (message, type) => this.emit({ type: "notice", sessionId, data: { message, type } }),
-      setStatus: (key, text) => this.emit({ type: "status", sessionId, data: { key, text } }),
+      setStatus,
       setWidget: (key, value) => { const live = this.live.get(sessionId); if (!live) return; if (Array.isArray(value)) live.widgets[key] = value; else if (!value) delete live.widgets[key]; this.emit({ type: "widget", sessionId, data: { key, lines: live.widgets[key] || [] } }); },
-      setWorkingMessage: message => this.emit({ type: "status", sessionId, data: { key: "working", text: message } }),
+      setWorkingMessage: message => setStatus("working", message),
       editor: async (title, prefill) => await ask("input", title, { message: prefill }) as string | undefined,
       onTerminalInput: () => () => {}, setWorkingVisible() {}, setWorkingIndicator() {}, setHiddenThinkingLabel() {}, setFooter() {}, setHeader() {}, setTitle() {}, custom: unsupported,
       setEditorText: text => { this.store.record(sessionId).draft = text; this.changed(); }, getEditorText: () => this.store.record(sessionId).draft,

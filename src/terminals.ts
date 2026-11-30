@@ -7,11 +7,16 @@ import {safeError} from "./storage.ts";
 import {createRequire} from "node:module";
 import {dirname,join} from "node:path";
 import {chmod,stat} from "node:fs/promises";
-export function attachTerminals(server:Server,runtime:Runtime,allowed:(req:IncomingMessage)=>boolean){
+export function attachTerminals(server:Server,runtime:Runtime,allowed:(req:IncomingMessage)=>boolean,hmr?:Server){
 const terminals = new Map<string, { pty: IPty; buffer: string; clients: Set<WebSocket> }>();
 const starting = new Map<string, Promise<void>>();
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
-server.on("upgrade", (req, socket, head) => { if (!allowed(req) || !req.url?.startsWith("/api/terminal/")) { socket.destroy(); return; } sockets.handleUpgrade(req, socket, head, ws => sockets.emit("connection", ws, req)); });
+server.on("upgrade", (req, socket, head) => {
+  if (!allowed(req)) { socket.destroy(); return; }
+  if (req.url?.startsWith("/api/terminal/")) sockets.handleUpgrade(req, socket, head, ws => sockets.emit("connection", ws, req));
+  else if (hmr && req.url?.split("?")[0] === "/" && ["vite-hmr", "vite-ping"].includes(String(req.headers["sec-websocket-protocol"]))) hmr.emit("upgrade", req, socket, head);
+  else socket.destroy();
+});
 sockets.on("connection", async (ws, req) => {
   // Hold early keystrokes until local or SSH startup has installed its handlers.
   ws.pause();
