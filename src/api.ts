@@ -281,16 +281,20 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (!id) throw new Error("缺少会话 id"); const record = runtime.store.record(id);
     if (action === "export" && method === "GET") {
       if (!record.sessionPath) throw new Error("此会话还没有可导出的记录");
-      await using file = await open(record.sessionPath, "r");
-      const info = await file.stat();
-      if (!info.isFile() || !info.size) throw new Error("此会话还没有可导出的记录");
-      const filename = encodeURIComponent(basename(record.sessionPath)).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`);
-      res.writeHead(200, {
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": `attachment; filename="session.jsonl"; filename*=UTF-8''${filename}`,
-        "Content-Length": info.size,
-      });
-      await pipeline(file.createReadStream({ end: info.size - 1 }), res);
+      const file = await open(record.sessionPath, "r");
+      try {
+        const info = await file.stat();
+        if (!info.isFile() || !info.size) throw new Error("此会话还没有可导出的记录");
+        const filename = encodeURIComponent(basename(record.sessionPath)).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`);
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="session.jsonl"; filename*=UTF-8''${filename}`,
+          "Content-Length": info.size,
+        });
+        await pipeline(file.createReadStream({ end: info.size - 1 }), res);
+      } finally {
+        await file.close();
+      }
       return;
     }
     if (action === "role" && method === "POST") { json(res, await runtime.selectRole(id, (await body(req)).roleId)); return; }
