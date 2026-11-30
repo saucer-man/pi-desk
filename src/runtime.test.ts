@@ -79,7 +79,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   await writeFile(mcpScript, `import { createInterface } from 'node:readline'; import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(mcpMarker)}, String(process.pid)); const lines=createInterface({input:process.stdin}); lines.on('close',()=>process.exit()); lines.on('line',line=>{const m=JSON.parse(line); if(m.id===undefined)return; const result=m.method==='initialize'?{protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'probe',version:'1.0.0'}}:m.method==='tools/list'?{tools:[{name:'echo',description:'Local test echo',inputSchema:{type:'object',properties:{message:{type:'string'}},required:['message']}}]}:m.method==='tools/call'?{content:[{type:'text',text:'MCP verified'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
   await writeFile(join(process.env.PI_CODING_AGENT_DIR, "mcp.json"), JSON.stringify({ mcpServers: { probe: { command: process.execPath, args: [mcpScript], exposure: "direct" } } }));
   const { Runtime } = await import("./runtime.ts"); const { delegate, git } = await import("./subagents.ts");
-  const { Store } = await import("./storage.ts");
+  const { Store, sessionRoot } = await import("./storage.ts");
   const legacyDir = join(temp, "legacy"); await mkdir(join(legacyDir, "composer-images"), { recursive: true });
   const legacyPath = join(legacyDir, "state.json");
   const imageBytes = Buffer.from("preserved legacy image"); const imageKey = createHash("sha256").update(imageBytes).digest("hex");
@@ -119,6 +119,24 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   let runtime = new Runtime();
   t.after(async () => { await runtime.shutdown(); model.close(); model.closeAllConnections(); });
   runtime.store.state.workspaces.push({ id: "project", name: "Test", path: cwd, trusted: true }); runtime.changed();
+  {
+    const dir = "watch-fixture", names = ["first", "second", "third"];
+    await mkdir(join(sessionRoot, dir), { recursive: true });
+    const paths = names.map(name => join(dir, name + ".jsonl"));
+    for (const [i, path] of paths.entries()) {
+      await writeFile(join(sessionRoot, path), JSON.stringify({ type: "session", version: 3, id: names[i], cwd, timestamp: new Date().toISOString() }) + "\n");
+    }
+    const found = () => runtime.store.state.sessions.filter(r => names.includes(r.id)).map(r => r.id).sort();
+    await runtime.discover([paths[0]]);
+    assert.deepEqual(found(), ["first"], "a file notification must not import its unchanged siblings");
+    await Promise.all(paths.slice(1).map(path => runtime.discover([path])));
+    assert.deepEqual(found(), names, "overlapping notifications retain both paths");
+    for (const path of paths) await unlink(join(sessionRoot, path));
+    await runtime.discover([paths[1]]);
+    assert.deepEqual(found(), ["first", "third"], "deletion is scoped to the reported path");
+    await runtime.discover([null]);
+    assert.deepEqual(found(), [], "a missing filename reconciles all sessions");
+  }
   const {ModelRuntime}=await import("@earendil-works/pi-coding-agent"),oauthAuth=join(temp,"oauth-refresh-auth.json");
   await writeFile(oauthAuth,JSON.stringify({openai:{type:"oauth",access:"oauth-fixture",refresh:"oauth-fixture",expires:Date.now()+3600000}}));
   let catalogVersion=1,catalogHits=0;const catalogServer=createServer((req,res)=>{if(!req.url?.startsWith("/api/models/providers/openai?")){res.writeHead(404).end();return;}catalogHits++;res.writeHead(200,{"Content-Type":"application/json","Last-Modified":"Thu, 01 Jan 2099 00:00:00 GMT"});res.end(JSON.stringify([{...oauthModels.getModels("openai")[0],id:`oauth-refresh-fixture-${catalogVersion}`} ]));});
@@ -403,6 +421,12 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const checkpoint=compactLive.session.sessionManager.getBranch().find(e=>e.type==="compaction")!;
   const divider=compactedSnapshot.messages.find(m=>m.entryId===checkpoint.id)!;
   assert.equal(divider.role,"compactionSummary");assert.equal(divider.summary,checkpoint.summary);assert.equal(divider.tokensBefore,checkpoint.tokensBefore);assert.ok(divider.estimatedTokensAfter!>0);
+  const kept = checkpoint.firstKeptEntryId, readKept = t.mock.fn(() => kept);
+  Object.defineProperty(checkpoint, "firstKeptEntryId", { configurable: true, get: readKept });
+  try {
+    runtime["historyMessages"](compactLive.session.sessionManager);
+    assert.equal(readKept.mock.callCount(), 0, "rendering a cached checkpoint must not walk its retained context again");
+  } finally { Object.defineProperty(checkpoint, "firstKeptEntryId", { value: kept, writable: true, configurable: true }); }
   assert.equal(compactedSnapshot.messages.filter(m=>m.role==="compactionSummary").length,1,"render one divider per compaction without duplicating model context");
   assert.equal(compactedSnapshot.messages.filter(m=>m.role==="user").length,20,"compaction preserves the complete conversation display");
   assert.match(JSON.stringify(compactedSnapshot.messages.find(m=>m.entryId===historical.id)?.content),/edited before compaction/);
@@ -414,6 +438,12 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   assert.equal((await runtime.mutateMessage(compactedFork.id,historical.id,"exclude")).messages.find(m=>m.entryId===historical.id)?.contextExcluded,true);
   await assert.rejects(runtime.mutateMessage(compactedFork.id,historical.id,"edit","excluded history"),/已排除/);
   assert.ok(!(await runtime.mutateMessage(compactedFork.id,historical.id,"delete")).messages.some(m=>m.entryId===historical.id));
+  const forkFile = runtime.store.record(compactedFork.id).sessionPath!;
+  const forkRows = (await readFile(forkFile, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
+  forkRows.find(entry => entry.id === checkpoint.id).summary += "x".repeat(4000);
+  await writeFile(forkFile, forkRows.map(entry => JSON.stringify(entry)).join("\n") + "\n");
+  const refreshedDivider = (await runtime.snapshot(compactedFork.id)).messages.find(m => m.role === "compactionSummary")!;
+  assert.equal(refreshedDivider.estimatedTokensAfter, divider.estimatedTokensAfter! + 1000, "external reload invalidates the estimate even when the checkpoint ID survives");
   assert.equal((await runtime.snapshot(compacting.id)).messages.filter(m=>m.role==="user").length,20,"editing the fork leaves the parent history intact");
   const parent = runtime.create("project", "standard"); const standard = await runtime.get(parent.id); await access(marker);
   assert.ok(standard.loader.getExtensions().extensions.every(e => !e.resolvedPath.startsWith(legacyExtensionDir)));

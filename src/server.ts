@@ -32,9 +32,14 @@ await installSessionTiming();
 const runtime = new Runtime();
 mkdirSync(sessionRoot, { recursive: true });
 let syncTimer: ReturnType<typeof setTimeout> | undefined;
-const sessionWatcher = watch(sessionRoot, { recursive: true }, () => {
+const sessionChanges = new Set<string | null>();
+const sessionWatcher = watch(sessionRoot, { recursive: true }, (_event, filename) => {
+  sessionChanges.add(filename || null);
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => void runtime.discover().catch(error => runtime.emit({ type: "notice", data: { message: safeError(error) } })), 300);
+  syncTimer = setTimeout(() => {
+    void runtime.discover(sessionChanges).catch(error => runtime.emit({ type: "notice", data: { message: safeError(error) } }));
+    sessionChanges.clear();
+  }, 300);
 });
 sessionWatcher.on("error", error => console.error(safeError(error)));
 await runtime.discover();

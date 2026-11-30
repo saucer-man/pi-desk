@@ -15,7 +15,7 @@ Pi Desk 是基于 **Node.js + Pi SDK + React** 的开源编码工作台，在浏
 需要 **Node.js 22.19+** 和 **Git**，直接运行 GitHub Releases 中的预构建包：
 
 ```sh
-npx https://github.com/saucer-man/pi-desk/releases/download/v2.0.0-dev.11/pi-desk.tgz web
+npx https://github.com/saucer-man/pi-desk/releases/download/v2.0.0-dev.12/pi-desk.tgz web
 ```
 
 默认监听 `127.0.0.1:30140`。启动时生成随机访问口令，输出并打开 `http://127.0.0.1:30140/?secret=…`。浏览器验证口令后会移除地址栏里的 `secret`，后续请求通过 Cookie 验证。服务重启后，请使用新链接。在「设置 → 模型管理」配置模型后开始使用。

@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent, ProxyAgent, fetch as proxyFetch } from "undici";
-import { existsSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { join, resolve, relative } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { open, readdir } from "node:fs/promises";
+import { dirname, join, resolve, relative, sep } from "node:path";
 import {
   createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, ModelRuntime, Theme, getPackageDir,
-  estimateTokens, convertToLlm, sessionEntryToContextMessages, buildSessionProjection,
+  estimateTokens, convertToLlm, sessionEntryToContextMessages, buildSessionProjection, parseSessionEntries,
+  type CompactionEntry, type SessionHeader, type SessionInfo,
   defineTool, type AgentSession, type AgentSessionEvent, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -27,6 +28,37 @@ const plainColors = Object.fromEntries(Object.keys(themeTokens).map(key => [key,
 const webTheme = new Theme(plainColors as ConstructorParameters<typeof Theme>[0], plainColors as ConstructorParameters<typeof Theme>[1], "truecolor", { name: "web", appearance: "light" });
 const sessionKey = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 function sessionVersion(path?: string) { const stat = path && statSync(path, { throwIfNoEntry: false }); return stat ? `${stat.mtimeMs}:${stat.size}` : undefined; }
+
+type SessionListing = Pick<SessionInfo, "path" | "id" | "cwd" | "created" | "modified" | "firstMessage" | "name">;
+
+// SDK listAll reads a whole directory. Read just its sidebar fields for a watched JSONL.
+async function readSessionListing(path: string): Promise<SessionListing | undefined> {
+  const file = await open(path, "r").catch(() => undefined);
+  if (!file) return;
+  try {
+    let header: SessionHeader | undefined, name: string | undefined, firstMessage = "", lastActivity = 0;
+    for await (const line of file.readLines()) {
+      const [entry] = parseSessionEntries(line);
+      if (!entry) continue;
+      if (!header) {
+        if (entry.type !== "session" || typeof entry.cwd !== "string" || !entry.cwd || !Number.isFinite(Date.parse(entry.timestamp))) return;
+        header = entry;
+      } else if (entry.type === "session_info") {
+        name = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
+      } else if (entry.type === "message") {
+        const message = entry.message;
+        if ((message?.role !== "user" && message?.role !== "assistant") || !("content" in message)) continue;
+        const at = typeof message.timestamp === "number" ? message.timestamp : Date.parse(entry.timestamp);
+        if (Number.isFinite(at)) lastActivity = Math.max(lastActivity, at);
+        if (!firstMessage && message.role === "user") {
+          if (typeof message.content === "string") firstMessage = message.content;
+          else if (Array.isArray(message.content)) firstMessage = message.content.filter(p => p?.type === "text").map(p => p.text).join(" ");
+        }
+      }
+    }
+    if (header) return { path, id: header.id, cwd: header.cwd, name, firstMessage: firstMessage || "(no messages)", created: new Date(header.timestamp), modified: new Date(lastActivity || header.timestamp) };
+  } finally { await file.close(); }
+}
 
 // Provider adapters and OAuth can use global fetch. Keep their routes isolated per request.
 const proxyContext = new AsyncLocalStorage<Agent | ProxyAgent>();
@@ -64,7 +96,9 @@ export class Runtime {
   private stopping = new Set<string>();
   private closing = false;
   private discovering?: Promise<void>;
-  private discoverAgain = false;
+  private pendingDiscovery = new Set<string | null>();
+  // A checkpoint's ancestors are immutable. Reopening the JSONL creates fresh entry objects.
+  private compactionTokens = new WeakMap<CompactionEntry, number>();
   private proxyAgents = new Map<string, Agent | ProxyAgent>();
   private proxyRoute(provider: string) {
     const config=this.store.state.preferences.proxy;
@@ -171,27 +205,60 @@ export class Runtime {
       const value={durationMs:Math.round(performance.now()-started),status,text:result.content.filter(p=>p.type==="text").map(p=>p.text).join("")};log("result",value);return value;
     }); } catch(error){const message=error instanceof Error?error.message:String(error);log("error",{message,error,status,proxy:connection,aborted:signal.aborted,abortReason:signal.reason,durationMs:Math.round(performance.now()-started)});throw error;}
   }
-  discover(): Promise<void> {
-    this.discoverAgain = true;
+  discover(changes: Iterable<string | null> = [null]): Promise<void> {
+    for (const path of changes) this.pendingDiscovery.add(path);
+    if (this.closing || !this.pendingDiscovery.size) return this.discovering ?? Promise.resolve();
     return this.discovering ??= (async () => {
-      do { this.discoverAgain = false; await this.syncSessions(); } while (this.discoverAgain && !this.closing);
-    })().finally(() => { this.discovering = undefined; });
+      try {
+        while (this.pendingDiscovery.size && !this.closing) {
+          const batch = this.pendingDiscovery;
+          this.pendingDiscovery = new Set();
+          await this.syncSessions(batch);
+        }
+      } finally { this.discovering = undefined; }
+    })();
   }
-  private async syncSessions() {
-    const entries = await readdir(sessionRoot, { withFileTypes: true }).catch(error => { if (error.code === "ENOENT") return []; throw error; });
-    // Pi's custom-directory listing is flat; include its per-project directories explicitly.
-    // ponytail: rescan on debounced changes; use an incremental index if large histories make this slow.
-    const infos = (await Promise.all([sessionRoot, ...entries.filter(e => e.isDirectory() && !e.name.startsWith("--ssh-")).map(e => join(sessionRoot, e.name))].map(dir => SessionManager.listAll(dir)))).flat();
+  private async syncSessions(batch: Set<string | null>) {
+    const full = batch.has(null) || batch.has("."), dirs = new Set<string>(), files = new Set<string>();
+    if (full) {
+      const entries = await readdir(sessionRoot, { withFileTypes: true }).catch(error => { if (error.code === "ENOENT") return []; throw error; });
+      dirs.add(sessionRoot);
+      for (const entry of entries) if (entry.isDirectory() && !entry.name.startsWith("--ssh-")) dirs.add(join(sessionRoot, entry.name));
+    } else {
+      for (const name of batch) {
+        if (!name) continue;
+        const path = resolve(sessionRoot, name), parts = relative(sessionRoot, path).split(sep);
+        if (!inside(sessionRoot, path) || parts.length > 2 || (parts.length === 2 && parts[0].startsWith("--ssh-"))) continue;
+        if (parts.length === 1) {
+          const entry = lstatSync(path, { throwIfNoEntry: false });
+          if (entry?.isDirectory() || (!entry && !path.endsWith(".jsonl"))) {
+            if (!parts[0].startsWith("--ssh-")) dirs.add(path);
+            continue;
+          }
+        } else if (lstatSync(dirname(path), { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+        if (path.endsWith(".jsonl")) files.add(path);
+      }
+    }
+    const scope = new Set([...files, ...dirs].map(sessionKey));
+    if (!full && !scope.size) return;
+    const affected = (path: string) => full || scope.has(sessionKey(path)) || scope.has(sessionKey(dirname(path)));
+    const infos: SessionListing[] = (await Promise.all([...dirs].map(dir => SessionManager.listAll(dir)))).flat();
+    for (const path of files) {
+      if (dirs.has(dirname(path)) || !statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+      const info = await readSessionListing(path);
+      if (info) infos.push(info);
+    }
     if (this.closing) return;
-    const before = JSON.stringify(this.store.state);
+    let changed = false, removed = false;
     const known = new Map(this.store.state.sessions.filter(r => r.sessionPath).map(r => [sessionKey(r.sessionPath!), r]));
     for (const info of infos) {
       if (!info.cwd || !existsSync(info.path)) continue;
       const record = known.get(sessionKey(info.path));
       if (record) {
         if (!this.remote.workspaceFor(record.id) && record.status !== "running" && !this.creating.has(record.id)) {
-          record.title = info.name || info.firstMessage.slice(0, 80) || "历史会话";
-          if (info.modified.toISOString() > record.updatedAt) record.updatedAt = info.modified.toISOString();
+          const title = info.name || info.firstMessage.slice(0, 80) || "历史会话", modified = info.modified.toISOString();
+          if (record.title !== title) { record.title = title; changed = true; }
+          if (modified > record.updatedAt) { record.updatedAt = modified; changed = true; }
         }
         continue;
       }
@@ -199,23 +266,27 @@ export class Runtime {
       if (!workspace) { workspace = { id: randomUUID(), name: info.cwd.split(/[/\\]/).filter(Boolean).at(-1) || info.cwd, path: info.cwd, trusted: true }; this.store.state.workspaces.push(workspace); }
       const imported: SessionRecord = { id: this.store.state.sessions.some(r => r.id === info.id) ? randomUUID() : info.id, title: info.name || info.firstMessage.slice(0, 80) || "历史会话", workspaceId: workspace.id, cwd: info.cwd, mode: "standard", depth: 0, status: "idle", sessionPath: info.path, draft: "", createdAt: info.created.toISOString(), updatedAt: info.modified.toISOString() };
       this.store.state.sessions.push(imported); known.set(sessionKey(info.path), imported);
+      changed = true;
     }
     for (const record of [...this.store.state.sessions]) {
-      if (!record.sessionPath || !inside(sessionRoot, record.sessionPath) || this.remote.workspaceFor(record.id) || existsSync(record.sessionPath) || record.status === "running" || this.creating.has(record.id)) continue;
+      if (!record.sessionPath || !affected(record.sessionPath) || !inside(sessionRoot, record.sessionPath) || this.remote.workspaceFor(record.id) || existsSync(record.sessionPath) || record.status === "running" || this.creating.has(record.id)) continue;
+      changed = true;
       const live = this.live.get(record.id);
       if (live && !live.fileVersion) { record.sessionPath = undefined; continue; }
       if (live) { await this.release(live, "quit"); this.live.delete(record.id); }
       this.sessionOwners.delete(sessionKey(record.sessionPath));
       // Keep unsent input when its native conversation was removed elsewhere.
       if (record.draft || record.draftImages?.length || record.pending?.length) record.sessionPath = undefined;
-      else this.store.state.sessions = this.store.state.sessions.filter(r => r.id !== record.id);
+      else { this.store.state.sessions = this.store.state.sessions.filter(r => r.id !== record.id); removed = true; }
     }
-    const ids = new Set(this.store.state.sessions.map(r => r.id));
-    for (const record of this.store.state.sessions) if (record.parentId && !ids.has(record.parentId)) { record.parentId = undefined; record.depth = 0; }
-    if (JSON.stringify(this.store.state) !== before) this.changed();
+    if (full || removed) {
+      const ids = new Set(this.store.state.sessions.map(r => r.id));
+      for (const record of this.store.state.sessions) if (record.parentId && !ids.has(record.parentId)) { record.parentId = undefined; record.depth = 0; changed = true; }
+    }
+    if (changed) this.changed();
     for (const [id, live] of this.live) {
       const record = this.store.record(id);
-      if (!this.remote.workspaceFor(id) && record.sessionPath && live.fileVersion !== sessionVersion(record.sessionPath) && live.session.isIdle && record.status !== "running" && !this.creating.has(id) && [...this.listeners].some(listener => !listener.sessions || listener.sessions.has(id))) {
+      if (record.sessionPath && affected(record.sessionPath) && !this.remote.workspaceFor(id) && live.fileVersion !== sessionVersion(record.sessionPath) && live.session.isIdle && record.status !== "running" && !this.creating.has(id) && [...this.listeners].some(listener => !listener.sessions || listener.sessions.has(id))) {
         this.emit({ type: "snapshot", sessionId: id, data: await this.snapshot(id) });
       }
     }
@@ -459,7 +530,14 @@ export class Runtime {
         if(entry.type === "custom" && entry.customType === "pi-desk-message-delete") { const target=(entry.data as {entryId?:string}|undefined)?.entryId; if(target)hidden.add(target); }
       }
       const persisted = branch.flatMap(sourceEntry => {
-        const estimatedTokensAfter=sourceEntry.type==="compaction"?buildSessionProjection(branch,sourceEntry.id).messages.reduce((sum,m)=>sum+estimateTokens(m),0):undefined;
+        let estimatedTokensAfter: number | undefined;
+        if (sourceEntry.type === "compaction") {
+          estimatedTokensAfter = this.compactionTokens.get(sourceEntry);
+          if (estimatedTokensAfter === undefined) {
+            estimatedTokensAfter = buildSessionProjection(branch, sourceEntry.id).messages.reduce((sum, m) => sum + estimateTokens(m), 0);
+            this.compactionTokens.set(sourceEntry, estimatedTokensAfter);
+          }
+        }
         return sessionEntryToContextMessages(sourceEntry).map(message=>({...message, ...(message.role==="compactionSummary"?{estimatedTokensAfter}:{}), ...(replacements.has(sourceEntry.id)?{content:replacements.get(sourceEntry.id)}:{}), entryId:sourceEntry.id, completedAt:Date.parse(sourceEntry.timestamp), contextExcluded:excluded.has(sourceEntry.id)} as ChatMessage));
     });
     return {persisted,hidden};

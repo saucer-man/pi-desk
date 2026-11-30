@@ -975,8 +975,11 @@ test("native sessions: startup discovery, watched changes, shared names and dele
   const events:any[]=[];const reader=response.body!.getReader();let buffer="";
   reading=(async()=>{try{while(true){const {done,value}=await reader.read();if(done)break;buffer+=new TextDecoder().decode(value);let end:number;while((end=buffer.indexOf("\n\n"))>=0){const part=buffer.slice(0,end);buffer=buffer.slice(end+2);if(part.startsWith("data: "))events.push(JSON.parse(part.slice(6)));}}}catch(error){if(!controller.signal.aborted)throw error;}})();
   const wait=async(predicate:()=>boolean)=>{const end=Date.now()+10000;while(!predicate()){assert.ok(Date.now()<end,"watched native change did not reach SSE: "+errors);await new Promise(resolve=>setTimeout(resolve,50));}};
-  const added=native("native added while running"),addedPath=join(root,"--project--","added.jsonl");await write(addedPath,added);
-  await wait(()=>events.some(e=>e.type==="state"&&e.data.sessions.some((r:any)=>r.id===added[0].id)));
+  const added=native("native added while running"),addedPath=join(root,"--project--","added.jsonl");
+  const second=native("flat session in the same batch"),ignored=native("SSH cache changed while running");
+  await Promise.all([write(addedPath,added),write(join(root,"second.jsonl"),second),write(join(root,"--ssh-fixture--","new.jsonl"),ignored)]);
+  await wait(()=>events.some(e=>e.type==="state"&&[added,second].every(entries=>e.data.sessions.some((r:any)=>r.id===entries[0].id))));
+  assert.ok(!(await request("/state")).sessions.some((record:any)=>record.id===ignored[0].id));
   const timestamp=new Date().toISOString(),messageId=randomUUID();await appendFile(firstPath,[{type:"message",id:messageId,parentId:first[2].id,timestamp,message:{role:"user",content:[{type:"text",text:"external continuation"}],timestamp:Date.now()}},{type:"session_info",id:randomUUID(),parentId:messageId,timestamp,name:"native renamed while open"}].map(e=>JSON.stringify(e)).join("\n")+"\n");
   await wait(()=>events.some(e=>e.type==="snapshot"&&JSON.stringify(e.data.messages).includes("external continuation")));
   assert.equal((await request(`/sessions/${first[0].id}`)).record.title,"native renamed while open");
