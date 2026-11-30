@@ -17,7 +17,7 @@ async function stopChild(child:ReturnType<typeof spawn>){
   child.kill();try{await exited;}finally{clearTimeout(timer);}
 }
 
-const launchUrlPattern = /http:\/\/127\.0\.0\.1:\d+\/\?secret=[\w-]{43}(?=\r?\n)/;
+const launchUrlPattern = /http:\/\/127\.0\.0\.1:\d+\/\?secret=\S+(?=\r?\n)/;
 async function signIn(launchUrl: string) {
   const response = await fetch(launchUrl, { redirect: "manual" });
   assert.equal(response.status, 303);
@@ -35,8 +35,10 @@ test("CLI: help, version and invalid commands do not create user state",async()=
   const options={env:{...process.env,PI_DESK_DIR:desk,PI_CODING_AGENT_DIR:join(temp,"agent")},timeout:30000,windowsHide:true};
   const pkg=JSON.parse(await readFile("package.json","utf8"));
   assert.equal((await run(process.execPath,[resolve("dist/server.js"),"--version"],options)).stdout.trim(),pkg.version);
-  assert.match((await run(process.execPath,[resolve("dist/server.js"),"web","--help"],options)).stdout,/Usage: pi-desk \[web\]/);
-  for(const args of [["unknown"],["web","--unknown"],["web","--port"],["web","--port=bad"],["web","--port=65536"],["--public-url=http://desk.fixture.test"],["--public-url=https://desk.fixture.test/path"],["--dev","--public-url=https://desk.fixture.test"]])await assert.rejects(run(process.execPath,[resolve("dist/server.js"),...args],options));
+  const help = (await run(process.execPath,[resolve("dist/server.js"),"web","--help"],options)).stdout;
+  assert.match(help,/Usage: pi-desk \[web\]/);
+  assert.match(help,/--secret <value>/);
+  for(const args of [["unknown"],["web","--unknown"],["web","--port"],["web","--port=bad"],["web","--port=65536"],["--public-url=https://desk.fixture.test"],["--secret"],["--secret="]])await assert.rejects(run(process.execPath,[resolve("dist/server.js"),...args],options));
   await assert.rejects(access(desk));
 });
 
@@ -358,13 +360,15 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
   const startupSession=(id:string,workspaceId:string,updatedAt:string)=>({id,workspaceId,title:id,cwd:workspaceId==="older"?join(temp,"older"):cwd,mode:"minimal",status:"idle",depth:0,draft:"",createdAt:"2020-01-01T00:00:00.000Z",updatedAt});
   await mkdir(join(temp,"desk"));await writeFile(join(temp,"desk","state.json"),JSON.stringify({version:1,preferences:{theme:"light"},sessions:[startupSession("older-history","older","2021-01-01T00:00:00.000Z"),startupSession("newest-history","ssh-menu","2022-01-01T00:00:00.000Z"),startupSession("old-remote-history","ssh-menu","2020-01-01T00:00:00.000Z")],workspaces:[{id:"empty",name:"Empty fixture",path:join(temp,"empty"),trusted:true},{id:"older",name:"Older fixture",path:join(temp,"older"),trusted:true},{id:"ssh-menu",name:"SSH menu fixture",path:"/srv/fixture",trusted:false,remote:{target:"fixture@127.0.0.1",port:2222,historyImported:true}}]}));
   let child:ReturnType<typeof spawn>;
-  const start=(extraEnv:NodeJS.ProcessEnv={})=>{
-    child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open","--public-url","https://desk.fixture.test"],{windowsHide:true,env:{...process.env,...(process.platform==="linux"?{PATH:openerBin+":"+process.env.PATH,PI_DESK_OPEN_TEST_ARGS:openerArgs,PI_DESK_OPEN_TEST_CWD:openerCwd}:{}),PI_CODING_AGENT_DIR:agent,PI_DESK_DIR:join(temp,"desk"),...extraEnv},stdio:["ignore","pipe","pipe"]});
+  const start=(extraEnv:NodeJS.ProcessEnv={},secret?:string)=>{
+    child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open",...(secret===undefined?[]:[`--secret=${secret}`])],{windowsHide:true,env:{...process.env,...(process.platform==="linux"?{PATH:openerBin+":"+process.env.PATH,PI_DESK_OPEN_TEST_ARGS:openerArgs,PI_DESK_OPEN_TEST_CWD:openerCwd}:{}),PI_CODING_AGENT_DIR:agent,PI_DESK_DIR:join(temp,"desk"),...extraEnv},stdio:["ignore","pipe","pipe"]});
     let output="",errors="";child.stderr!.on("data",chunk=>{errors+=chunk.toString();});
     return new Promise<string>((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error("service did not start: "+errors)),30000);child.stdout!.on("data",chunk=>{output+=chunk.toString();const match=launchUrlPattern.exec(output);if(match){clearTimeout(timer);resolve(match[0]);}});child.once("exit",code=>{clearTimeout(timer);reject(new Error(`service exited ${code}: ${errors}`));});});
   };
   t.after(async()=>{mock.close();mock.closeAllConnections();await stopChild(child);});
-  let launchUrl=await start();
+  const fixedSecret="固定 secret+&%#";
+  let launchUrl=await start({},fixedSecret);
+  assert.equal(new URL(launchUrl).searchParams.get("secret"),fixedSecret);
   let {origin, cookie, fetch: authenticatedFetch}=await signIn(launchUrl);
   const request = async (path: string, data?: unknown, method = data === undefined ? "GET" : "POST") => { const res = await authenticatedFetch(origin + "/api" + path, { method, body: data === undefined ? undefined : JSON.stringify(data), headers: data === undefined ? undefined : { "Content-Type": "application/json" } }); return { status: res.status, data: await res.json() }; };
   for (const path of ["/", "/assets/app.js", "/api/state", "/api/events", "/?secret=wrong", "/api/state" + new URL(launchUrl).search]) {
@@ -372,19 +376,6 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
     assert.equal(response.status, 401);
     assert.equal(response.headers.get("set-cookie"), null);
   }
-  const publicHost = "desk.fixture.test";
-  const proxyRequest = (path: string, headers: Record<string, string> = {}) => new Promise<IncomingMessage>((resolve, reject) => {
-    httpRequest(origin + path, { headers: { Host: publicHost, ...headers } }, response => { response.resume(); resolve(response); }).on("error", reject).end();
-  });
-  assert.equal((await proxyRequest("/", { Host: "unconfigured.fixture.test", "X-Forwarded-Host": publicHost })).statusCode, 403);
-  assert.equal((await proxyRequest("/api/state", { Cookie: cookie })).statusCode, 401);
-  const publicLogin = await proxyRequest("/" + new URL(launchUrl).search);
-  assert.equal(publicLogin.statusCode, 303);
-  assert.equal(publicLogin.headers.location, "/");
-  assert.match(publicLogin.headers["set-cookie"]![0], /^__Host-pi-desk-.*; Path=\/; HttpOnly; SameSite=Lax; Secure$/);
-  const publicCookie = publicLogin.headers["set-cookie"]![0].split(";")[0];
-  assert.equal((await proxyRequest("/api/state", { Cookie: publicCookie, Origin: `https://${publicHost}` })).statusCode, 200);
-  assert.equal((await proxyRequest("/api/state", { Cookie: publicCookie, Origin: `http://${publicHost}` })).statusCode, 403);
   assert.equal((await authenticatedFetch(origin)).status, 200);
   assert.equal((await request("/health")).data.sdk,(await request("/version")).data.sdkVersion);
   assert.deepEqual((await request("/state")).data.workspaces.map((item:any)=>item.id),["ssh-menu","older","empty"],"startup orders workspaces by their newest session and keeps empty workspaces last");
@@ -834,6 +825,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   const beforeRestart=proxyHits.map(hits=>hits.length);
   const previousLaunch = launchUrl, previousCookie = cookie;
   await stopChild(child!);launchUrl=await start({NODE_USE_ENV_PROXY:"1",HTTP_PROXY:globalProxy,HTTPS_PROXY:globalProxy,NO_PROXY:"",http_proxy:globalProxy,https_proxy:globalProxy,no_proxy:""});
+  assert.match(new URL(launchUrl).searchParams.get("secret")!,/^[\w-]{43}$/);
   ({origin, cookie, fetch: authenticatedFetch}=await signIn(launchUrl));
   assert.ok(new URL(previousLaunch).search !== new URL(launchUrl).search);
   assert.equal((await fetch(origin+new URL(previousLaunch).search)).status,401);

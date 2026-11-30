@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {existsSync} from "node:fs";
-import {mkdtemp,mkdir,writeFile,readFile,unlink} from "node:fs/promises";
+import {mkdtemp,realpath,mkdir,writeFile,readFile,unlink} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join,resolve} from "node:path";
 import {spawn} from "node:child_process";
@@ -13,7 +13,7 @@ import {chromium} from "playwright-core";
 test("composer: project file search, references, file paste, reasoning sync and interactive questions",{timeout:60000},async t=>{
   const executablePath=[process.env.PI_DESK_BROWSER_EXECUTABLE,"C:/Program Files/Google/Chrome/Application/chrome.exe","C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe","/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/usr/bin/chromium","/usr/bin/google-chrome"].find(path=>path&&existsSync(path));
   if(!executablePath){t.skip("Chrome / Edge / Chromium unavailable");return;}
-  const temp=await mkdtemp(join(tmpdir(),"pi-desk-composer-")),project=join(temp,"project"),agent=join(temp,"agent");
+  const temp=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-composer-"))),project=join(temp,"project"),agent=join(temp,"agent");
   await mkdir(join(project,"src"),{recursive:true});await mkdir(join(project,"docs"));await mkdir(agent);
   for(const path of ["src/app.tsx","docs/app.tsx","docs/设计 (草稿) [v1].md"])await writeFile(join(project,path),"fixture content");
   const answers:string[]=[],requests:any[]=[];
@@ -196,15 +196,21 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await editor.press("ControlOrMeta+z");await page.getByRole("button",{name:`预览文件：${path}`,exact:true}).waitFor();
   await page.getByRole("button",{name:`移除文件引用：${path}`,exact:true}).click();assert.equal(await page.getByRole("button",{name:`预览文件：${path}`,exact:true}).count(),0);
   await page.getByRole("button",{name:"添加文件或调用指令",exact:true}).click();await page.getByRole("menuitem",{name:"引用项目文件",exact:true}).click();await options.first().waitFor();
-  await editor.press("ControlOrMeta+End");await editor.pressSequentially("设计");await options.first().waitFor();assert.equal(await options.count(),1);await editor.press("Tab");
-  const special="docs/设计 (草稿) [v1].md";await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor();
+  const special="docs/设计 (草稿) [v1].md";
+  const specialSearch=page.waitForResponse(response=>new URL(response.url()).searchParams.get("search")==="设计"&&response.ok());
+  await page.keyboard.insertText("设计");assert.equal((await (await specialSearch).json()).matches.length,1);
+  await picker.getByTitle(special,{exact:true}).waitFor();assert.equal(await options.count(),1);await editor.press("Tab");
+  await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor();
   await new Promise(resolve=>setTimeout(resolve,750));const saved=await request(`/sessions/${session.id}/composer`);assert.ok(saved.text.includes("docs/%E8%AE%BE%E8%AE%A1%20%28"));assert.match(saved.text,/\[@设计/);
   await request(`/sessions/${session.id}`,{title:"File reference draft"},"PATCH");const second=await request("/sessions",{workspaceId:workspace.id,mode:"minimal"});await request(`/sessions/${second.id}`,{title:"Empty draft"},"PATCH");
   const sidebar=page.getByRole("region",{name:"工作区会话"}),switched=page.waitForResponse(response=>response.url().endsWith(`/sessions/${second.id}/composer`));
   await sidebar.getByRole("button",{name:/^Empty draft/}).click();await switched;assert.equal((await editor.innerText()).trim(),"");await editor.press("ControlOrMeta+z");assert.equal((await editor.innerText()).trim(),"");
   await sidebar.getByRole("button",{name:/^File reference draft/}).click();await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor();
   await page.reload();await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor();
-  await editor.click();await editor.press("ControlOrMeta+End");await editor.pressSequentially(" @does-not-exist");await page.getByText("未找到匹配文件，试试文件名或路径。",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"添加文件或调用指令",exact:true}).click();await page.getByRole("menuitem",{name:"引用项目文件",exact:true}).click();await picker.waitFor();
+  const emptySearch=page.waitForResponse(response=>new URL(response.url()).searchParams.get("search")==="does-not-exist"&&response.ok());
+  await page.keyboard.insertText("does-not-exist");assert.deepEqual((await (await emptySearch).json()).matches,[]);
+  await picker.getByText("未找到匹配文件，试试文件名或路径。",{exact:true}).waitFor();
   await editor.press("Enter");assert.equal(await picker.count(),1);await editor.press("Escape");assert.equal(await picker.count(),0);
   await editor.fill("test@example.com");await new Promise(resolve=>setTimeout(resolve,200));assert.equal(await picker.count(),0);
   await page.route("**/api/files/*?search=*",route=>route.fulfill({status:503,contentType:"application/json",body:'{"error":"fixture unavailable"}'}));
@@ -264,7 +270,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const recoveredUser=retryHistory.appendMessage({role:"user",content:"Recovered retry round",timestamp:Date.now()});appendFailures(3,"Connection error.",true);
   const successfulReply={...(retryHistory.getEntry(lastFailure) as any).message,stopReason:"stop",errorMessage:undefined,content:[{type:"text",text:"Retry recovered successfully"}],timestamp:Date.now()};retryHistory.appendMessage(successfulReply);
   const failedAgainUser=retryHistory.appendMessage({role:"user",content:"Later failed retry round",timestamp:Date.now()});appendFailures(2);
-  const retryPath=retryHistory.getSessionFile()!,retryBytes=await readFile(retryPath,"utf8");await request("/discover",{});
+  const retryPath=retryHistory.getSessionFile()!,retryBytes=await readFile(retryPath,"utf8"),discovered=await request("/discover",{});
+  assert.equal(discovered.sessions.find((record:any)=>record.id===retryHistory.getSessionId())?.workspaceId,workspace.id);
   await page.getByTitle("Repeated connection errors",{exact:true}).click();
   const retryConversation=page.getByRole("tabpanel",{name:"对话",exact:true}),firstRetryTurn=retryConversation.locator(`[data-message-id="${firstRetryUser}"]`);
   await firstRetryTurn.getByText("连续出现 4 次",{exact:false}).waitFor();

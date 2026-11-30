@@ -13,20 +13,17 @@ import { inside, safeError, sessionRoot } from "./storage.ts";
 import { parseArgs } from "node:util";
 import { installSessionTiming } from "./session-timing.ts";
 
-const { values, positionals } = parseArgs({ allowPositionals: true, options: { port: { type: "string" }, "public-url": { type: "string" }, "no-open": { type: "boolean" }, dev: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" } } });
+const { values, positionals } = parseArgs({ allowPositionals: true, options: { port: { type: "string" }, secret: { type: "string" }, "no-open": { type: "boolean" }, dev: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" } } });
 if (values.help || values.version) {
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-  console.log(values.version ? pkg.version : `Pi Desk\n\nUsage: pi-desk [web] [options]\n\n  --port <number>     Port (default: 30140)\n  --public-url <url>  HTTPS origin of the reverse proxy (production only)\n  --no-open           Do not open a browser\n  -h, --help          Show help\n  -v, --version       Show version`);
+  console.log(values.version ? pkg.version : `Pi Desk\n\nUsage: pi-desk [web] [options]\n\n  --port <number>     Port (default: 30140)\n  --secret <value>    Login secret (random by default)\n  --no-open           Do not open a browser\n  -h, --help          Show help\n  -v, --version       Show version`);
   process.exit(0);
 }
 if (positionals.length && (positionals.length !== 1 || positionals[0] !== "web")) throw new Error("仅支持 web 命令，使用 --help 查看用法");
 let port = Number(values.port ?? (process.env.PORT || process.env.PI_DESK_PORT || 30140));
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("无效端口");
-const publicUrl = values["public-url"] === undefined ? undefined : new URL(values["public-url"]);
-if (publicUrl && (publicUrl.protocol !== "https:" || publicUrl.href !== publicUrl.origin + "/" || values.dev)) {
-  throw new Error("--public-url 仅支持生产服务的 HTTPS 源地址，例如 https://desk.example.com");
-}
-const launchSecret = randomBytes(32).toString("base64url");
+const launchSecret = values.secret ?? randomBytes(32).toString("base64url");
+if (!launchSecret.trim()) throw new Error("--secret 需要非空口令");
 const sessionKey = randomBytes(32);
 await installSessionTiming();
 const runtime = new Runtime();
@@ -49,7 +46,6 @@ const vite = dev ? await (await import("vite")).createServer({ configLoader: "na
 const mime: Record<string,string> = { ".html": "text/html; charset=utf-8", ".htm":"text/html; charset=utf-8", ".js": "text/javascript", ".mjs":"text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".woff":"font/woff", ".ttf":"font/ttf", ".png": "image/png", ".ico": "image/x-icon", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".gif":"image/gif", ".webp":"image/webp", ".json":"application/json", ".wasm":"application/wasm" };
 function requestOrigin(req: IncomingMessage) {
   const host = req.headers.host;
-  if (publicUrl && host === publicUrl.host) return publicUrl.origin;
   const authorityPort = port === 80 ? "" : `:${port}`;
   if (host === `127.0.0.1${authorityPort}` || host === `localhost${authorityPort}`) return `http://${host}`;
 }
@@ -57,18 +53,15 @@ function trusted(req: IncomingMessage, origin: string, navigation = false) {
   return (!req.headers.origin || req.headers.origin === origin) && (req.headers["sec-fetch-site"] !== "cross-site" || navigation);
 }
 function matches(value: string | null | undefined, expected: string) {
-  if (!value || value.length !== expected.length) return false;
-  const bytes = Buffer.from(value);
-  return bytes.length === expected.length && timingSafeEqual(bytes, Buffer.from(expected));
-}
-function cookieName(origin: string) {
-  return `${origin.startsWith("https:") ? "__Host-" : ""}pi-desk-${port}`;
+  if (!value) return false;
+  const bytes = Buffer.from(value), expectedBytes = Buffer.from(expected);
+  return bytes.length === expectedBytes.length && timingSafeEqual(bytes, expectedBytes);
 }
 function sessionCookie(origin: string) {
   return createHmac("sha256", sessionKey).update(origin).digest("base64url");
 }
 function authenticated(req: IncomingMessage, origin: string) {
-  const prefix = `${cookieName(origin)}=`;
+  const prefix = `pi-desk-${port}=`;
   const cookie = req.headers.cookie?.split(";").map(value => value.trim()).find(value => value.startsWith(prefix));
   return matches(cookie?.slice(prefix.length), sessionCookie(origin));
 }
@@ -89,7 +82,7 @@ const server = createServer(async (req, res) => {
         url.searchParams.delete("secret");
         res.writeHead(303, {
           Location: "/" + url.search,
-          "Set-Cookie": `${cookieName(origin)}=${sessionCookie(origin)}; Path=/; HttpOnly; SameSite=Lax${origin.startsWith("https:") ? "; Secure" : ""}`,
+          "Set-Cookie": `pi-desk-${port}=${sessionCookie(origin)}; Path=/; HttpOnly; SameSite=Lax`,
         }).end();
         return;
       }
@@ -119,9 +112,8 @@ const closeTerminals = attachTerminals(server, runtime, req => {
 });
 server.listen(port, "127.0.0.1", () => {
   port = (server.address() as { port: number }).port;
-  const url = `http://127.0.0.1:${port}/?secret=${launchSecret}`;
+  const url = `http://127.0.0.1:${port}/?secret=${encodeURIComponent(launchSecret)}`;
   console.log(`Pi Desk ${url}`);
-  if (publicUrl) console.log(`Pi Desk (public) ${publicUrl.origin}/?secret=${launchSecret}`);
   if (!values["no-open"]) void openExternal(url).catch(error=>console.error(safeError(error)));
 });
 server.on("error", error => { console.error(safeError(error)); process.exitCode = 1; });
