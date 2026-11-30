@@ -9,9 +9,6 @@ import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { agentDir, inside, safeError } from "./storage.ts";
 import type { McpServerConfig } from "@earendil-works/pi-coding-agent";
 import type { McpCatalog, McpDefinition, McpDebugResult, PluginSummary } from "./types.ts";
-import { parseAgent } from "./subagents.ts";
-import { parse, stringify } from "yaml";
-import type { AgentForm } from "./types.ts";
 
 const MASK = "[已保存]";
 async function readJson(path: string) { try { return JSON.parse((await readFile(path, "utf8")).replace(/^\uFEFF/,"")); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}; throw error; } }
@@ -29,7 +26,7 @@ export async function resourceRoot(cwd: string, scope: string) {
   const root = await realpath(base); if (scope === "project" && !inside(await realpath(cwd),root)) throw new Error("项目 .pi 目录指向工作区外部"); return root;
 }
 async function resourcePath(root: string, name: string) {
-  if (typeof name !== "string" || isAbsolute(name) || name.split(/[/\\]/).includes("..") || !/^(prompts|extensions|agents)[/\\][\w.\-/\\\u4e00-\u9fff ]+\.(md|ts|js|mjs)$/i.test(name)) throw new Error("资源路径无效，必须位于 prompts / extensions / agents 内");
+  if (typeof name !== "string" || isAbsolute(name) || name.split(/[/\\]/).includes("..") || !/^(prompts|extensions)[/\\][\w.\-/\\\u4e00-\u9fff ]+\.(md|ts|js|mjs)$/i.test(name)) throw new Error("资源路径无效，必须位于 prompts 或 extensions 内");
   const target = resolve(root, name); if (!inside(root,target)) throw new Error("资源路径越界");
   let parent = target;
   while (true) { try { const canonical = await realpath(parent); if (!inside(root,canonical)) throw new Error("资源符号链接越界"); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; parent=dirname(parent); } }
@@ -41,7 +38,7 @@ export async function resources(cwd: string, scope: string) {
     if (entry.isSymbolicLink() || entry.name === "node_modules" || files.length >= 2000) continue;
     const name=prefix+entry.name; if(entry.isDirectory()) await walk(join(folder,entry.name),name+"/"); else if(/\.(md|ts|js|mjs)$/i.test(name)) files.push(name);
   } };
-  for(const kind of ["prompts","extensions","agents"]) await walk(join(root,kind),kind+"/");
+  for(const kind of ["prompts","extensions"]) await walk(join(root,kind),kind+"/");
   const settings=SettingsManager.create(cwd,agentDir); settings.setProjectTrusted(true);
   const manager=new DefaultPackageManager({cwd,agentDir,settingsManager:settings});
   await resourceConfigPath(root,join(root,"mcp.json"));
@@ -87,10 +84,7 @@ export async function readPlugin(cwd:string,id:string,overrides:Record<string,bo
 export async function readResource(cwd: string, scope: string, name: string) {
   const path=await resourcePath(await resourceRoot(cwd,scope),name);
   if((await stat(path)).size>1024*1024) throw new Error("资源编辑仅支持 1 MiB 以内的文件");
-  const text=await readFile(path,"utf8");
-  const definition=name.replaceAll("\\","/").startsWith("agents/")?parseAgent(text,path):undefined;
-  const agent:AgentForm|undefined=definition&&{name:definition.name,description:definition.description,model:definition.model||"",instructions:definition.instructions};
-  return {path:name,text,agent};
+  return {path:name,text:await readFile(path,"utf8")};
 }
 export async function mutateResource(cwd: string, scope: string, data: Record<string,any>) {
   const root=await resourceRoot(cwd,scope);
@@ -108,16 +102,7 @@ export async function mutateResource(cwd: string, scope: string, data: Record<st
   }
   const path=await resourcePath(root,data.path);
   if(data.operation==="delete") { await unlink(path); return; }
-  if(data.operation==="save"&&data.agent!==undefined){
-    if(!data.path.replaceAll("\\","/").startsWith("agents/")||!data.agent||typeof data.agent!=="object"||Array.isArray(data.agent)||["name","description","model","instructions"].some(key=>typeof data.agent[key]!=="string"))throw Error("角色的名称、说明、模型和提示词必须是文本");
-    const agent=data.agent as AgentForm;if(!agent.name.trim()||!agent.instructions.trim())throw Error("角色名称和提示词不能为空");
-    const original=await readResource(cwd,scope,data.path).catch(error=>{if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;return {text:""};});
-    const match=/^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(original.text),meta=match?parse(match[1])||{}:{};
-    Object.assign(meta,{name:agent.name.trim(),description:agent.description});if(agent.model.trim())meta.model=agent.model.trim();else delete meta.model;
-    data.text=`---\n${stringify(meta)}---\n${agent.instructions}`;
-  }
   if(data.operation!=="save" || typeof data.text!=="string" || data.text.length>1024*1024) throw new Error("资源内容无效或超过 1 MiB");
-  if(data.path.replaceAll("\\","/").startsWith("agents/")){const agent=parseAgent(data.text,path);if(!agent.name.trim()||!agent.instructions.trim())throw Error("角色名称和指令不能为空");}
   if(!data.overwrite) { try { await stat(path); throw new Error("文件已存在，请明确选择覆盖"); } catch(e) { if((e as NodeJS.ErrnoException).code!=="ENOENT") throw e; } }
   await mkdir(dirname(path),{recursive:true}); await writeFile(path,data.text,{mode:0o600});
 }

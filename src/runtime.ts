@@ -14,10 +14,9 @@ import {
 import { Type } from "typebox";
 import { getCurrentSystemMessage, type AssistantMessage, type SystemMessage } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
-import { Store, agentDir, deskDir, sessionRoot, safeError, inside, reviewRoleId } from "./storage.ts";
+import { Store, agentDir, deskDir, sessionRoot, safeError, inside } from "./storage.ts";
 import type { Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
-import { reviewReaders, wikiTool } from "./review-wiki.ts";
 import { skillCatalog, pluginCatalog, embeddedPlugins, modelDraft } from "./resources.ts";
 import { Scheduler } from "./schedules.ts";
 import { RemoteManager } from "./remote.ts";
@@ -298,41 +297,35 @@ export class Runtime {
     }
   }
   resolveRoleId(value: unknown) {
-    if (value === null || value === undefined || value === "default") return undefined;
+    if (value === null || value === undefined || value === "default" || value === "默认角色") return undefined;
     const role = this.store.state.preferences.roles?.find(role => role.id === value);
     if (!role) throw new Error("角色不存在");
     return role.id;
   }
-  saveRole(id: string, role?: ConversationRole) {
+  saveRole(id: string | undefined, role?: ConversationRole) {
     const preferences = this.store.state.preferences, previous = preferences.roles;
     const builtin = id === "default";
-    const sessions = this.store.state.sessions.filter(record => record.roleId === id || (builtin && !record.roleId && !record.parentId));
-    const clearSelection = !builtin && !role;
+    if (role && !builtin && (role.name === "default" || role.name === "默认角色" || previous?.some(item => item.id === role.name && item.id !== id))) throw Error("角色名称已被使用");
+    const sessions = id ? this.store.state.sessions.filter(record => record.roleId === id || (builtin && !record.roleId && !record.parentId)) : [];
     const roles = [...(previous || [])], index = roles.findIndex(item => item.id === id);
     if (index < 0 && role) roles.push(role);
     if (index >= 0) roles.splice(index, 1, ...(role ? [role] : []));
     preferences.roles = roles;
-    if (clearSelection) for (const record of sessions) record.roleId = record.parentId ? "default" : undefined;
+    if (!builtin) for (const record of sessions) record.roleId = role?.id ?? (record.parentId ? "default" : undefined);
     try { this.changed(); }
     catch (error) {
       preferences.roles = previous;
-      if (clearSelection) for (const record of sessions) record.roleId = id;
+      if (!builtin) for (const record of sessions) record.roleId = id;
       throw error;
     }
-    for (const record of sessions) {
-      const live = this.live.get(record.id);
-      if (clearSelection && id === reviewRoleId && live) live.resourcesStale = true;
-      this.progress(record.id);
-    }
+    for (const record of sessions) this.progress(record.id);
   }
   async selectRole(id: string, value: unknown) {
     const record = this.store.record(id), { session } = await this.get(id);
     if (!session.isIdle || record.status === "running") throw new Error("请先停止运行，再切换角色");
     const previous = record.roleId;
-    if (record.reviewIntent && value !== reviewRoleId) throw Error("已派单的回报会话必须保留材料审阅角色");
     record.roleId = this.resolveRoleId(value) ?? (record.parentId ? "default" : undefined);
     try { this.changed(record); } catch (error) { record.roleId = previous; throw error; }
-    if (previous !== record.roleId && [previous, record.roleId].includes(reviewRoleId)) this.live.get(id)!.resourcesStale = true;
     this.progress(id);
     return record;
   }
@@ -383,8 +376,7 @@ export class Runtime {
     const contextCwd=workspace.remote?await this.remote.anchor(workspace):record.cwd;
     if(workspace.remote&&record.sessionPath&&!existsSync(record.sessionPath))throw new Error("SSH 历史尚未完整导入，拒绝创建空会话");
     const diskSettings = SettingsManager.create(contextCwd, agentDir);
-    const review = record.roleId === reviewRoleId || Boolean(record.reviewIntent);
-    const minimal = review || record.mode === "minimal";
+    const minimal = record.mode === "minimal";
     const overrides={...this.store.state.preferences.pluginOverrides};
     if (!workspace.remote && (record.worktree || inside(join(deskDir, "worktrees"), record.cwd))) {
       for (const [path, enabled] of Object.entries(overrides)) {
@@ -450,12 +442,9 @@ export class Runtime {
       const answer=await this.ask({sessionId:id,type:"question",title:args.question,options:args.options},signal);
       return {content:[{type:"text" as const,text:answer===undefined?"The user cancelled this question.":String(answer)}],details:{answer,cancelled:answer===undefined}};
     }});
-    const reviewTools = record.reviewIntent ? ["read", "wiki_submit"] : ["read", "find", "grep", "ls", ...(!record.readOnly && !record.parentId ? ["wiki_record"] : []), ...(subagents && record.mode === "standard" && !record.parentId ? ["subagent"] : [])];
-    const customTools = review
-      ? [...reviewReaders(this, workspace, record, contextCwd, remote?.tools).filter(tool => reviewTools.includes(tool.name)), wikiTool(this, record), ...(reviewTools.includes("subagent") ? [subagentTool(this, record)] : [])]
-      : [...(remote?.tools||[]),...(minimal?[]:[...(subagents?[subagentTool(this,record)]:[]),...(overrides["builtin:question"]!==false?[question]:[]),...(!record.readOnly&&overrides["builtin:browser"]!==false?[browserTool(this,record)]:[])])];
+    const customTools = [...(remote?.tools||[]),...(minimal?[]:[...(subagents?[subagentTool(this,record)]:[]),...(overrides["builtin:question"]!==false?[question]:[]),...(!record.readOnly&&overrides["builtin:browser"]!==false?[browserTool(this,record)]:[])])];
     const result = await measureSessionLoad("sdk.create", () => createAgentSession({ cwd: contextCwd, agentDir, sessionManager: manager, settingsManager: settings, resourceLoader: loader, modelRuntime, model,
-      tools: review ? reviewTools : record.readOnly ? (minimal ? ["read"] : ["read", "grep", "find", "ls", ...(subagents ? ["subagent"] : []),...(overrides["builtin:question"]!==false?["request_user_input"]:[])]) : minimal ? ["read", "bash", "edit", "write"] : undefined,
+      tools: record.readOnly ? (minimal ? ["read"] : ["read", "grep", "find", "ls", ...(subagents ? ["subagent"] : []),...(overrides["builtin:question"]!==false?["request_user_input"]:[])]) : minimal ? ["read", "bash", "edit", "write"] : undefined,
       customTools, excludeTools: workspace.remote?["powershell"]:undefined,
     }));
     if (result.extensionsResult.errors.length) { result.session.dispose(); throw new Error("扩展加载失败：" + result.extensionsResult.errors.map(e => safeError(e.error)).join("；")); }
@@ -729,7 +718,7 @@ export class Runtime {
   async prompt(id: string, text: string, images?: { type: "image"; data: string; mimeType: string }[], behavior: "steer" | "followUp" = "followUp", signal?: AbortSignal, preserveDraft=false, expectedRole?: string) {
     const record = this.store.record(id);
     const live = await this.preparePrompt(id);
-    if (expectedRole && record.roleId !== expectedRole || record.reviewIntent && record.roleId !== reviewRoleId) throw Error("派单的角色已变更，子任务未执行");
+    if (expectedRole && record.roleId !== expectedRole) throw Error("派单的角色已变更，子任务未执行");
     signal?.throwIfAborted();
     if (record.archived) throw new Error("请先恢复归档会话");
     if (!text.trim() && !images?.length) throw new Error("请输入消息或添加图片");
@@ -853,7 +842,7 @@ export class Runtime {
     const path = reader.createBranchedSession(leaf);
     if (!path) throw new Error("无法创建会话分支");
     SessionManager.open(path).appendSessionInfo(parent.title + " · 分支");
-    return this.create(parent.workspaceId, parent.mode, { cwd: parent.cwd, title: parent.title + " · 分支", sessionPath: path, model: parent.model, roleId: parent.roleId });
+    return this.create(parent.workspaceId, parent.mode, { cwd: parent.cwd, title: parent.title + " · 分支", sessionPath: path, model: parent.model, roleId: parent.roleId, readOnly: parent.readOnly });
   }
   async remove(id: string | string[], descendants: boolean) {
     const ids = new Set(Array.isArray(id) ? id : [id]); for (const key of ids) this.store.record(key);

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { readFile, readdir, realpath, stat, mkdir, writeFile } from "node:fs/promises";
+import { readFile, readdir, realpath, stat, mkdir, open, writeFile } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import { homedir } from "node:os";
 import { resolve, join, basename, relative, extname } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ import { Runtime, defaultPreamble } from "./runtime.ts";
 import { openExternal } from "./browser.ts";
 import { versions, sdkVersion, latestRelease, diagnostics } from "./maintenance.ts";
 import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
-import { git, agentDefinitions, delegate } from "./subagents.ts";
+import { git, delegate } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
 import { sshIdentity } from "./remote.ts";
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -68,20 +69,22 @@ async function workspaceApplications() {
 export async function api(runtime: Runtime, req: IncomingMessage, res: ServerResponse, url: URL) {
   const path = url.pathname; const method = req.method; const [, , resource, id, action] = path.split("/");
   if (resource === "roles" && !action) {
-    const builtin = id === "default", defaultName = "默认角色";
+    const requested = id ? decodeURIComponent(id) : url.searchParams.get("name") ?? undefined;
+    const key = requested === "默认角色" ? "default" : requested;
+    const builtin = key === "default", defaultName = "默认角色";
     if (builtin && method === "GET") { json(res, { preamble: defaultPreamble }); return; }
-    if (!id && method === "POST" || id && method === "PATCH") {
+    if ((!key && method === "POST") || (key && method === "PATCH")) {
       const data = await body(req);
       const name = builtin ? defaultName : text(data.name, 80).trim(), prompt = text(data.prompt, 64 * 1024).trim();
       if (!name || !prompt) throw new Error("角色名称和提示词不能为空");
-      if (id && !builtin) runtime.resolveRoleId(id);
-      const role = { id: id || randomUUID(), name, prompt };
-      runtime.saveRole(role.id, role); json(res, role, id ? 200 : 201); return;
+      if (key && !builtin) runtime.resolveRoleId(key);
+      const role = { id: builtin ? "default" : name, name, prompt };
+      runtime.saveRole(key, role); json(res, role, key ? 200 : 201); return;
     }
-    if (id && method === "DELETE") {
-      if (!builtin) runtime.resolveRoleId(id);
-      runtime.saveRole(id);
-      json(res, builtin ? { id, name: defaultName, prompt: defaultPreamble } : { ok: true }); return;
+    if (key && method === "DELETE") {
+      if (!builtin) runtime.resolveRoleId(key);
+      runtime.saveRole(key);
+      json(res, builtin ? { id: key, name: defaultName, prompt: defaultPreamble } : { ok: true }); return;
     }
   }
   if(path==="/api/open-url"&&method==="POST"){const data=await body(req);await openExternal(text(data.url,10000));json(res,{opened:true});return;}
@@ -276,6 +279,20 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       json(res, runtime.create(text(data.workspaceId), data.mode, {...(typeof data.model === "string" && data.model ? { model: data.model } : {}),...(data.thinking!==undefined?{thinking:data.thinking}:{}),roleId:runtime.resolveRoleId(data.roleId)})); return;
     }
     if (!id) throw new Error("缺少会话 id"); const record = runtime.store.record(id);
+    if (action === "export" && method === "GET") {
+      if (!record.sessionPath) throw new Error("此会话还没有可导出的记录");
+      await using file = await open(record.sessionPath, "r");
+      const info = await file.stat();
+      if (!info.isFile() || !info.size) throw new Error("此会话还没有可导出的记录");
+      const filename = encodeURIComponent(basename(record.sessionPath)).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`);
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename="session.jsonl"; filename*=UTF-8''${filename}`,
+        "Content-Length": info.size,
+      });
+      await pipeline(file.createReadStream({ end: info.size - 1 }), res);
+      return;
+    }
     if (action === "role" && method === "POST") { json(res, await runtime.selectRole(id, (await body(req)).roleId)); return; }
     if (!action && method === "DELETE") { json(res, await runtime.remove(id, url.searchParams.get("children") === "1")); return; }
     if (action === "read" && method === "POST") { record.unread=false;runtime.changed(record);json(res,{ok:true});return; }
@@ -318,7 +335,6 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     }
     if (action === "stop" && method === "POST") { await runtime.stop(id); json(res, { ok: true }); return; }
     if (action === "traces" && method === "GET") { json(res, runtime.traces(id)); return; }
-    if (action === "agents" && method === "GET") { json(res, await agentDefinitions(runtime.remote.workspaceFor(id)?await runtime.remote.anchor(runtime.remote.workspaceFor(id)!):record.cwd)); return; }
     if (action === "reload" && method === "POST") { json(res, await runtime.reload(id)); return; }
     if (action === "delegate" && method === "POST") { json(res, await delegate(runtime, record, await body(req))); return; }
     if (action === "message" && method === "POST") { const data=await body(req); if(!["edit","resend","delete","exclude"].includes(data.operation)) throw new Error("无效消息操作"); json(res,await runtime.mutateMessage(id,text(data.entryId,100),data.operation,data.text===undefined?undefined:text(data.text,1024*1024))); return; }

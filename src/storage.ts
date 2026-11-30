@@ -8,7 +8,6 @@ import type { State, SessionRecord, DraftImage } from "./types.ts";
 export const agentDir = resolve((process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent")).replace(/^~(?=[/\\]|$)/, homedir()));
 export const deskDir = resolve(process.env.PI_DESK_DIR || join(homedir(), ".pi", "desk"));
 export const sessionRoot = process.env.PI_CODING_AGENT_SESSION_DIR || join(agentDir, "sessions");
-export const reviewRoleId = "security-review";
 const pendingWrites = new Map<string, Promise<unknown>>();
 export async function serial<T>(key: string, operation: () => Promise<T>): Promise<T> {
   const pending = (pendingWrites.get(key) || Promise.resolve()).catch(() => {}).then(operation);
@@ -28,13 +27,22 @@ export class Store {
     this.state = existsSync(this.path) ? JSON.parse(this.saved = readFileSync(this.path, "utf8")) : { version: 1, workspaces: [], sessions: [], preferences: { theme: "light" } };
     if (this.state.version !== 1 || !Array.isArray(this.state.sessions) || !Array.isArray(this.state.workspaces)) throw new Error("不支持的 Pi Desk 状态文件，原文件已保留");
     if (!existsSync(this.path) && (legacyStatePath || !process.env.PI_DESK_DIR)) this.migrate(legacyStatePath);
-    if (!this.state.reviewRoleSeeded) {
-      const roles = this.state.preferences.roles ??= [];
-      if (!roles.some(role => role.id === reviewRoleId)) roles.push({
-        id: reviewRoleId, name: roles.some(role => role.name === "渗透测试") ? "渗透测试（材料审阅）" : "渗透测试",
-        prompt: readFileSync(new URL("../docs/渗透测试角色.md", import.meta.url), "utf8").trim(),
-      });
-      this.state.reviewRoleSeeded = true;
+    const roles = this.state.preferences.roles || [];
+    if (roles.some(role => role.id !== "default" && role.id !== role.name)) {
+      const migrated = new Map<string, string>(), names = new Set(["default", "默认角色"]);
+      const originalNames = new Set(roles.map(role => role.name));
+      for (const role of roles) {
+        if (role.id === "default") continue;
+        // Custom roles in older releases used randomUUID().
+        if (role.id !== role.name && !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(role.id)) throw Error("不支持旧格式的角色数据，原状态文件已保留");
+        const original = role.name;
+        let name = original, suffix = 2;
+        while (names.has(name) || (name !== original && originalNames.has(name))) name = `${original}（${suffix++}）`;
+        names.add(name);
+        migrated.set(role.id, name);
+        role.id = role.name = name;
+      }
+      for (const session of this.state.sessions) if (session.roleId && migrated.has(session.roleId)) session.roleId = migrated.get(session.roleId);
     }
     if(this.state.preferences.proxy)delete (this.state.preferences.proxy as Record<string,unknown>).models;
     const preserved = join(deskDir, "legacy-state.json");

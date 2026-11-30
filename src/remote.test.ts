@@ -40,7 +40,6 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
     requests.push(request);const content=JSON.stringify(request.messages),last=request.messages.at(-1);
     let delta:any={role:"assistant",content:"local SDK completed"},finish="stop";
     if(last.role==="user"&&content.includes("write-fixture")){delta={role:"assistant",tool_calls:[{index:0,id:"write-call",type:"function",function:{name:"write",arguments:JSON.stringify({path:"from-sdk.txt",content:"written via local SDK"})}}]};finish="tool_calls";}
-    if(last.role==="user"&&JSON.stringify(last.content).includes("read-shared-wiki")){delta={role:"assistant",tool_calls:[{index:0,id:"read-call",type:"function",function:{name:"read",arguments:JSON.stringify({path:"llm-wiki/安全审阅/S-003/回报/I-1.md"})}}]};finish="tool_calls";}
     res.writeHead(200,{"Content-Type":"text/event-stream"});res.end("data: "+JSON.stringify({id:"fixture",object:"chat.completion.chunk",choices:[{index:0,delta,finish_reason:finish}]})+"\n\ndata: "+JSON.stringify({choices:[],usage:{prompt_tokens:5,completion_tokens:3,total_tokens:8}})+"\n\ndata: [DONE]\n\n");
   });const requests:any[]=[];model.listen(0,"127.0.0.1");await once(model,"listening");t.after(()=>{model.close();model.closeAllConnections();});
   await writeFile(join(agent,"models.json"),JSON.stringify({providers:{fixture:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as any).port}/v1`,apiKey:"fixture",models:[{id:"fixture",contextWindow:100000,maxTokens:1000}]}}}));await writeFile(join(agent,"settings.json"),JSON.stringify({defaultProvider:"fixture",defaultModel:"fixture",retry:{enabled:false},compaction:{enabled:false}}));
@@ -78,7 +77,7 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   assert.match(JSON.stringify(await invoke("find",{pattern:"*.txt"})),/hello.txt/);assert.match(JSON.stringify(await invoke("grep",{pattern:"HELLO"})),/hello.txt/);
   assert.ok((await runtime.remote.files(w,"nested/hello.txt") as any).text.includes("HELLO"));assert.ok((await runtime.remote.files(w,".") as any).entries.some((entry:any)=>entry.name==="nested"));
   assert.match(JSON.stringify(await invoke("bash",{command:"sleep 0.1; printf timeout-seconds-ok",timeout:2})),/timeout-seconds-ok/);
-  const role={id:randomUUID(),name:"Remote reviewer",prompt:"SSH role preamble fixture"};
+  const role={id:"Remote reviewer",name:"Remote reviewer",prompt:"SSH role preamble fixture"};
   runtime.saveRole(role.id,role);await runtime.selectRole(record.id,role.id);
   await runtime.prompt(record.id,"write-fixture");assert.equal(await readFile(join(project,"from-sdk.txt"),"utf8"),"written via local SDK");assert.ok(requests.some(request=>JSON.stringify(request.messages).includes("REMOTE_PROJECT_CONTEXT_FIXTURE")));assert.ok(runtime.store.record(record.id).sessionPath!.startsWith(join(agent,"sessions")));assert.ok(runtime.traces(record.id).some(trace=>trace.type==="tool_end"));
   const remotePrompt=requests[0].messages.find((message:any)=>message.role==="system").content;
@@ -92,22 +91,6 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   const parent=runtime.create(w.id,"standard"),children=await delegate(runtime,parent,{mode:"parallel",tasks:[{task:"read child A",access:"read"},{task:"read child B",access:"read"}]});assert.equal((children as any[]).length,2);for(const child of children as any[])assert.equal(runtime.store.record(child.id).workspaceId,w.id);
   const written=await delegate(runtime,parent,{task:"write-fixture isolated child",access:"write"}) as any[];assert.ok(written[0].cwd.startsWith(remoteHome));await delegate(runtime,parent,{action:"integrate",id:written[0].id});
   assert.ok(runtime.store.record(written[0].id).worktree?.integrated);
-  {
-    const {wikiTool}=await import("./review-wiki.ts");
-    const reviewer=runtime.create(w.id,"standard",{roleId:"security-review"});
-    const wiki=wikiTool(runtime,reviewer);
-    const add=(id:string,refs:string[])=>wiki.execute("record",{caseId:"S-003",id,refs,body:"fixture",source:"AGENTS.md",scope:"SSH fixture",acceptance:"check text"} as never);
-    await add("F-1",[]);await add("F-1",[]);await add("C-1",["F-1"]);await add("I-1",["C-1"]);
-    const child=runtime.create(w.id,"minimal",{parentId:reviewer.id,roleId:reviewer.roleId,readOnly:true,reviewIntent:{caseId:"S-003",intentId:"I-1"}});
-    const submit=wikiTool(runtime,child);
-    const receipt=await submit.execute("submit",{report:"remote evidence"} as never);
-    assert.equal((await runtime.remote.content(w,receipt.details.path)).toString(),"remote evidence");
-    await assert.rejects(submit.execute("conflict",{report:"changed"} as never),/冲突/);
-    assert.deepEqual(new Set((await runtime.snapshot(child.id)).tools),new Set(["read","wiki_submit"]));
-    const forked=runtime.create(w.id,"standard",{roleId:"security-review",cwd:written[0].cwd});
-    await runtime.prompt(forked.id,"read-shared-wiki");
-    assert.match(JSON.stringify(requests.at(-1).messages.at(-1).content),/remote evidence/);
-  }
   const other:Workspace={id:"other",path:posix.join(remoteRoot,"nested"),name:"Other",trusted:true,remote:{target:"fixture",historyImported:true}};runtime.store.state.workspaces.push(other);(runtime.remote as any).connected.set(other.id,connection);assert.equal(runtime.remote.workspaceFor(parent.id)?.id,w.id);await assert.rejects(runtime.remote.content(other,"../from-sdk.txt"),/\u8d85\u51fa/);
   const {attachTerminals}=await import("./terminals.ts"),{WebSocket}=await import("ws");const closeTerminals=attachTerminals(model,runtime,()=>true);t.after(closeTerminals);
   const clients=[new WebSocket(`ws://127.0.0.1:${(model.address() as any).port}/api/terminal/${w.id}`),new WebSocket(`ws://127.0.0.1:${(model.address() as any).port}/api/terminal/${w.id}`)];

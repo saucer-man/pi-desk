@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents, worktrees and cancellation", { timeout: 120000 }, async t => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "pi-desk-sdk-")));
@@ -36,11 +36,10 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     const goalId=/<goal_id>([^<]+)<\/goal_id>/.exec(user)?.[1];
     const tool = last?.role !== "tool" && user.includes("complete-fixture") && goalId ? { name:"goal_complete", args:{goal_id:goalId,summary:"Fixture requirements verified"} }
       : last?.role !== "tool" && user === "list settings roles fixture" ? {name:"subagent",args:{action:"list_roles"}}
-      : last?.role !== "tool" && user.startsWith("review material fixture") ? {name:"wiki_submit",args:{report:longChildReply}}
       : last?.role !== "tool" && user.startsWith("read fixture path ") ? {name:"read",args:{path:user.slice("read fixture path ".length)}}
       : last?.role !== "tool" && user === "delegate settings roles fixture" ? {name:"subagent",args:{tasks:[
-        {task:"selected role on minimal child",roleId:"role-fixture",mode:"minimal",access:"read"},
-        {task:"explicit default on standard child",roleId:"default",mode:"standard",access:"read"}
+        {task:"selected role on minimal child",role:"审阅",mode:"minimal",access:"read"},
+        {task:"explicit default on standard child",role:"默认角色",mode:"standard",access:"read"}
       ]}}
       : last?.role !== "tool" && user.startsWith("todo-toggle") ? {name:"todo",args:{action:"toggle",id:1}}
       : last?.role !== "tool" && user.startsWith("write-file") ? { name: "write", args: { path: "created.txt", content: "written by an isolated SDK subagent\n" } }
@@ -99,6 +98,21 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const migrated = new Store(legacyPath); assert.equal(migrated.state.workspaces[0].path, cwd); assert.equal(migrated.state.sessions[0].draft, "**old Markdown draft**"); assert.equal(migrated.state.sessions[0].status, "paused"); assert.equal(migrated.state.preferences.theme, "dark");
   assert.equal(await readFile(legacyPath, "utf8"), legacy); assert.equal(await readFile(join(process.env.PI_DESK_DIR, "composer-images", "draft.png"), "utf8"), "preserved image");
   assert.equal(migrated.images(migrated.state.sessions[0].draftImages)[0].data, imageBytes.toString("base64"));
+  {
+    const before = await readFile(migrated.path);
+    const oldRoles = ["审阅","审阅","审阅（2）"].map(name => ({ id: randomUUID(), name, prompt: name }));
+    const oldState = JSON.stringify({ ...migrated.state, preferences: { ...migrated.state.preferences, roles: oldRoles }, sessions: [{ ...migrated.state.sessions[0], roleId: oldRoles[1].id }] });
+    await writeFile(migrated.path, oldState);
+    try {
+      const upgraded = new Store().state;
+      assert.deepEqual(upgraded.preferences.roles?.map(role => [role.id, role.name]), [["审阅","审阅"],["审阅（3）","审阅（3）"],["审阅（2）","审阅（2）"]]);
+      assert.equal(upgraded.sessions[0].roleId, "审阅（3）");
+      const unsupported = oldState.replace(oldRoles[0].id, "unrecognized-key");
+      await writeFile(migrated.path, unsupported);
+      assert.throws(() => new Store(), /旧格式的角色/);
+      assert.equal(await readFile(migrated.path, "utf8"), unsupported);
+    } finally { await writeFile(migrated.path, before); }
+  }
   {
     const fs=await import("node:fs"),{syncBuiltinESMExports}=await import("node:module"),write=fs.default.writeFileSync;
     const writes=t.mock.method(fs.default,"writeFileSync",write);syncBuiltinESMExports();
@@ -240,21 +254,14 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   assert.equal(new Store().state.preferences.pluginOverrides?.["builtin:browser"],false);
   await runtime.changePlugin(cwd,{id:"builtin:browser",enabled:true});for(const id of [pluginSession.id,pluginChild.id,browserDisabled.id])assert.ok((await runtime.get(id)).session.getAllTools().some(t=>t.name==="desk_browser"));
   for(const record of [disabledChild,runtime.create("project","minimal")])assert.ok(!(await runtime.get(record.id)).session.getAllTools().some(t=>t.name==="desk_browser"));
-  const {mutateResource,readResource}=await import("./resources.ts"),{agentDefinitions}=await import("./subagents.ts");
-  assert.deepEqual(await agentDefinitions(cwd),[]);
-  await assert.rejects(readResource(cwd,"project","agents/worker.md"),{code:"ENOENT"});
-  await mutateResource(cwd,"user",{operation:"save",path:"agents/worker.md",text:"---\nname: worker\n---\nUser worker role fixture"});
-  await mutateResource(cwd,"project",{operation:"save",path:"agents/worker.md",text:"---\nname: worker\nmodel: mock/mock\n---\nProject worker role fixture"});
-  const roleParent=runtime.create("project","standard");const [roleResult]=await delegate(runtime,roleParent,{task:"role instructions fixture",agent:"worker",access:"read"});
-  assert.match((await runtime.snapshot(roleResult.id)).systemPrompt,/Project worker role fixture/);assert.ok(seenContexts.some(context=>context.includes("Project worker role fixture")),"explicitly selected agent files reach the model");
-  assert.equal(runtime.store.record(roleResult.id).model,"mock/mock");
-  const settingsRole={id:"role-fixture",name:"审阅",prompt:"Selected child preamble fixture"};
+  const roleParent=runtime.create("project","standard");
+  const settingsRole={id:"审阅",name:"审阅",prompt:"Selected child preamble fixture"};
   const defaultOverride={id:"default",name:"默认角色",prompt:"Edited default child preamble fixture"};
   runtime.saveRole(settingsRole.id,settingsRole);
   runtime.saveRole("default",defaultOverride);
   const listRoles=()=>delegate(runtime,roleParent,{action:"list_roles"});
-  const seededRoles = [{id:"default",name:"默认角色"},{id:"security-review",name:"渗透测试"}];
-  assert.deepEqual(await listRoles(),[...seededRoles,{id:settingsRole.id,name:settingsRole.name}]);
+  const seededRoles = ["默认角色"];
+  assert.deepEqual(await listRoles(),[...seededRoles,settingsRole.name]);
   await runtime.prompt(roleParent.id,"list settings roles fixture");
   const listResult=(await runtime.get(roleParent.id)).session.messages.find(message=>message.role==="toolResult"&&message.toolName==="subagent");
   assert.deepEqual(listResult?.details,await listRoles());
@@ -264,28 +271,37 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const defaultChild=roleChildren.find(record=>record.roleId==="default")!;
   const selectedSnapshot=await runtime.snapshot(selectedChild.id);
   assert.deepEqual(selectedSnapshot.tools,["read"]);assert.equal(selectedSnapshot.record.roleId,settingsRole.id);
-  assert.ok(selectedSnapshot.systemPrompt.startsWith(settingsRole.prompt));assert.doesNotMatch(selectedSnapshot.systemPrompt,/Project worker role fixture/);
+  assert.ok(selectedSnapshot.systemPrompt.startsWith(settingsRole.prompt));
   assert.ok(seenContexts.some(context=>context.includes(settingsRole.prompt)&&context.includes("selected role on minimal child")));
   assert.ok(seenContexts.some(context=>context.includes(defaultOverride.prompt)&&context.includes("explicit default on standard child")));
   assert.equal((await runtime.snapshot(defaultChild.id)).record.roleId,"default");
-  assert.ok(!(await runtime.snapshot(roleResult.id)).systemPrompt.includes(defaultOverride.prompt));
-  runtime.saveRole(settingsRole.id);
+  await runtime.selectRole(roleParent.id, settingsRole.name);
+  const [inherited] = await delegate(runtime, roleParent, { task: "inherit parent settings", access: "read" });
+  assert.equal(runtime.store.record(inherited.id).mode, roleParent.mode);
+  assert.equal(runtime.store.record(inherited.id).roleId, settingsRole.name);
+  assert.ok((await runtime.snapshot(inherited.id)).systemPrompt.startsWith(settingsRole.prompt));
+  const renamedRole = { ...settingsRole, id: "资料审阅", name: "资料审阅" };
+  runtime.saveRole(settingsRole.id, renamedRole);
+  assert.equal(roleParent.roleId, renamedRole.name);
+  assert.equal(runtime.store.record(inherited.id).roleId, renamedRole.name);
+  runtime.saveRole(renamedRole.id);
+  assert.equal(roleParent.roleId, undefined);
+  assert.equal(runtime.store.record(inherited.id).roleId, "default");
   assert.deepEqual(await listRoles(),seededRoles);
   assert.ok((await runtime.snapshot(selectedChild.id)).systemPrompt.startsWith(defaultOverride.prompt));
   const childCount=runtime.store.state.sessions.length;
+  const invalidTask = { task: "invalid arguments", unknownOption: true };
+  await assert.rejects(delegate(runtime,roleParent,invalidTask), /不支持的参数/);
+  await assert.rejects(delegate(runtime,roleParent,{tasks:[invalidTask]}), /不支持的参数/);
+  const retiredAgentTask = { task: "removed preset", agent: "reviewer" };
+  await assert.rejects(delegate(runtime,roleParent,retiredAgentTask), /不支持的参数/);
+  await assert.rejects(delegate(runtime,roleParent,{tasks:[retiredAgentTask]}), /不支持的参数/);
   await assert.rejects(delegate(runtime,roleParent,{mode:"parallel",tasks:[
     {task:"valid first",roleId:"default"},{task:"stale role",roleId:settingsRole.id}
   ]}),/角色不存在/);
   assert.equal(runtime.store.state.sessions.length,childCount);
   runtime.saveRole("default");
   assert.ok(!(await runtime.snapshot(defaultChild.id)).systemPrompt.includes(defaultOverride.prompt));
-  await mutateResource(cwd,"project",{operation:"delete",path:"agents/worker.md"});assert.equal((await agentDefinitions(cwd)).find(a=>a.name==="worker")?.instructions,"User worker role fixture");
-  await mutateResource(cwd,"user",{operation:"delete",path:"agents/worker.md"});assert.deepEqual(await agentDefinitions(cwd),[]);
-  await assert.rejects(delegate(runtime,roleParent,{task:"removed preset",agent:"reviewer"}),/未找到 agent 定义/);
-  await mutateResource(cwd,"project",{operation:"save",path:"agents/reviewer.md",text:"---\nname: reviewer\n---\nReview fixture"});
-  const [namedReviewer]=await delegate(runtime,roleParent,{task:"explicit writable agent",agent:"reviewer",access:"write"});
-  assert.equal(runtime.store.record(namedReviewer.id).readOnly,false);
-  await mutateResource(cwd,"project",{operation:"delete",path:"agents/reviewer.md"});
   {
     const chain = await delegate(runtime,roleParent,{mode:"chain",tasks:[
       {task:"failed chain step",access:"read"},{task:"must not see failed output",access:"read"}
@@ -307,51 +323,6 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     runtime.saveRole(settingsRole.id);
     const late=await inFlight;assert.deepEqual(late.map(item=>item.status),["idle","error"]);
     assert.ok(!seenUsers.includes("never run with fallback"));
-  }
-  {
-    const {wikiTool}=await import("./review-wiki.ts");
-    const primary=runtime.create("project","standard");
-    await runtime.selectRole(primary.id,"security-review");
-    assert.deepEqual(new Set((await runtime.snapshot(primary.id)).tools),new Set(["read","ls","grep","find","wiki_record","subagent"]));
-    const wiki=wikiTool(runtime,primary);
-    const add=(id:string,refs:string[],body="Observation")=>wiki.execute("record",{caseId:"S-001",id,refs,body,scope:"fixture",source:"config:1",acceptance:"check version"} as never);
-    await assert.rejects(add("C-001",["F-999"]));
-    const race=await Promise.allSettled([add("F-001",[]),add("F-001",[],"conflicting observation")]);
-    assert.equal(race.filter(r=>r.status==="fulfilled").length,1);
-    await add("C-001",["F-001"]);await add("I-001",["C-001"]);
-    const intent={caseId:"S-001",intentId:"I-001"};
-    const task={task:"review material fixture",reviewIntent:intent};
-    const replies=await delegate(runtime,primary,{mode:"parallel",tasks:[task,task]});
-    const assignment=seenUsers.find(user=>user.startsWith(task.task))!;
-    assert.ok(assignment.includes("事项 S-001") && assignment.includes("意图 I-001") && assignment.includes("llm-wiki/安全审阅/S-001/I-001.md"));
-    assert.deepEqual(replies.map(r=>r.status),["idle","idle"]);
-    assert.equal(runtime.store.state.sessions.filter(r=>r.parentId===primary.id).length,1);
-    const child=runtime.store.record(replies[0].id);
-    assert.deepEqual(new Set((await runtime.snapshot(child.id)).tools),new Set(["read","wiki_submit"]));
-    assert.equal(child.roleId,primary.roleId);assert.deepEqual(replies[0].report,replies[1].report);
-    assert.equal(await readFile(join(cwd,replies[0].report.path),"utf8"),longChildReply);
-    assert.equal(replies[0].report.sha256,createHash("sha256").update(longChildReply).digest("hex"));
-    const submit = wikiTool(runtime,child);
-    await submit.execute("retry",{report:longChildReply} as never);
-    await assert.rejects(submit.execute("conflict",{report:"different"} as never),/冲突/);
-    await assert.rejects(delegate(runtime,primary,{tasks:[{...task,roleId:"default"}]}),/同角色/);
-    await assert.rejects(delegate(runtime,primary,{tasks:[{...task,access:"write"}]}),/只读/);
-    await add("I-002",["C-001"]);
-    await assert.rejects(delegate(runtime,primary,{tasks:[{task:"no report fixture",reviewIntent:{...intent,intentId:"I-002"}}]}),/没有提交/);
-    const second={task:"review material fixture next step",reviewIntent:{...intent,intentId:"I-002"}};
-    const chain=await delegate(runtime,primary,{mode:"chain",tasks:[task,second]});
-    assert.ok(chain[0].reused);
-    const continuation=seenUsers.find(user=>user.startsWith(second.task))!;
-    assert.ok(continuation.includes("意图 I-002") && continuation.includes(replies[0].report.path) && continuation.includes(replies[0].report.sha256));
-    assert.ok(continuation.includes(longChildReply.slice(0,100)));
-    await add("I-003",["C-001"]);
-    const invalidPath=join(cwd,"llm-wiki","安全审阅",intent.caseId,"回报","I-003.md");
-    for(const bytes of [Buffer.alloc(0),Buffer.from(" \n"),Buffer.from([0xff])]) {
-      await writeFile(invalidPath,bytes);
-      await assert.rejects(delegate(runtime,primary,{tasks:[{...task,reviewIntent:{...intent,intentId:"I-003"}}]}),/Wiki 记录为空或不是有效/);
-      assert.deepEqual(await readFile(invalidPath),bytes);
-    }
-    await runtime.selectRole(primary.id,"default");assert.ok(!(await runtime.snapshot(primary.id)).tools.includes("wiki_record"));
   }
   await runtime.changePlugin(cwd,{id:packagePath,enabled:true});assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="package_probe"));
   await runtime.changePlugin(cwd,{id:packagePath,enabled:false});assert.ok(!(await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="package_probe"));assert.ok((await runtime.snapshot(pluginSession.id)).resources.skills.some(s=>s.name==="package-fixture"));
@@ -763,12 +734,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     const brokenParent=runtime.create("broken","standard");
     await assert.rejects(delegate(runtime,brokenParent,{task:"never write in shared tree",access:"write"}),/gitfile|invalid|fatal/i);
     assert.ok(!runtime.store.state.sessions.some(r=>r.parentId===brokenParent.id));
-    const fork=await runtime.fork(writer.id);await runtime.selectRole(fork.id,"security-review");
-    const {wikiTool}=await import("./review-wiki.ts");
-    const receipt=await wikiTool(runtime,fork).execute("record",{caseId:"S-017",id:"F-1",refs:[],body:"shared wiki sentinel",source:"created.txt",scope:"fork"} as never);
-    assert.match(await readFile(receipt.details.absolutePath!,"utf8"),/shared wiki sentinel/);
-    await runtime.prompt(fork.id,"read fixture path "+receipt.details.path);
-    assert.match(JSON.stringify(JSON.parse(seenContexts.at(-1)!).at(-1).content),/shared wiki sentinel/);
+    const fork=await runtime.fork(writer.id);
     await writeFile(join(writer.cwd,"fork-only.txt"),"checkout-only sentinel");
     await runtime.prompt(fork.id,"read fixture path fork-only.txt");
     assert.match(JSON.stringify(JSON.parse(seenContexts.at(-1)!).at(-1).content),/checkout-only sentinel/);

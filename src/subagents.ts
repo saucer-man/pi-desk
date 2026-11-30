@@ -1,40 +1,19 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, readFile, readdir } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import nativePaths, { join, posix } from "node:path";
 import {quote} from "./remote.ts";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { parse } from "yaml";
-import { agentDir, deskDir, reviewRoleId, safeError, serial } from "./storage.ts";
-import { intentSchema, reviewIntentPath, reviewKey, reviewReport } from "./review-wiki.ts";
+import { deskDir, safeError, serial } from "./storage.ts";
 import type { Runtime } from "./runtime.ts";
 import type { SessionRecord } from "./types.ts";
 
 const exec = promisify(execFile);
 export async function git(cwd: string, args: string[], signal?: AbortSignal) { return (await exec("git", ["-C", cwd, ...args], { windowsHide: true, signal, maxBuffer: 8 * 1024 * 1024 })).stdout.trim(); }
-export function parseAgent(text:string,source:string) {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(text);
-  const meta = match ? parse(match[1]) || {} : {};
-  if(typeof meta!=="object"||Array.isArray(meta)||["name","description","model"].some(key=>meta[key]!==undefined&&typeof meta[key]!=="string")||meta.tools!==undefined&&typeof meta.tools!=="string"&&!(Array.isArray(meta.tools)&&meta.tools.every((tool:unknown)=>typeof tool==="string")))throw Error("角色配置无效：name、description、model 必须是文本，tools 必须是文本或文本数组");
-  const name = String(meta.name || source.split(/[/\\]/).at(-1)!.slice(0,-3));
-  const tools = Array.isArray(meta.tools) ? meta.tools : typeof meta.tools === "string" ? meta.tools.split(/[, ]+/).filter(Boolean) : undefined;
-  return {name,description:String(meta.description||""),instructions:match?match[2]:text,model:meta.model as string|undefined,readOnly:Boolean(tools?.length&&tools.every((tool:string)=>["read","grep","find","ls"].includes(tool))),source};
-}
-export async function agentDefinitions(cwd: string) {
-  const agents = new Map<string, ReturnType<typeof parseAgent>>();
-  for (const dir of [join(agentDir, "agents"), join(cwd, ".pi", "agents")]) {
-    for (const file of await readdir(dir).catch(() => [] as string[])) {
-      if (!file.endsWith(".md")) continue;
-      const source = join(dir, file); const agent=parseAgent(await readFile(source,"utf8"),source);
-      agents.set(agent.name, agent);
-    }
-  }
-  return [...agents.values()];
-}
-interface Task { roleId?: string; agent?: string; task: string; access?: "read" | "write"; mode?: "standard" | "minimal"; model?: string; reviewIntent?: SessionRecord["reviewIntent"] }
-interface Input { mode?: "single" | "parallel" | "chain"; tasks?: Task[]; task?: string; roleId?: string; agent?: string; access?: "read" | "write"; action?: "run" | "integrate" | "list_roles"; id?: string; reviewIntent?: SessionRecord["reviewIntent"] }
+interface Task { role?: string; roleId?: string; task: string; access?: "read" | "write"; mode?: "standard" | "minimal"; model?: string }
+interface Input { mode?: "single" | "parallel" | "chain"; tasks?: Task[]; task?: string; role?: string; roleId?: string; access?: "read" | "write"; action?: "run" | "integrate" | "list_roles"; id?: string }
 
 function gitFor(runtime: Runtime, workspaceId: string) {
   const workspace = runtime.remote.workspaceFor(workspaceId);
@@ -136,41 +115,35 @@ async function applyWorktree(runtime: Runtime, parent: SessionRecord, id: string
 }
 
 export async function delegate(runtime: Runtime, parent: SessionRecord, input: Input, signal?: AbortSignal, toolCallId?:string) {
-  const inheritedRole = parent.roleId;
   if (parent.mode === "minimal") throw new Error("Minimal 仅允许 Pi 四工具，不提供主动委派");
   const live=await runtime.get(parent.id);
   if(runtime.store.state.preferences.pluginOverrides?.["builtin:subagent"]===false&&!live.session.getAllTools().some(tool=>tool.name==="subagent"))throw new Error("子 Agent 插件已禁用");
   if (input.action === "list_roles") {
     const roles = runtime.store.state.preferences.roles || [];
-    return [{ id: "default", name: "默认角色" }, ...roles.filter(role => role.id !== "default").map(({ id, name }) => ({ id, name }))];
+    return ["默认角色", ...roles.filter(role => role.id !== "default").map(role => role.name)];
   }
-  if (input.action === "integrate") { if (parent.roleId === reviewRoleId || parent.readOnly) throw Error("当前会话不能整合写入"); if (!input.id) throw new Error("需要子任务 id"); return integrate(runtime, parent, input.id); }
+  if (input.action === "integrate") { if (parent.readOnly) throw Error("当前会话不能整合写入"); if (!input.id) throw new Error("需要子任务 id"); return integrate(runtime, parent, input.id); }
+  const hasUnknownField = (value: object, properties: object) => Object.keys(value).some(key => key !== "roleId" && !Object.hasOwn(properties, key));
+  if (hasUnknownField(input, delegateSchema.properties) || input.tasks?.some(task => hasUnknownField(task, taskSchema.properties))) throw Error("子任务包含不支持的参数");
   if (parent.depth >= 2) throw new Error("子 agent 最多嵌套两层");
   if (input.mode !== undefined && !["single","parallel","chain"].includes(input.mode)) throw Error("无效委派模式");
-  const tasks: Task[] = (input.tasks || (input.task ? [{ task: input.task, roleId: input.roleId, agent: input.agent, access: input.access, reviewIntent: input.reviewIntent }] : [])).map(task => ({ ...task, roleId: task.roleId ?? (task.agent ? undefined : inheritedRole ?? "default") }));
+  const tasks = (input.tasks || (input.task ? [{ task: input.task, role: input.role, roleId: input.roleId, access: input.access }] : [])).map((task: Task) => {
+    const choice = task.role ?? task.roleId;
+    const roleId = choice === undefined ? parent.roleId ?? "default" : runtime.resolveRoleId(choice) ?? "default";
+    return { ...task, roleId };
+  });
   if (!tasks.length || tasks.some(t => !t.task.trim())) throw new Error("至少需要一个非空子任务");
   const workspace=runtime.remote.workspaceFor(parent.id);
   const runGit = gitFor(runtime, parent.workspaceId);
-  const definitions = tasks.some(task => task.agent)
-    ? await agentDefinitions(workspace ? await runtime.remote.anchor(workspace) : parent.cwd) : [];
   for (const task of tasks) {
     runtime.resolveRoleId(task.roleId);
     if (task.access !== undefined && task.access !== "read" && task.access !== "write") throw Error("无效子任务访问权限");
-    if (parent.roleId === reviewRoleId || task.roleId === reviewRoleId || task.reviewIntent) {
-      if (parent.parentId || parent.readOnly || parent.roleId !== reviewRoleId || task.roleId !== reviewRoleId || !task.reviewIntent || task.agent || task.access === "write" || task.mode === "standard") throw Error("材料审阅须由主会话委派同角色的只读子任务，并指定事项与意图编号");
-    }
     if (task.mode !== undefined && task.mode !== "standard" && task.mode !== "minimal") throw new Error("无效子任务模式");
-    if (task.agent && !definitions.some(agent => agent.name === task.agent)) throw new Error(`未找到 agent 定义：${task.agent}`);
   }
   const run = async (task: Task, id: string, previous = "") => {
     signal?.throwIfAborted();
     runtime.resolveRoleId(task.roleId);
-    if (task.reviewIntent) {
-      const report = await reviewReport(runtime, parent, task.reviewIntent);
-      if (report) return { status: "idle" as const, result: "意图回报已归档", report, reused: true };
-    }
-    const definition = definitions.find(a => a.name === task.agent);
-    const readOnly = parent.readOnly || task.access === "read" || definition?.readOnly || Boolean(task.reviewIntent);
+    const readOnly = Boolean(parent.readOnly || task.access === "read");
     let cwd = parent.cwd; let worktree: SessionRecord["worktree"];
     let isGit = false;
     if (!readOnly) try {
@@ -190,14 +163,14 @@ export async function delegate(runtime: Runtime, parent: SessionRecord, input: I
       if (prefix) cwd = (workspace ? posix.join : join)(cwd, prefix);
     }
     if (!readOnly && !isGit && parent.depth > 0 && !parent.readOnly) throw new Error("非 Git 目录中的嵌套子任务请使用只读访问；写入由当前子 agent 完成");
-    const instructions = [definition?.instructions, worktree && `Your isolated Git worktree is based on commit ${worktree.baseHead}. Uncommitted changes in the parent checkout are not included. Do not merge or remove this worktree. Report the validation commands and result to the parent.`].filter(Boolean).join("\n");
+    const instructions = worktree && `Your isolated Git worktree is based on commit ${worktree.baseHead}. Uncommitted changes in the parent checkout are not included. Do not merge or remove this worktree. Report the validation commands and result to the parent.`;
     const roleId = task.roleId;
     const role = runtime.store.state.preferences.roles?.find(item => item.id === roleId);
-    const label = role?.name ?? (roleId === "default" ? "默认角色" : definition?.name ?? "子任务");
+    const label = role?.name ?? "默认角色";
     let child: SessionRecord;
     try {
       signal?.throwIfAborted(); runtime.resolveRoleId(roleId);
-      child = runtime.create(parent.workspaceId, task.reviewIntent ? "minimal" : task.mode || "standard", { id, cwd, roleId, reviewIntent: task.reviewIntent, parentId: parent.id, parentToolCallId:toolCallId, depth: parent.depth + 1, title: `${label} · ${task.task.slice(0, 55)}`, readOnly: Boolean(readOnly), model: task.model || definition?.model || parent.model, instructions, worktree });
+      child = runtime.create(parent.workspaceId, task.mode ?? parent.mode, { id, cwd, roleId, parentId: parent.id, parentToolCallId:toolCallId, depth: parent.depth + 1, title: `${label} · ${task.task.slice(0, 55)}`, readOnly, model: task.model || parent.model, instructions, worktree });
     }
     catch (error) {
       if (worktree) {
@@ -210,17 +183,13 @@ export async function delegate(runtime: Runtime, parent: SessionRecord, input: I
     const execute = async () => {
       const abort = () => { void runtime.stop(id); }; signal?.addEventListener("abort", abort, { once: true });
       try {
-        const intent = task.reviewIntent;
-        const assignment = intent && `事项 ${intent.caseId}，意图 ${intent.intentId}。先用 read 阅读 ${reviewIntentPath(intent)}，核对其中的材料、引用和验收条件。`;
-        const message = [task.task, assignment, previous && "上一任务结果：\n" + previous].filter(Boolean).join("\n\n");
+        const message = [task.task, previous && "上一任务结果：\n" + previous].filter(Boolean).join("\n\n");
         signal?.throwIfAborted(); await runtime.prompt(id, message, undefined, "followUp", signal, false, roleId);
         signal?.throwIfAborted();
         const live = await runtime.get(id);
         const result = child.status === "idle" ? live.session.getLastAssistantText() || "" : child.error || "子任务未成功完成";
-        const report = task.reviewIntent && await reviewReport(runtime, child, task.reviewIntent);
-        if (task.reviewIntent && child.status === "idle" && !report) throw Error("子任务没有提交 Wiki 回报，意图仍待处理");
         const snapshot = await runtime.snapshot(id);
-        const value = { id, status: child.status, result, cwd, worktree, stats: snapshot.stats, ...(report && { report }) };
+        const value = { id, status: child.status, result, cwd, worktree, stats: snapshot.stats };
         runtime.trace(parent.id, "subagent_end", "子任务结束", { id, status: child.status }); return value;
       } catch (error) { child.status = signal?.aborted ? "paused" : "error"; child.error = safeError(error); runtime.changed(child); runtime.trace(parent.id,"subagent_error","子任务未完成",{id,status:child.status,error:child.error}); throw error; }
       finally { signal?.removeEventListener("abort", abort); }
@@ -234,8 +203,7 @@ export async function delegate(runtime: Runtime, parent: SessionRecord, input: I
   const executeTask = async (task: Task, previous = "") => {
     const id = randomUUID();
     try {
-      const intent = task.reviewIntent;
-      return intent ? await serial(reviewKey(runtime, parent, intent.caseId, intent.intentId), () => run(task, id, previous)) : await run(task, id, previous);
+      return await run(task, id, previous);
     } catch (error) {
       if (input.mode !== "parallel" && input.mode !== "chain") throw error;
       const started = runtime.store.state.sessions.some(r => r.id === id);
@@ -250,23 +218,21 @@ export async function delegate(runtime: Runtime, parent: SessionRecord, input: I
       results.push({ status: "skipped", result: "任务链已中止，此项未启动" });
     } else {
       signal?.throwIfAborted();
-      let context = input.mode === "chain" ? previous?.result : undefined;
-      if (context && previous && "report" in previous && previous.report) context += "\nWiki 回执：" + JSON.stringify(previous.report);
+      const context = input.mode === "chain" ? previous?.result : undefined;
       results.push(await executeTask(task, context));
     }
   }
   return results;
 }
 
-const taskOptions = { roleId: Type.Optional(Type.String()), agent: Type.Optional(Type.String()), access: Type.Optional(Type.Union([Type.Literal("read"), Type.Literal("write")])), reviewIntent: Type.Optional(intentSchema) };
+const taskOptions = { role: Type.Optional(Type.String({ description: "Role name from settings" })), access: Type.Optional(Type.Union([Type.Literal("read"), Type.Literal("write")])) };
 const taskSchema = Type.Object({ task: Type.String({ minLength: 1 }), ...taskOptions, mode: Type.Optional(Type.Union([Type.Literal("standard"), Type.Literal("minimal")])), model: Type.Optional(Type.String()) });
+const delegateSchema = Type.Object({ action: Type.Optional(Type.Union([Type.Literal("run"), Type.Literal("integrate"), Type.Literal("list_roles")])), id: Type.Optional(Type.String()), mode: Type.Optional(Type.Union([Type.Literal("single"), Type.Literal("parallel"), Type.Literal("chain")])), tasks: Type.Optional(Type.Array(taskSchema, { minItems: 1 })), task: Type.Optional(Type.String()), ...taskOptions });
 export function subagentTool(runtime: Runtime, parent: SessionRecord) {
-  const review = parent.roleId === reviewRoleId;
   return defineTool({ name: "subagent", label: "子 agent", executionMode: "sequential",
-    description: "Delegate SDK tasks. Omit roleId to inherit the current role, or list_roles to select another. Explicit agent names load legacy files. Each tasks[] entry accepts mode (standard/minimal) and access (read/write). Parallel waits for every result. Chain stops after an unsuccessful or empty result. For material review supply reviewIntent {caseId,intentId}; the child receives read and wiki_submit. Git writers use worktrees; integrate a successful direct child by id. Maximum nesting: two levels.",
-    parameters: Type.Object({ action: Type.Optional(Type.Union([Type.Literal("run"), Type.Literal("integrate"), Type.Literal("list_roles")])), id: Type.Optional(Type.String()), mode: Type.Optional(Type.Union([Type.Literal("single"), Type.Literal("parallel"), Type.Literal("chain")])), tasks: Type.Optional(Type.Array(taskSchema, { minItems: 1 })), task: Type.Optional(Type.String()), ...taskOptions }),
+    description: "Delegate SDK tasks. By default children inherit the parent's role and mode. Use list_roles for role names. Each tasks[] entry accepts role, mode (standard/minimal), model and access (read/write). Parallel waits for every result. Chain stops after an unsuccessful or empty result. Git writers use worktrees; integrate a successful direct child by id. Maximum nesting: two levels.",
+    parameters: delegateSchema,
     execute: async (id, params, signal) => {
-      if (review && parent.roleId !== reviewRoleId) throw Error("派单的材料审阅角色已变更");
       const result = await delegate(runtime, parent, params, signal, id);
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
