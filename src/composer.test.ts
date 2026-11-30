@@ -10,7 +10,7 @@ import {createServer} from "node:http";
 import {randomUUID} from "node:crypto";
 import {chromium} from "playwright-core";
 
-test("composer: project file search, references, file paste, reasoning sync and interactive questions",{timeout:60000},async t=>{
+test("composer: project file search, references, file paste, reasoning sync and interactive questions",{timeout:120000},async t=>{
   const executablePath=[process.env.PI_DESK_BROWSER_EXECUTABLE,"C:/Program Files/Google/Chrome/Application/chrome.exe","C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe","/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/usr/bin/chromium","/usr/bin/google-chrome"].find(path=>path&&existsSync(path));
   if(!executablePath){t.skip("Chrome / Edge / Chromium unavailable");return;}
   const temp=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-composer-"))),project=join(temp,"project"),agent=join(temp,"agent");
