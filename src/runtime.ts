@@ -12,7 +12,7 @@ import {
   defineTool, type AgentSession, type AgentSessionEvent, type ExtensionUIContext, type NormalizedBuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { getCurrentSystemMessage, type AssistantMessage, type SystemMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type SystemMessage } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { Store, agentDir, deskDir, sessionRoot, safeError, inside } from "./storage.ts";
@@ -723,10 +723,31 @@ export class Runtime {
     const workspace=this.remote.workspaceFor(id);if(workspace)await this.remote.connect(workspace);
     return live;
   }
-  async prompt(id: string, text: string, images?: { type: "image"; data: string; mimeType: string }[], behavior: "steer" | "followUp" = "followUp", signal?: AbortSignal, preserveDraft=false, expectedRole?: string) {
+  async goalAction(id: string, operation: "pause" | "resume" | "clear") {
+    const record = this.store.record(id);
+    if (record.archived) throw new Error("请先恢复归档会话");
+    const live = await (operation === "resume" ? this.preparePrompt(id) : this.get(id));
+    const runner = live.session.extensionRunner;
+    const path = embeddedPlugins.find(plugin => plugin.name === "pi-desk-goal")?.path;
+    const command = runner.getRegisteredCommands().find(command => command.name === "goal" && command.sourceInfo.path === path);
+    if (!command || !live.widgets["pi-desk-goal"]?.length) throw new Error("当前会话没有可操作的目标");
+    if (operation !== "resume") {
+      await command.handler(operation, runner.createCommandContext());
+      return;
+    }
+    void this.runPrompt(record, live, `/${command.invocationName} resume`, undefined, "steer", undefined, true)
+      .catch(error => this.emit({ type: "notice", sessionId: id, data: { type: "error", message: safeError(error) } }));
+  }
+
+  async prompt(id: string, text: string, images?: ImageContent[], behavior: "steer" | "followUp" = "followUp", signal?: AbortSignal, preserveDraft=false, expectedRole?: string) {
     const record = this.store.record(id);
     const live = await this.preparePrompt(id);
     if (expectedRole && record.roleId !== expectedRole) throw Error("派单的角色已变更，子任务未执行");
+    await this.runPrompt(record, live, text, images, behavior, signal, preserveDraft);
+  }
+
+  private async runPrompt(record: SessionRecord, live: Live, text: string, images: ImageContent[] | undefined, behavior: "steer" | "followUp", signal?: AbortSignal, preserveDraft=false) {
+    const { id } = record;
     signal?.throwIfAborted();
     if (record.archived) throw new Error("请先恢复归档会话");
     if (!text.trim() && !images?.length) throw new Error("请输入消息或添加图片");

@@ -336,6 +336,12 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if (data.archived !== undefined) { if (record.status === "running") throw new Error("运行中的会话不能归档"); record.archived = Boolean(data.archived); }
       runtime.changed(record); json(res, record); return;
     }
+    if (action === "goal" && method === "POST") {
+      const { operation } = await body(req);
+      if (operation !== "pause" && operation !== "resume" && operation !== "clear") throw new Error("无效的目标操作");
+      await runtime.goalAction(id, operation);
+      json(res, { ok: true }); return;
+    }
     if (action === "prompt" && method === "POST") {
       const data = await body(req); const value = text(data.text, 1024 * 1024); const images = data.images;
       if (images !== undefined && (!Array.isArray(images) || images.length > 20 || images.some((i: any) => i.type !== "image" || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(i.mimeType) || typeof i.data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(i.data)))) throw new Error("图片附件格式不受支持");

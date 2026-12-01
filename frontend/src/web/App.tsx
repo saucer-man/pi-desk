@@ -329,6 +329,58 @@ const sessionCommands = [
   { name:"todo", label:"查看待办", type:"会话指令", description:"查看当前任务的待办清单" },
 ];
 
+const goalStatuses = new Map([
+  ["active", "进行中"],
+  ["paused", "已暂停"],
+  ["blocked", "受阻"],
+  ["usage_limited", "用量受限"],
+  ["budget_limited", "预算已用尽"],
+  ["complete", "已完成"],
+]);
+
+function GoalCard({lines,sessionId,archived}:{lines:string[];sessionId:string;archived?:boolean}) {
+  const [pending,setPending] = useState(false);
+  // The widget places the heading, status, iteration and token usage before the objective.
+  const objective = lines.slice(4).join("\n");
+  if (!objective) return null;
+  const status = lines[1].slice("status:".length);
+  const canResume = ["paused","blocked","usage_limited","budget_limited"].includes(status);
+  const changeGoal = async (operation:"pause"|"resume"|"clear") => {
+    setPending(true);
+    try { await api(`/sessions/${sessionId}/goal`, {operation}); }
+    catch (error) { const app = useApp.getState(); if (app.activeId===sessionId) app.fail(error); }
+    finally { setPending(false); }
+  };
+  return <section className={css["session-goal"]} aria-label="会话目标">
+    <header><Sparkles size={14}/><span>目标</span><Badge className={css["goal-status"]} role="status"><span className={css["sr-only"]}>目标状态：</span><span>{goalStatuses.get(status) ?? status}</span></Badge>
+      <Menu label="目标操作" className={css["goal-menu"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:archived,"aria-busy":pending}}>
+        {status==="active"&&<MenuItem disabled={pending} onClick={()=>void changeGoal("pause")}>暂停目标</MenuItem>}
+        {canResume&&<MenuItem disabled={pending} onClick={()=>void changeGoal("resume")}>继续目标</MenuItem>}
+        <MenuItem disabled={pending} onClick={()=>void changeGoal("clear")}>清除目标</MenuItem>
+      </Menu>
+    </header>
+    <p>{objective}</p>
+  </section>;
+}
+
+function TodoList({lines}:{lines:string[]}) {
+  const [heading,...rows] = lines;
+  const items = rows.flatMap(row=>{
+    const match = /^\[([ x])\] #(\d+) (.+)$/s.exec(row);
+    return match ? [{done:match[1]==="x",id:match[2],text:match[3]}] : [];
+  });
+  if (!items.length) return null;
+  const completed = items.filter(item=>item.done).length;
+  return <details className={css["todo-list"]} open={heading==="-- Todo --"}>
+    <summary><List size={14}/><span>待办清单</span><span className={css["todo-progress"]} aria-live="polite">{completed}/{items.length} 已完成</span><ChevronRight size={14}/></summary>
+    <ul role="list">{items.map(item=><li key={item.id} data-done={item.done||undefined}>
+      <span className={css["todo-marker"]} aria-hidden="true">{item.done&&<Check size={12}/>}</span>
+      <span className={css["sr-only"]}>{item.done?"已完成：":"未完成："}</span>
+      <span className={css["todo-text"]}>{item.text}</span>
+    </li>)}</ul>
+  </details>;
+}
+
 function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { questionTarget?: { id: string }; workspace?: Workspace; mode:Mode; onModeChange:(value:Mode)=>void; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
   const app = useApp(({traces,subagentSnapshot,...conversation})=>conversation); const snapshot = app.snapshot; const record = app.state?.sessions.find(s => s.id === app.activeId);
   const resources = snapshot?.resources, pluginOverrides = app.state?.preferences.pluginOverrides;
@@ -499,7 +551,10 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
     <div ref={composerArea} className={classes("composer-area")}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label="任务项目、运行模式与角色"><Menu label="选择工作区" buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||"选择工作区"}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>切换项目以新建任务</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>添加工作区</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)useApp.setState({workspaceId:w.id,activeId:"",snapshot:undefined,history:undefined,loading:false});}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu label="运行模式" mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label="选择角色" buttonProps={{disabled:busy||sending||changingRole,title:busy?"等待当前运行结束后切换角色":role?.name}} trigger={<><span>{role ? `角色：${role.name}` : defaultRoleName}</span><ChevronDown size={12}/></>}>
       <MenuItem selected={!role} onClick={()=>void changeRole()}>{defaultRoleName}</MenuItem>
       {roles.map(item=><MenuItem key={item.id} title={item.name} selected={role?.id===item.id} onClick={()=>void changeRole(item.id)}><span className={css["workspace-option-name"]}>{item.name}</span></MenuItem>)}
-    </Menu></div>{Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label="待发送队列"><div className={css["queue-heading"]}><Workflow size={12}/><span>待发送 · {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
+    </Menu></div>
+    {record&&<GoalCard key={record.id} sessionId={record.id} archived={record.archived} lines={snapshot?.widgets["pi-desk-goal"] ?? []}/>}
+    <TodoList key={record?.id} lines={snapshot?.widgets["pi-desk-todo"] ?? []}/>
+    {Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label="待发送队列"><div className={css["queue-heading"]}><Workflow size={12}/><span>待发送 · {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
         onDragOver={e=>{if(!queueDrag||sending)return;e.preventDefault();e.dataTransfer.dropEffect="move";if(queueDrag.targetId!==item.id)setQueueDrag({...queueDrag,targetId:item.id});}}
         onDrop={e=>{if(!queueDrag)return;e.preventDefault();const id=queueDrag.id;setQueueDrag(undefined);if(id!==item.id)void queueAction(id,"move",item.id);}}>
         <Menu label={`调整第 ${index+1} 条待发送消息顺序`} className={css["queue-sort-handle"]} trigger={<GripVertical size={14}/>} buttonProps={{title:"拖动排序，或点击上移 / 下移",draggable:!sending,disabled:sending||record!.pending!.length<2,onDragStart:e=>{e.dataTransfer.setData("application/x-pi-desk-queue",item.id);e.dataTransfer.effectAllowed="move";setQueueDrag({id:item.id,targetId:item.id});},onDragEnd:()=>setQueueDrag(undefined)}}><MenuItem disabled={sending||index===0} onClick={()=>void queueAction(item.id,"move",record!.pending![index-1].id)}>上移</MenuItem><MenuItem disabled={sending||index===record!.pending!.length-1} onClick={()=>void queueAction(item.id,"move",record!.pending![index+1].id)}>下移</MenuItem></Menu><span className={css["queue-text"]} title={item.text}><small>{index+1}.</small><span>{item.text||"图片任务"}</span>{item.images.length>0&&<small>{item.images.length} 张图片</small>}{item.paused&&<small>已暂停</small>}</span><div className={css["queue-actions"]}><IconButton icon={Edit} label={`重新编辑第 ${index+1} 条待发送消息`} disabled={sending||composerReady!==record!.id} onClick={()=>void queueAction(item.id,"edit")}/><IconButton icon={ArrowUp} label={`立即发送第 ${index+1} 条待发送消息`} title="立即发送，在当前工具调用结束后处理" disabled={sending} onClick={()=>void queueAction(item.id,"send")}/><IconButton icon={Trash2} label={`删除第 ${index+1} 条待发送消息`} disabled={sending} onClick={()=>void queueAction(item.id,"delete")}/></div></div>)}</div></section>}<div className={classes("composer")} onDragOver={e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); void addFiles(Array.from(e.dataTransfer.files)).then(paths=>{if(paths.length)setText(draftRef.current+" "+paths.map(fileReference).join(" ")+" ");}).catch(app.fail); } }}>
@@ -589,7 +644,7 @@ function Message({message,execution,footer,busy,calls,results,sessionId,readOnly
   if(message.role==="compactionSummary")return <details className={css["compaction-divider"]} data-message-role={message.role} data-message-id={message.entryId}><summary aria-label="上下文已压缩，展开或收起压缩摘要"><span className={css["compaction-label"]}><ChevronRight size={14}/><strong>上下文已压缩</strong>{message.tokensBefore!==undefined&&<span>· 压缩前 {message.tokensBefore.toLocaleString("zh-CN")}</span>}{message.estimatedTokensAfter!==undefined&&<span>· 压缩后约 {message.estimatedTokensAfter.toLocaleString("zh-CN")}</span>}{message.timestamp!==undefined&&<time dateTime={new Date(message.timestamp).toISOString()}>· {new Date(message.timestamp).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})}</time>}</span></summary><div className={css["compaction-summary"]}><Markdown text={message.summary||""}/></div></details>;
   if(message.role==="toolResult")return calls.has(message.toolCallId||"")?null:<ToolCall result={message}/>;
   return <article className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>思考过程<ChevronDown size={12}/></summary><Markdown text={part.thinking||""}/></details>:part.type==="toolCall"&&part.name==="subagent"&&(part.arguments as {action?:string} | undefined)?.action!=="list_roles"?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt="消息附件"/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> · 连续出现 {message.errorCount} 次</small>}</p>}</div>
-    {message.contextExcluded&&message.errorMessage!=="Connection error."&&<p className={css["excluded-note"]}>已从上下文排除</p>}
+    {message.contextExcluded&&!message.errorMessage?.startsWith("Connection error.")&&<p className={css["excluded-note"]}>已从上下文排除</p>}
     {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?"用户消息操作":"回复操作"}><IconButton icon={copied?Check:Copy} label={copied?"已复制":"复制"} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label="编辑" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label="删除" disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label="从上下文中排除" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={`从此${noun}创建分支`} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{new Date(message.timestamp).toLocaleString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false})}</time>}</span></div>}
     <Dialog open={Boolean(action)} onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?`编辑${noun}`:action==="delete"?`删除${noun}`:"从上下文中排除"}</DialogTitle><DialogDescription>{action==="edit"?canResend?"保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。":"保存后，后续轮次将使用修改后的内容，不会自动重新执行。":action==="delete"?`从当前对话及后续上下文移除这条${noun}。Pi 原始历史记录仍会保留。`:`保留这条${noun}在页面中的显示，后续模型请求不再使用它。`}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={`${noun}内容`} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>取消</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?"正在保存…":action==="edit"?"保存修改":action==="delete"?"确认删除":"确认排除"}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>保存并重发</Button>}</DialogFooter></DialogContent></Dialog>
   </article>;

@@ -18,10 +18,13 @@ test("composer: project file search, references, file paste, reasoning sync and 
   for(const path of ["src/app.tsx","docs/app.tsx","docs/设计 (草稿) [v1].md"])await writeFile(join(project,path),"fixture content");
   await writeFile(join(project,"AGENTS.md"),"Project instructions fixture");
   const answers:string[]=[],requests:any[]=[];
+  const goalObjective="核对发布准备\n确认构建结果";
   let releaseSwitch!:()=>void,startedSwitch!:()=>void;const switchGate=new Promise<void>(resolve=>releaseSwitch=resolve),switchStarted=new Promise<void>(resolve=>startedSwitch=resolve);t.after(()=>releaseSwitch());
   let releaseFork!:()=>void;const forkGate=new Promise<void>(resolve=>releaseFork=resolve);t.after(()=>releaseFork());
   let releaseChild!:()=>void;const childGate=new Promise<void>(resolve=>releaseChild=resolve);t.after(()=>releaseChild());
   let retryAttempts=0,releaseRetry!:()=>void;const retryGate=new Promise<void>(resolve=>releaseRetry=resolve);t.after(()=>releaseRetry());
+  let releaseTodo!:()=>void;const todoGate=new Promise<void>(resolve=>releaseTodo=resolve);t.after(()=>releaseTodo());
+  let releaseGoal!:()=>void;const goalGate=new Promise<void>(resolve=>releaseGoal=resolve);t.after(()=>releaseGoal());
   const model=createServer(async(req,res)=>{
     if(req.url==="/mcp"&&req.method!=="POST"){res.writeHead(405).end();return;}
     let body="";for await(const chunk of req)body+=chunk;const request=JSON.parse(body);
@@ -37,17 +40,28 @@ test("composer: project file search, references, file paste, reasoning sync and 
     if(retry&&++retryAttempts===1){res.writeHead(503,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Service temporarily unavailable"}}));return;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("live-switch")){startedSwitch();await switchGate;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("question-delegate-child"))await childGate;
+    const userPrompt=last.role==="user"?JSON.stringify(last):"";
+    const goalId=userPrompt.includes("The user explicitly resumed the paused /goal.")
+      ? /<goal_id>([^<]+)<\/goal_id>/.exec(userPrompt)?.[1] : undefined;
+    const todoAdd=!goalId&&userPrompt.includes("核对发布准备");
+    const todoToggle=last.role==="tool"&&last.content==="Added todo #1: 核对构建结果";
+    if(todoToggle)await todoGate;
+    if(goalId)await goalGate;
     res.writeHead(200,{"Content-Type":"text/event-stream"});
     if(retry||last.role!=="tool"&&JSON.stringify(last).includes("live-fork")){
       res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",choices:[{index:0,delta:{role:"assistant",content:retry?"retry-streaming-fixture":"fork-streaming-fixture"},finish_reason:null}]})}\n\n`);
       await (retry?retryGate:forkGate);
     }
     const switching=last.role!=="tool"&&JSON.stringify(last).includes("live-switch");
-    const tool=switching||last.role!=="tool"&&JSON.stringify(last).includes("question-");
+    const tool=goalId||todoAdd||todoToggle||switching||last.role!=="tool"&&JSON.stringify(last).includes("question-");
     if(last.role==="tool")answers.push(last.content);
     const delegated=last.role!=="tool"&&JSON.stringify(last).includes("question-delegate");
     const args=switching?{path:"src/app.tsx"}:delegated?{tasks:[{task:JSON.stringify(last).includes("question-delegate-child")?"question-choice":"question-delegate-child",mode:"standard",access:"read"}]}:{question:"请选择实现方式",...(JSON.stringify(last).includes("question-choice")?{options:["最小修改","完整重写"]}:{})};
-    for(const chunk of [{choices:[{index:0,delta:tool?{role:"assistant",tool_calls:[{index:0,id:"ask",type:"function",function:{name:switching?"read":delegated?"subagent":"request_user_input",arguments:JSON.stringify(args)}}]}:{role:"assistant",content:"回答已收到"},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:tool?"tool_calls":"stop"}]},{choices:[],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13}}])res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",...chunk})}\n\n`);
+    const call=goalId?{id:"goal-complete",name:"goal_complete",args:{goal_id:goalId,summary:"发布检查通过"}}
+      :todoAdd?{id:"todo-add",name:"todo",args:{action:"add",text:"核对构建结果"}}
+      :todoToggle?{id:"todo-toggle",name:"todo",args:{action:"toggle",id:1}}
+      :{id:"ask",name:switching?"read":delegated?"subagent":"request_user_input",args};
+    for(const chunk of [{choices:[{index:0,delta:tool?{role:"assistant",tool_calls:[{index:0,id:call.id,type:"function",function:{name:call.name,arguments:JSON.stringify(call.args)}}]}:{role:"assistant",content:"回答已收到"},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:tool?"tool_calls":"stop"}]},{choices:[],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13}}])res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",...chunk})}\n\n`);
     res.end("data: [DONE]\n\n");
   });model.listen(0,"127.0.0.1");await once(model,"listening");t.after(()=>{model.close();model.closeAllConnections();});
   await writeFile(join(agent,"models.json"),JSON.stringify({providers:{mock:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as {port:number}).port}/v1`,apiKey:"fixture",models:[{id:"mock",reasoning:true,contextWindow:100000,maxTokens:1000},{id:"plain",reasoning:false},{id:"limited",reasoning:true,thinkingLevelMap:{high:null,xhigh:"high"}}]}}}));
@@ -423,7 +437,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const firstRetryUser=retryHistory.appendMessage({role:"user",content:"Repeated connection errors",timestamp:Date.now()});retryHistory.appendSessionInfo("Repeated connection errors");
   const appendFailures=(count:number,errorMessage="Connection error.",excludeAll=false,content:any[]=[])=>{let id="";for(let i=0;i<count;i++){id=retryHistory.appendMessage({role:"assistant",api:"openai-completions",provider:"mock",model:"mock",stopReason:"error",usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},content,errorMessage,timestamp:Date.now()});if(excludeAll||i<count-1)retryHistory.appendContextEdit(id,null);}return id;};
   const lastFailure=appendFailures(4);
-  const nextRetryUser=retryHistory.appendMessage({role:"user",content:"Separate retry round",timestamp:Date.now()});retryHistory.appendContextEdit(nextRetryUser,null);const excludedFailure=appendFailures(1,"Connection error.",true);
+  const nextRetryUser=retryHistory.appendMessage({role:"user",content:"Separate retry round",timestamp:Date.now()});retryHistory.appendContextEdit(nextRetryUser,null);const excludedFailure=appendFailures(1,"Connection error.: Client network socket disconnected before secure TLS connection was established (ECONNRESET)",true);
   const interruptedUser=retryHistory.appendMessage({role:"user",content:"Interrupted retries",timestamp:Date.now()});appendFailures(2,"Connection error.",true);
   appendFailures(1,"Connection error.",false,[{type:"toolCall",id:"retry-read",name:"read",arguments:{path:"src/app.tsx"}}]);
   retryHistory.appendMessage({role:"toolResult",toolCallId:"retry-read",toolName:"read",content:[{type:"text",text:"retry tool result"}],isError:false,timestamp:Date.now()});
@@ -439,7 +453,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await firstRetryTurn.getByText("连续出现 4 次",{exact:false}).waitFor();
   assert.equal(await firstRetryTurn.locator("article").count(),2);assert.equal(await firstRetryTurn.getByText("已从上下文排除",{exact:true}).count(),0,"the merged error uses the final attempt's context state");
   const excludedTurn=retryConversation.locator(`[data-message-id="${nextRetryUser}"]`);
-  assert.equal(await excludedTurn.locator("article").filter({hasText:"Connection error."}).getByText("已从上下文排除",{exact:true}).count(),0,"connection errors hide the exclusion note");
+  const connectionFailure=excludedTurn.locator("article").filter({hasText:"ECONNRESET"});await connectionFailure.waitFor();
+  assert.equal(await connectionFailure.getByText("已从上下文排除",{exact:true}).count(),0,"connection errors with details hide the exclusion note");
   assert.equal(await excludedTurn.locator("article").filter({hasText:"Separate retry round"}).getByText("已从上下文排除",{exact:true}).count(),1,"ordinary excluded messages retain their note");
   const interrupted=retryConversation.locator(`[data-message-id="${interruptedUser}"]`);await interrupted.getByLabel(/展开或收起执行过程/).click();
   assert.equal(await interrupted.getByText("连续出现 2 次",{exact:false}).count(),2,"tool calls split repeated error groups");await interrupted.getByText("Request timeout.",{exact:true}).waitFor();await interrupted.getByText("Partial answer before failure",{exact:true}).waitFor();
@@ -555,6 +570,61 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await settings.getByRole("button",{name:"关闭",exact:true}).click();
   await chooseModel("DeepSeek V4.1 Flash");await waitSaved();
   assert.match(await page.getByRole("button",{name:"选择模型",exact:true}).innerText(),/DeepSeek V4\.1 Flash/);
+
+  const todoSession=await request("/sessions",{workspaceId:workspace.id,mode:"standard",model:"mock/mock"});
+  const loadedTodoSession=page.waitForResponse(r=>r.url().endsWith(`/api/sessions/${todoSession.id}`)&&r.request().method()==="GET"&&r.ok());
+  await page.goto(`${url}/?sessionId=${todoSession.id}`);await loadedTodoSession;
+  const todoSummary=page.locator("summary").filter({hasText:"待办清单"});
+  const todoList=page.locator("details").filter({has:todoSummary});
+  const todoItem=todoList.getByText("核对构建结果",{exact:true});
+  const goalCard=page.getByRole("region",{name:"会话目标",exact:true});
+  const goalStatus=goalCard.getByRole("status");
+  const goalMenu=goalCard.getByRole("button",{name:"目标操作",exact:true});
+  const stopGoalRun=page.getByRole("button",{name:"停止运行及所有子任务",exact:true});
+  assert.equal(await todoList.count(),0);
+  assert.equal(await goalCard.count(),0);
+  await request(`/sessions/${todoSession.id}/prompt`,{text:`/goal ${goalObjective}`});
+  try {
+    await goalStatus.getByText("进行中",{exact:true}).waitFor();
+    await todoItem.waitFor();
+    await todoSummary.getByText("0/1 已完成",{exact:true}).waitFor();
+    await todoSummary.press("Enter");
+    await todoItem.waitFor({state:"hidden"});
+    const savedDraft=page.waitForResponse(r=>r.url().endsWith(`/api/sessions/${todoSession.id}`)&&r.request().method()==="PATCH"&&r.request().postDataJSON()?.draft==="草稿保留");
+    await editor.fill("草稿保留");await savedDraft;
+    await goalMenu.press("Enter");
+    await page.getByRole("menuitem",{name:"暂停目标",exact:true}).press("Enter");
+    await goalStatus.getByText("已暂停",{exact:true}).waitFor();
+    assert.ok(await stopGoalRun.isVisible(),"pause takes effect during the current model turn");
+  } finally { releaseTodo(); }
+  await todoSummary.getByText("1/1 已完成",{exact:true}).waitFor();
+  await stopGoalRun.waitFor({state:"detached"});
+  await goalMenu.click();
+  try {
+    await page.getByRole("menuitem",{name:"继续目标",exact:true}).click();
+    await goalStatus.getByText("进行中",{exact:true}).waitFor();
+  } finally { releaseGoal(); }
+  await goalStatus.getByText("已完成",{exact:true}).waitFor();
+  assert.equal(await todoItem.isVisible(),false,"live completion preserves the fold state");
+  await todoSummary.click();
+  await todoList.getByText("已完成：",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
+  await page.setViewportSize({width:375,height:812});
+  await page.reload();
+  await todoItem.waitFor();
+  await goalStatus.getByText("已完成",{exact:true}).waitFor();
+  assert.equal(await goalCard.locator("p").textContent(),goalObjective,"the restored objective preserves line breaks");
+  const goalY=(await goalCard.boundingBox())!.y,todoY=(await todoSummary.boundingBox())!.y;
+  assert.ok(goalY<todoY&&todoY<(await editor.boundingBox())!.y,"the goal precedes the checklist and composer on mobile");
+  assert.equal((await request(`/sessions/${todoSession.id}/composer`)).text,"草稿保留");
+  await goalMenu.click();
+  assert.equal(await page.getByRole("menuitem",{name:"继续目标",exact:true}).count(),0);
+  await page.getByRole("menuitem",{name:"清除目标",exact:true}).click();
+  await goalCard.waitFor({state:"detached"});
+  assert.equal((await request(`/sessions/${todoSession.id}/composer`)).text,"草稿保留");
+  assert.ok(await todoItem.isVisible(),"clearing the goal leaves the current checklist available");
+  await request(`/sessions/${todoSession.id}/prompt?wait=1`,{text:"下一轮对话"});
+  await todoList.waitFor({state:"detached"});
 
   assert.doesNotMatch(stderr,/timing-fixture-secret|Saved history before startup/);
   console.log(`Composer visual fixtures: ${temp}`);assert.deepEqual(errors,[]);

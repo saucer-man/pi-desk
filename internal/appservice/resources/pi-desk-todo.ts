@@ -72,9 +72,11 @@ export default function (pi: ExtensionAPI) {
 		}
 		const ordered = orderedTodos();
 		const completed = ordered.filter((todo) => todo.done).length;
-		const lines = widgetCollapsed
-			? [`${completed}/${ordered.length}`]
-			: ["-- Todo --", ...ordered.map((todo) => `${todo.done ? "[x]" : "[ ]"} #${todo.id} ${todo.text}`)];
+		const heading = widgetCollapsed ? `${completed}/${ordered.length}` : "-- Todo --";
+		// RPC clients can expand the list locally without another command.
+		const lines = widgetCollapsed && ctx.mode !== "rpc"
+			? [heading]
+			: [heading, ...ordered.map((todo) => `${todo.done ? "[x]" : "[ ]"} #${todo.id} ${todo.text}`)];
 		ctx.ui.setWidget(WIDGET_KEY, lines);
 	}
 

@@ -186,3 +186,21 @@
 .browser-screen[data-picking] { cursor:crosshair; }
 .browser-pick-hint { position:absolute; z-index:1; inset:auto 8px 8px; margin:0; padding:6px 8px; border-radius:8px; background:var(--dsw-alias-bg-base); color:var(--dsw-alias-label-primary); font-size:calc(12px * var(--ui-font-scale,1)); pointer-events:none; }
 @media(pointer:coarse) { .browser-toolbar button[aria-pressed] { min-width:44px; min-height:44px; } }
+
+.session-goal,.todo-list { max-width:832px; margin:0 auto 8px; border:.5px solid var(--dsw-alias-border-l3); border-radius:16px; background:var(--dsw-alias-bg-layer-1); font-size:calc(13px * var(--ui-font-scale,1)); }
+.session-goal>header,.todo-list>summary { display:flex; align-items:center; gap:8px; min-height:36px; padding:6px 14px; font-weight:500; }
+.session-goal .goal-status { margin-inline-start:auto; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); font-weight:400; }
+.session-goal .goal-menu { justify-content:center; width:32px; min-height:32px; padding:0; }
+.session-goal>p { max-height:min(20dvh,180px); overflow:auto; margin:0; padding:0 14px 10px; }
+.todo-list>summary { border-radius:inherit; list-style:none; cursor:pointer; }
+.todo-list>summary::-webkit-details-marker { display:none; }
+.todo-list>summary:hover { background:var(--dsw-alias-interactive-bg-hover); }
+.todo-list[open]>summary>svg:last-child { transform:rotate(90deg); }
+.todo-progress { margin-inline-start:auto; color:var(--dsw-alias-label-secondary); font-weight:400; font-variant-numeric:tabular-nums; }
+.todo-list>ul { max-height:min(20dvh,180px); overflow:auto; list-style:none; margin:0; padding:2px 14px 10px; }
+.todo-list li { display:flex; align-items:flex-start; gap:8px; padding:3px 0; }
+.todo-marker { display:grid; place-items:center; flex:none; width:14px; height:14px; margin-block-start:.25em; border:1px solid currentColor; border-radius:50%; color:var(--dsw-alias-label-secondary); }
+.todo-list li[data-done] .todo-marker { border-color:transparent; color:var(--dsw-alias-state-success-primary); }
+.todo-list li[data-done] .todo-text { color:var(--dsw-alias-label-secondary); text-decoration:line-through; }
+.session-goal>p,.todo-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+@media(pointer:coarse) { .todo-list>summary,.session-goal .goal-menu { min-height:44px; } .session-goal .goal-menu { width:44px; } }
