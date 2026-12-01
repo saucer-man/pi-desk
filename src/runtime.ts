@@ -260,10 +260,22 @@ export class Runtime {
     if (this.closing) return;
     let changed = false;
     const known = new Map(this.store.state.sessions.filter(r => r.sessionPath).map(r => [sessionKey(r.sessionPath!), r]));
+    // The SDK can write the first message before Desk records the file path.
+    for (const record of this.store.state.sessions) {
+      if (record.sessionPath) continue;
+      const path = this.live.get(record.id)?.session.sessionManager.getSessionFile();
+      if (!path) continue;
+      const key = sessionKey(path);
+      if (!known.has(key)) known.set(key, record);
+    }
     for (const info of infos) {
       if (!info.cwd || !existsSync(info.path)) continue;
       const record = known.get(sessionKey(info.path));
       if (record) {
+        if (!record.sessionPath) {
+          if (!this.creating.has(record.id)) { record.sessionPath = info.path; changed = true; }
+          continue;
+        }
         if (!this.remote.workspaceFor(record.id) && record.status !== "running" && !this.creating.has(record.id)) {
           const title = info.name || info.firstMessage.slice(0, 80) || "历史会话", modified = info.modified.toISOString();
           if (record.title !== title) { record.title = title; changed = true; }

@@ -13,6 +13,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   process.env.PI_CODING_AGENT_DIR = join(temp, "agent"); process.env.PI_DESK_DIR = join(temp, "desk");
   const cwd = join(temp, "project"); await mkdir(join(cwd, ".pi", "extensions"), { recursive: true }); await mkdir(process.env.PI_CODING_AGENT_DIR, { recursive: true });
   let active = 0, peak = 0; const seenTools: string[][] = []; const seenUsers: string[] = []; const seenContexts:string[]=[];
+  const firstModelRequest = Promise.withResolvers<void>(), resumeFirstModelReply = Promise.withResolvers<void>();
   const retryRequests=new Map<string,number>();
   const longChildReply = "x".repeat(32_000) + "完整回报末尾";
   const quotaMessage="已达到 5 小时的使用上限。您的限额将在 2026-11-23 17:02:32 重置。[2026112315111678c70492d3d54238]";
@@ -46,6 +47,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
       : last?.role !== "tool" && user === "nested-slow-parent" ? {name:"subagent",args:{mode:"parallel",tasks:[{task:"slow child A",access:"read"},{task:"slow child B",access:"read"}]}}
       : last?.role !== "tool" && user === "nested-parent" ? { name: "subagent", args: { task: "nested-leaf", access: "read" } } : undefined;
     active++; peak = Math.max(peak, active);
+    if (user === "hello") { firstModelRequest.resolve(); await resumeFirstModelReply.promise; }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const send = (delta: unknown, finish: string | null = null) => res.write(`data: ${JSON.stringify({ id: "mock", object: "chat.completion.chunk", created: 1, model: "mock", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
     send({ role: "assistant" });
@@ -178,7 +180,20 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const executionSnapshots: { id: string; type: string; snapshot: any }[] = []; const executionChecks: Promise<void>[] = [];
   runtime.listeners.add(event => { const data=event.data as any; if(event.type === "event" && ["tool_execution_start","tool_execution_end"].includes(data.type)) executionChecks.push(runtime.snapshot(event.sessionId!).then(snapshot=>{executionSnapshots.push({id:event.sessionId!,type:data.type,snapshot});})); });
   const progress: any[] = []; runtime.listeners.add(event => { if (event.type === "snapshot" && event.sessionId === minimal.id) progress.push(structuredClone(event.data)); });
-  await runtime.prompt(minimal.id, "hello");
+  const firstPrompt = runtime.prompt(minimal.id, "hello");
+  try {
+    await Promise.race([firstModelRequest.promise, firstPrompt.then(() => assert.fail("the first reply should still be pending"))]);
+    const path = runtime.live.get(minimal.id)?.session.sessionManager.getSessionFile();
+    assert.ok(path);
+    await access(path);
+    assert.equal(minimal.sessionPath, undefined);
+    await runtime.discover([relative(sessionRoot, path)]);
+    const saved: typeof runtime.store.state = JSON.parse(await readFile(runtime.store.path, "utf8"));
+    assert.deepEqual(saved.sessions.filter(record => record.sessionPath === path).map(record => record.id), [minimal.id]);
+  } finally {
+    resumeFirstModelReply.resolve();
+    await firstPrompt;
+  }
   assert.ok(progress.some(snapshot => snapshot.record.status === "running" && snapshot.stats.modelRequests === 1));
   assert.ok(progress.some(snapshot => snapshot.execution?.streaming?.thinkingIndex === 0 && snapshot.messages.some((m:any)=>m.timestamp===snapshot.execution.streaming.timestamp&&m.content.some((p:any)=>p.type==="thinking"))), "live snapshots retain the active reasoning message and block");
   assert.deepEqual((await runtime.get(minimal.id)).session.getActiveToolNames(), ["read", "bash", "edit", "write"]);
