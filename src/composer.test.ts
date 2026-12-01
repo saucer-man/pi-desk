@@ -154,7 +154,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.match(await rolePicker.innerText(),new RegExp(roleName));
   await page.setViewportSize({width:1280,height:900});
   const commandPicker=page.getByRole("listbox",{name:"指令搜索结果"});
-  await editor.press("/");
+  await editor.fill("/");
   await commandPicker.waitFor();
   await commandPicker.getByRole("option",{name:/设置目标/}).waitFor();
   await editor.press("Escape");assert.equal(await commandPicker.count(),0);assert.equal((await editor.innerText()).trim(),"/");
@@ -345,7 +345,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const interactive=await request("/sessions",{workspaceId:workspace.id,mode:"standard"});
   await request(`/sessions/${interactive.id}`,{title:"Question fixture"},"PATCH");await page.reload();
   const loaded=page.waitForResponse(response=>response.url().endsWith(`/sessions/${interactive.id}/composer`));await page.getByRole("region",{name:"工作区会话"}).getByRole("button",{name:/^Question fixture/}).click();await loaded;
-  await editor.press("/");
+  await editor.fill("/");
   const goal=commandPicker.getByRole("option",{name:/设置目标/});
   await goal.waitFor();
   for (const command of ["/slash-template","/skill:slash-skill","/slash-extension"]) await commandPicker.getByRole("option",{name:new RegExp(command)}).waitFor();
