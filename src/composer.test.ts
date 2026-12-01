@@ -231,7 +231,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   // Hold an actual provider request while selecting settings for its automatic tool continuation.
   await request(`/sessions/${session.id}`,{thinking:"high"},"PATCH");const beforeSwitch=requests.length;
   await request(`/sessions/${session.id}/prompt`,{text:"live-switch"});await switchStarted;
-  assert.equal(await rolePicker.isDisabled(),true);
+  await rolePicker.and(page.locator(":disabled")).waitFor();
   assert.match(modelPrompt(beforeSwitch),/Updated conversation role fixture/);
   await request(`/roles/${session.roleId}`,{name:roleName,prompt:"Next-turn role fixture"},"PATCH");
   await chooseModel("limited");await page.waitForFunction(()=>document.querySelector('[aria-label="选择模型"]')?.textContent?.includes("limited"));
