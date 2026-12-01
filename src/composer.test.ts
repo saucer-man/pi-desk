@@ -21,6 +21,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   let releaseSwitch!:()=>void,startedSwitch!:()=>void;const switchGate=new Promise<void>(resolve=>releaseSwitch=resolve),switchStarted=new Promise<void>(resolve=>startedSwitch=resolve);t.after(()=>releaseSwitch());
   let releaseFork!:()=>void;const forkGate=new Promise<void>(resolve=>releaseFork=resolve);t.after(()=>releaseFork());
   let releaseChild!:()=>void;const childGate=new Promise<void>(resolve=>releaseChild=resolve);t.after(()=>releaseChild());
+  let retryAttempts=0,releaseRetry!:()=>void;const retryGate=new Promise<void>(resolve=>releaseRetry=resolve);t.after(()=>releaseRetry());
   const model=createServer(async(req,res)=>{
     if(req.url==="/mcp"&&req.method!=="POST"){res.writeHead(405).end();return;}
     let body="";for await(const chunk of req)body+=chunk;const request=JSON.parse(body);
@@ -32,12 +33,14 @@ test("composer: project file search, references, file paste, reasoning sync and 
       res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));return;
     }
     const last=request.messages.at(-1);requests.push(request);
+    const retry=last.role==="user"&&JSON.stringify(last).includes("live-retry-fixture");
+    if(retry&&++retryAttempts===1){res.writeHead(503,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Service temporarily unavailable"}}));return;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("live-switch")){startedSwitch();await switchGate;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("question-delegate-child"))await childGate;
     res.writeHead(200,{"Content-Type":"text/event-stream"});
-    if(last.role!=="tool"&&JSON.stringify(last).includes("live-fork")){
-      res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",choices:[{index:0,delta:{role:"assistant",content:"fork-streaming-fixture"},finish_reason:null}]})}\n\n`);
-      await forkGate;
+    if(retry||last.role!=="tool"&&JSON.stringify(last).includes("live-fork")){
+      res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",choices:[{index:0,delta:{role:"assistant",content:retry?"retry-streaming-fixture":"fork-streaming-fixture"},finish_reason:null}]})}\n\n`);
+      await (retry?retryGate:forkGate);
     }
     const switching=last.role!=="tool"&&JSON.stringify(last).includes("live-switch");
     const tool=switching||last.role!=="tool"&&JSON.stringify(last).includes("question-");
@@ -56,7 +59,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await writeFile(join(project,".pi","skills","slash-skill","SKILL.md"),"---\nname: slash-skill\ndescription: Skill fixture\n---\nSkill body.");
   await writeFile(join(project,".pi","prompts","slash-template.md"),"Template fixture.");
   await writeFile(join(project,".pi","extensions","slash-extension.ts"),`export default pi => { pi.registerCommand("slash-extension", { description: "Extension fixture", handler() {} }); pi.on("before_agent_start", (event, ctx) => { if (event.prompt === "question-delegate-child") ctx.ui.setWorkingMessage("正在检查子任务"); }); };`);
-  const child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open"],{windowsHide:true,env:{...process.env,PI_DESK_SESSION_TIMING:"1",PI_DESK_DIR:join(temp,"desk"),PI_CODING_AGENT_DIR:agent,PI_CODING_AGENT_SESSION_DIR:join(agent,"sessions")},stdio:["ignore","pipe","pipe"]});
+  const child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open"],{windowsHide:true,env:{...process.env,DEEPSEEK_API_KEY:"",PI_DESK_SESSION_TIMING:"1",PI_DESK_DIR:join(temp,"desk"),PI_CODING_AGENT_DIR:agent,PI_CODING_AGENT_SESSION_DIR:join(agent,"sessions")},stdio:["ignore","pipe","pipe"]});
   let stderr="";child.stderr.setEncoding("utf8").on("data",chunk=>stderr+=chunk);
   const timings=()=>stderr.split(/\r?\n/).filter(line=>line.startsWith("[session-timing] ")&&line.endsWith("}")).map(line=>JSON.parse(line.slice(17)));
   t.after(async()=>{if(child.exitCode===null){const exited=once(child,"exit");child.kill();await exited;}});
@@ -449,6 +452,23 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const recoveredMessages=retrySnapshot.messages.slice(retrySnapshot.messages.findIndex((m:any)=>m.entryId===recoveredUser)+1,retrySnapshot.messages.findIndex((m:any)=>m.entryId===failedAgainUser)),recoveredErrors=recoveredMessages.filter((m:any)=>m.errorMessage);assert.equal(recoveredErrors.length,3);
   await page.getByRole("tab",{name:"轨迹",exact:true}).click();for(const error of recoveredErrors)await page.locator(`[data-trace-id^="message-${error.entryId}-"]`).waitFor();await page.getByRole("tab",{name:"对话",exact:true}).click();
   await page.screenshot({path:join(temp,"merged-retry-errors.png")});
+  await request("/preferences",{maxRetries:3});
+  const retryRun=await request("/sessions",{workspaceId:workspace.id,mode:"minimal",model:"mock/mock"});
+  await page.goto(`${url}/?sessionId=${retryRun.id}`);
+  await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
+  const retryStatus=retryConversation.getByRole("status").filter({hasText:"正在重试"});
+  await request(`/sessions/${retryRun.id}/prompt`,{text:"live-retry-fixture"});
+  try{
+    await retryStatus.waitFor();
+    const recoveredStream=retryConversation.getByText("retry-streaming-fixture",{exact:true});
+    await recoveredStream.waitFor();
+    await retryStatus.waitFor({state:"detached"});
+    const streamingSnapshot=await request(`/sessions/${retryRun.id}`);
+    assert.equal(streamingSnapshot.record.status,"running");assert.equal(streamingSnapshot.execution.retry,undefined);
+    await page.reload();await recoveredStream.waitFor();assert.equal(await retryStatus.count(),0);
+    assert.equal(retryAttempts,2);
+  }finally{releaseRetry();}
+  await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
   for(const name of ["../escape.txt","a:stream",".."]){const response=await authenticatedFetch(url+`/api/files/${workspace.id}/attach`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({files:[{name,data:"aGk="}]})});assert.equal(response.status,400);}
   await page.getByRole("button",{name:"设置",exact:true}).click();await page.getByRole("navigation",{name:"设置",exact:true}).getByRole("button",{name:"模型管理",exact:true}).click();
   await page.getByRole("button",{name:"编辑 mock/mock",exact:true}).click();const modelDialog=page.getByRole("dialog",{name:"编辑模型",exact:true});
@@ -508,6 +528,34 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.ok(coldTimings.some(row=>row.plugin==="slow-start.ts"&&row.elapsedMs>=4900));
   assert.ok(coldTimings.some(row=>row.server==="slow-fixture"&&row.phase==="mcp.initialize"&&row.elapsedMs>=140));assert.ok(mcpDone());
   for(const phase of ["request.history","request.snapshot","plugins.discover","resources.reload","history.open","history.project","response.serialize"])assert.ok(coldTimings.some(row=>row.phase===phase),phase);
+
+  const modelsBefore=await readFile(join(agent,"models.json"),"utf8");
+  await page.getByRole("button",{name:"设置",exact:true}).click();
+  const settings=page.getByRole("dialog",{name:"设置",exact:true});
+  await settings.getByRole("button",{name:"模型管理",exact:true}).click();
+  await settings.getByRole("button",{name:"接入供应商",exact:true}).click();
+  await page.getByRole("button",{name:/^内置 API Key/}).click();
+  const auth=page.getByRole("dialog",{name:"内置供应商认证",exact:true});
+  await auth.getByRole("combobox",{name:"内置供应商",exact:true}).click();
+  await page.getByRole("option",{name:"DeepSeek (deepseek)",exact:true}).click();
+  const keyInput=auth.getByLabel("API Key",{exact:true}),key="sk-deepseek-browser-fixture";
+  assert.equal(await keyInput.getAttribute("type"),"password");
+  await keyInput.fill(key);
+  const catalogResponse=page.waitForResponse(response=>response.url().endsWith("/api/models")&&response.request().method()==="POST");
+  await auth.getByRole("button",{name:"保存 API Key",exact:true}).click();
+  const keySaveResponse=await catalogResponse;
+  assert.ok(keySaveResponse.ok());assert.ok(!(await keySaveResponse.text()).includes(key));
+  assert.deepEqual(JSON.parse(await readFile(join(agent,"auth.json"),"utf8")).deepseek,{type:"api_key",key});
+  assert.equal(await readFile(join(agent,"models.json"),"utf8"),modelsBefore);
+  const modelSelection=page.getByRole("dialog",{name:"选择启用模型",exact:true});
+  const flash=modelSelection.getByRole("checkbox",{name:/deepseek-flash/});
+  await flash.check();
+  await modelSelection.getByRole("button",{name:"保存选择",exact:true}).click();
+  await modelSelection.waitFor({state:"hidden"});
+  await settings.getByRole("button",{name:"关闭",exact:true}).click();
+  await chooseModel("DeepSeek V4.1 Flash");await waitSaved();
+  assert.match(await page.getByRole("button",{name:"选择模型",exact:true}).innerText(),/DeepSeek V4\.1 Flash/);
+
   assert.doesNotMatch(stderr,/timing-fixture-secret|Saved history before startup/);
   console.log(`Composer visual fixtures: ${temp}`);assert.deepEqual(errors,[]);
 });

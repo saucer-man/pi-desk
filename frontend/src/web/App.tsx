@@ -912,7 +912,8 @@ function ModelTestDialog({target,onClose}:{target?:{provider:string;model:string
 
 function ModelSettings() {
   const app=useApp();const [config,setConfig]=useState<ModelConfig>(),[query,setQuery]=useState(""),[pending,setPending]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
-  const [access,setAccess]=useState<"api"|"oauth">("api"),[oauthProvider,setOauthProvider]=useState("");
+  const [access,setAccess]=useState<"api"|"api_key"|"oauth">("api"),[oauthProvider,setOauthProvider]=useState("");
+  const [keyAuth,setKeyAuth]=useState({provider:"",key:""});
   const [editor,setEditor]=useState<{providerOnly:boolean;newProvider:boolean;originalProvider:string;originalModel:string;provider:ManagedProvider;model:ManagedModel;key:string;providerJSON:string;modelJSON:string;reserve:string;recent:string;discovered:ManagedModel[];picks:string[]}>();
   const [selecting,setSelecting]=useState<{provider:string;picks:string[]}>(),[removing,setRemoving]=useState<{provider:string;model?:string}>(),[test,setTest]=useState<Parameters<typeof ModelTestDialog>[0]["target"]>(),[proxyProvider,setProxyProvider]=useState<string>();
   const errorRef=useRef<HTMLParagraphElement>(null);const endpoint="/model-config";
@@ -924,7 +925,7 @@ function ModelSettings() {
     const p=provider||{id:"",baseUrl:"",api:"openai-completions",models:[]},m=model||{id:"",contextWindow:128000,maxTokens:16384,reasoning:false,input:["text"]};
     const {id:_id,baseUrl:_url,api:_api,apiKey:_key,hasApiKey:_has,models:_models,...pExtra}=p;
     const {id:_mid,name:_name,contextWindow:_context,maxTokens:_max,reasoning:_reason,input:_input,compaction,...mExtra}=m;
-    setAccess("api");setOauthProvider("");setError("");setNotice("");
+    setAccess("api");setOauthProvider("");setKeyAuth({provider:"",key:""});setError("");setNotice("");
     setEditor({providerOnly,newProvider:!provider,originalProvider:provider?.id||"",originalModel:model?.id||"",provider:{...p},model:{...m},key:p.apiKey||"",providerJSON:JSON.stringify(pExtra,null,2),modelJSON:JSON.stringify(mExtra,null,2),reserve:String(compaction?.reserveTokens??""),recent:String(compaction?.keepRecentTokens??""),discovered:p.models.map(m=>({...m})),picks:app.catalog?.selection?.[p.id]||p.models.map(m=>m.id)});
   };
   const updateProvider=(key:string,value:unknown)=>setEditor(e=>e&&({...e,provider:{...e.provider,[key]:value}}));
@@ -940,6 +941,15 @@ function ModelSettings() {
   const mutate=async(data:Record<string,unknown>)=>{const result=await api<ModelConfig&{catalog:Catalog}>(endpoint,data);setConfig(result);useApp.setState({catalog:result.catalog});setEditor(undefined);setRemoving(undefined);setNotice(data.operation==="delete_model"||data.operation==="delete_provider"?"配置已删除，已有会话记录保留":"模型配置已保存");};
   const save=()=>void run(async()=>{
     if(!editor)return;
+    if(access==="api_key") {
+      const {provider,key}=keyAuth;
+      const catalog=await api<Catalog>("/models",{operation:"api_key",provider,key:key.trim()});
+      useApp.setState({catalog});
+      setKeyAuth({provider:"",key:""});setEditor(undefined);
+      setSelecting({provider,picks:catalog.selection?.[provider]??catalog.models.filter(model=>model.provider===provider).map(model=>model.id)});
+      setNotice("API Key 已保存");
+      return;
+    }
     if(access==="oauth") {if(!oauthProvider)throw Error("请选择 OAuth 供应商");const catalog=await api<Catalog>("/models/selection",{provider:oauthProvider,models:editor.picks});useApp.setState({catalog});setEditor(undefined);return;}
     const {provider,model}=draft();
     if(editor.providerOnly){await mutate({operation:"save_provider",originalProvider:editor.originalProvider,provider});return;}
@@ -973,8 +983,12 @@ function ModelSettings() {
     {!providers.length&&<p className={css.muted}>还没有接入供应商，点击底部“接入供应商”开始。</p>}
     <details className={css["model-proxy-settings"]}><summary>代理设置</summary><ProxySettings/></details>
     <Button className={css["model-add"]} variant="outline" disabled={pending} onClick={()=>begin()}><Plus size={16}/>接入供应商</Button>
-    <Dialog open={Boolean(editor)} onOpenChange={open=>{if(!open&&!pending)setEditor(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>{editor?.providerOnly?"供应商设置":editor?.originalModel?"编辑模型":"添加 / 导入模型"}</DialogTitle><DialogDescription>{editor?.providerOnly?"管理该供应商共用的 API 连接信息与代理。":editor?.originalModel?"修改当前模型参数；连接信息由供应商统一管理。":"手动填写模型，或拉取列表后勾选导入。"}</DialogDescription></DialogHeader>{editor&&<form aria-label="模型配置编辑" onSubmit={event=>{event.preventDefault();save();}}>
-      {editor.newProvider&&<div className={css["model-methods"]} role="group" aria-label="模型接入方式"><button type="button" aria-pressed={access==="api"} disabled={pending} onClick={()=>setAccess("api")}><Database size={17}/><span>API 供应商<small>地址与 API Key</small></span></button><button type="button" aria-pressed={access==="oauth"} disabled={pending} onClick={()=>setAccess("oauth")}><ShieldCheck size={17}/><span>OAuth<small>浏览器授权登录</small></span></button></div>}
+    <Dialog open={Boolean(editor)} onOpenChange={open=>{if(!open&&!pending)setEditor(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>{editor?.providerOnly?"供应商设置":editor?.originalModel?"编辑模型":access==="api_key"?"内置供应商认证":"添加 / 导入模型"}</DialogTitle><DialogDescription>{editor?.providerOnly?"管理该供应商共用的 API 连接信息与代理。":editor?.originalModel?"修改当前模型参数；连接信息由供应商统一管理。":access==="api_key"?"保存 API Key 后，选择要在会话中启用的模型。":"手动填写模型，或拉取列表后勾选导入。"}</DialogDescription></DialogHeader>{editor&&<form aria-label="模型配置编辑" onSubmit={event=>{event.preventDefault();save();}}>
+      {editor.newProvider&&<div className={css["model-methods"]} role="group" aria-label="模型接入方式">
+        <button type="button" aria-pressed={access==="api"} disabled={pending} onClick={()=>setAccess("api")}><Database size={17}/><span>API 供应商<small>自定义地址与 API Key</small></span></button>
+        <button type="button" aria-pressed={access==="api_key"} disabled={pending} onClick={()=>setAccess("api_key")}><ShieldCheck size={17} aria-hidden="true"/><span>内置 API Key<small>使用 Pi 内置模型</small></span></button>
+        <button type="button" aria-pressed={access==="oauth"} disabled={pending} onClick={()=>setAccess("oauth")}><ShieldCheck size={17}/><span>OAuth<small>浏览器授权登录</small></span></button>
+      </div>}
       <fieldset disabled={pending} className={css["model-access-fields"]}>
       {access==="api"?<>
         {!editor.originalModel&&!editor.newProvider&&!editor.providerOnly&&<label className={css["model-test-prompt"]}>提供商<Select aria-label="模型提供商" value={editor.provider.id} onValueChange={value=>begin(config?.providers.find(p=>p.id===value))}><option value="">新建提供商</option>{config?.providers.map(p=><option value={p.id} key={p.id}>{p.id}</option>)}</Select></label>}
@@ -999,13 +1013,19 @@ function ModelSettings() {
 
       {!editor.providerOnly&&<div className={css["model-row-actions"]}>{!editor.originalModel&&<Button variant="outline" disabled={!editor.provider.id||!editor.provider.baseUrl} onClick={discover}>{pending&&<LoaderCircle size={14} className={css.spin}/>}拉取模型</Button>}<Button variant="outline" onClick={preview}>测试连通性</Button></div>}
       {!editor.providerOnly&&!editor.originalModel&&editor.discovered.length>0&&<><div className={css["section-heading"]}><h3>选择要导入的模型</h3><Button variant="ghost" onClick={()=>setEditor({...editor,picks:editor.discovered.map(m=>m.id)})}>全选</Button></div>{choices(editor.discovered,editor.picks,editor.provider.id,picks=>setEditor({...editor,picks}),true)}</>}
+      </>:access==="api_key"?<>
+        <label className={css["model-test-prompt"]}>内置供应商<Select aria-label="内置供应商" value={keyAuth.provider} onValueChange={provider=>setKeyAuth({provider,key:""})}>
+          <option value="">选择供应商</option>
+          {app.catalog?.providers.filter(provider=>provider.builtinApiKey).map(provider=><option key={provider.id} value={provider.id}>{provider.name} ({provider.id})</option>)}
+        </Select></label>
+        <label className={css["model-test-prompt"]}>API Key<Input type="password" required maxLength={20000} autoComplete="off" spellCheck={false} value={keyAuth.key} onChange={event=>setKeyAuth({...keyAuth,key:event.target.value})}/></label>
       </>:<>
         <label className={css["model-test-prompt"]}>OAuth 供应商<Select aria-label="OAuth 供应商" value={oauthProvider} onValueChange={value=>{setOauthProvider(value);setEditor({...editor,picks:app.catalog?.selection?.[value]||app.catalog?.models.filter(m=>m.provider===value).map(m=>m.id)||[]});}}><option value="">选择供应商</option>{app.catalog?.providers.filter(p=>p.oauth).map(p=><option key={p.id} value={p.id}>{p.name}{p.configured?" · 已认证":""}</option>)}</Select></label>
         <div className={css["model-row-actions"]}><Button disabled={!oauthProvider} onClick={oauth}><ShieldCheck size={14}/>登录 / 重新登录</Button><Button variant="outline" disabled={!oauthProvider||!app.catalog?.providers.find(p=>p.id===oauthProvider)?.configured} onClick={refresh}>拉取模型</Button></div>
         {choices(oauthModels,editor.picks,oauthProvider,picks=>setEditor({...editor,picks}))}
       </>}
-      {(editor.newProvider||editor.providerOnly)&&<details className={css["model-proxy-settings"]}><summary>供应商代理</summary><ProxySettings provider={access==="oauth"?oauthProvider:editor.originalProvider||editor.provider.id}/></details>}
-      </fieldset>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setEditor(undefined)}>取消</Button>{editor.originalModel&&<Button variant="destructive" disabled={pending} onClick={()=>{setRemoving({provider:editor.originalProvider,model:editor.originalModel});setEditor(undefined);}}>删除模型</Button>}<Button type="submit" disabled={pending||(access==="oauth"&&(!oauthProvider||!app.catalog?.providers.find(p=>p.id===oauthProvider)?.configured))}>{pending&&<LoaderCircle size={14} className={css.spin}/>} {editor.providerOnly?"保存供应商":editor.originalModel?"保存修改":"保存并导入"}</Button></DialogFooter>
+      {(editor.newProvider||editor.providerOnly)&&<details className={css["model-proxy-settings"]}><summary>供应商代理</summary><ProxySettings provider={access==="oauth"?oauthProvider:access==="api_key"?keyAuth.provider:editor.originalProvider||editor.provider.id}/></details>}
+      </fieldset>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setEditor(undefined)}>取消</Button>{editor.originalModel&&<Button variant="destructive" disabled={pending} onClick={()=>{setRemoving({provider:editor.originalProvider,model:editor.originalModel});setEditor(undefined);}}>删除模型</Button>}<Button type="submit" disabled={pending||(access==="api_key"&&(!keyAuth.provider||!keyAuth.key.trim()))||(access==="oauth"&&(!oauthProvider||!app.catalog?.providers.find(p=>p.id===oauthProvider)?.configured))}>{pending&&<LoaderCircle size={14} className={css.spin}/>} {editor.providerOnly?"保存供应商":editor.originalModel?"保存修改":access==="api_key"?"保存 API Key":"保存并导入"}</Button></DialogFooter>
     </form>}</DialogContent></Dialog>
     <Dialog open={Boolean(selecting)} onOpenChange={open=>{if(!open&&!pending)setSelecting(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>选择启用模型</DialogTitle><DialogDescription>{selecting?.provider} · 默认模型需先更换后才能移除；已有会话保留原选择。</DialogDescription></DialogHeader>{selecting&&<><div className={css["model-row-actions"]}><Button variant="ghost" disabled={pending} onClick={refresh}>刷新可用模型</Button><Button variant="ghost" disabled={pending} onClick={()=>setSelecting({...selecting,picks:candidates(selecting.provider).map(m=>m.id)})}>全选</Button></div>{choices(candidates(selecting.provider),selecting.picks,selecting.provider,picks=>setSelecting({...selecting,picks}))}{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setSelecting(undefined)}>取消</Button><Button disabled={pending} onClick={()=>void run(async()=>{const catalog=await api<Catalog>("/models/selection",{provider:selecting.provider,models:selecting.picks});useApp.setState({catalog});setSelecting(undefined);})}>保存选择</Button></DialogFooter></>}</DialogContent></Dialog>
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除{removing?.model?"模型":"供应商"}</DialogTitle><DialogDescription>确认删除 {removing?.provider}{removing?.model?` / ${removing.model}`:" 及其全部 API 模型配置"}？已有会话记录保留。</DialogDescription></DialogHeader>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={pending} onClick={()=>void run(()=>mutate({operation:removing?.model?"delete_model":"delete_provider",provider:removing?.provider,model:removing?.model}))}>确认删除</Button></DialogFooter></DialogContent></Dialog>

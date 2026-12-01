@@ -14,6 +14,7 @@ import {
 import { Type } from "typebox";
 import { getCurrentSystemMessage, type AssistantMessage, type SystemMessage } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
+import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { Store, agentDir, deskDir, sessionRoot, safeError, inside } from "./storage.ts";
 import type { Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
@@ -25,6 +26,8 @@ import { BrowserHost, browserTool } from "./browser.ts";
 import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
 
 const themeTokens = JSON.parse(readFileSync(join(getPackageDir(), "dist/modes/interactive/theme/dark.json"), "utf8")).colors;
+// These providers use additional interactive fields to configure API authentication.
+const builtinApiKeyProviders = new Set<string>(getBuiltinProviders().filter(id => !["amazon-bedrock", "cloudflare-ai-gateway", "cloudflare-workers-ai", "google-vertex"].includes(id)));
 const plainColors = Object.fromEntries(Object.keys(themeTokens).map(key => [key, ""]));
 const webTheme = new Theme(plainColors as ConstructorParameters<typeof Theme>[0], plainColors as ConstructorParameters<typeof Theme>[1], "truecolor", { name: "web", appearance: "light" });
 const { buildSystemPromptSections } = await import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js");
@@ -84,6 +87,7 @@ interface Live {
   resourcesStale?: boolean;
   fileVersion?: string;
   streaming?: ExecutionState["streaming"];
+  retry?: TraceEntry;
 }
 export class Runtime {
   readonly store = new Store();
@@ -138,7 +142,7 @@ export class Runtime {
     const selection=this.store.state.preferences.modelSelection;
     const info=(m:ReturnType<ModelRuntime["getModels"]>[number])=>({id:m.id,provider:m.provider,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,reasoning:Boolean(m.reasoning),thinkingLevels:getSupportedThinkingLevels(m),thinking:clampThinkingLevel(m,settings.modelThinkingLevels?.[`${m.provider}/${m.id}`]??settings.defaultThinkingLevel??"medium")});
     const available=models.getAvailableSnapshot();
-    const providers=await Promise.all(models.getProviders().map(async p=>({id:p.id,name:p.name,configured:models.hasConfiguredAuth(p.id),oauth:Boolean(p.auth.oauth?.login),apiKey:Boolean(p.auth.apiKey?.login),authType:(await this.withProxy(p.id,()=>models.checkAuth(p.id)))?.type})));
+    const providers=await Promise.all(models.getProviders().map(async p=>({id:p.id,name:p.name,configured:models.hasConfiguredAuth(p.id),oauth:Boolean(p.auth.oauth?.login),apiKey:Boolean(p.auth.apiKey?.login),builtinApiKey:builtinApiKeyProviders.has(p.id)&&Boolean(p.auth.apiKey?.login),authType:(await this.withProxy(p.id,()=>models.checkAuth(p.id)))?.type})));
     const visibleProviders=new Set(providers.filter(p=>p.configured||selection[p.id]!==undefined).map(p=>p.id));
     return { defaultProvider:settings.defaultProvider,defaultModel:settings.defaultModel,models:available.filter(m=>selection[m.provider]===undefined||selection[m.provider].includes(m.id)).map(info),allModels:models.getModels().filter(m=>visibleProviders.has(m.provider)).map(info),selection,providers,warning:[models.getError(),...Array.from(result.errors,([provider,error])=>`${provider}: ${safeError(error)}`),result.aborted?"模型刷新超时，请重试":undefined].filter(Boolean).join("；")||undefined,agentDir };
   }
@@ -507,6 +511,7 @@ export class Runtime {
       live.streaming = { timestamp: event.message.timestamp, thinkingIndex: delta && (delta.type === "thinking_start" || delta.type === "thinking_delta") ? delta.contentIndex : undefined };
     }
     if (event.type === "message_update" && ["text_delta", "thinking_delta", "toolcall_delta"].includes(event.assistantMessageEvent.type)) {
+      live.retry = undefined;
       live.firstDelta ??= now; live.lastDelta = now;
       if (live.metrics.firstTokenMs === undefined && live.started) { live.metrics.firstTokenMs = now - live.started; this.progress(record.id); }
     }
@@ -533,9 +538,13 @@ export class Runtime {
     }
     if (event.type === "tool_execution_start") { const trace = this.trace(record.id, "tool_start", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }); live.tools.set(event.toolCallId, { started: now, trace }); }
     if (event.type === "tool_execution_end") { const tool = live.tools.get(event.toolCallId); this.trace(record.id, event.isError ? "tool_error" : "tool_end", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }, tool ? now - tool.started : undefined); live.tools.delete(event.toolCallId); }
-    if (["compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end"].includes(event.type)) this.trace(record.id, event.type, event.type.startsWith("compaction") ? "上下文压缩" : "自动重试", Object.fromEntries(Object.entries(event).filter(([key]) => key !== "type" && key !== "result")));
+    if (["compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end"].includes(event.type)) {
+      const trace = this.trace(record.id, event.type, event.type.startsWith("compaction") ? "上下文压缩" : "自动重试", Object.fromEntries(Object.entries(event).filter(([key]) => key !== "type" && key !== "result")));
+      if (event.type === "auto_retry_start") live.retry = trace;
+      if (event.type === "auto_retry_end") live.retry = undefined;
+    }
     if (event.type === "agent_settled") {
-      live.streaming = undefined; live.tools.clear(); live.workingMessage = undefined;
+      live.streaming = undefined; live.retry = undefined; live.tools.clear(); live.workingMessage = undefined;
       record.status = record.error ? "error" : event.aborted ? "paused" : "idle";
       live.metrics.endedAt = new Date().toISOString(); live.metrics.durationMs = live.started ? now - live.started : undefined;
       record.unread = true; record.updatedAt = live.metrics.endedAt; this.trace(record.id, "settled", event.aborted ? "运行已停止" : "运行结束", live.metrics); this.changed(record); this.progress(record.id);
@@ -635,11 +644,10 @@ export class Runtime {
   }
   async snapshot(id: string): Promise<SessionSnapshot> {
     const record = this.store.record(id);
-    const { session, loader, metrics, streaming, tools, refreshRole } = await this.get(id);
+    const { session, loader, metrics, streaming, tools, retry, refreshRole } = await this.get(id);
     refreshRole();
     const stats = measureSessionLoad("snapshot.stats", () => session.getSessionStats());
     const traces = measureSessionLoad("snapshot.traces", () => this.traces(id));
-    const retry=traces.findLast(trace=>["auto_retry_start","auto_retry_end","settled","run_start"].includes(trace.type));
     const timing = new Map(traces.filter(t=>t.type === "assistant").map(t=>[(t.data as {messageTimestamp?:number}|undefined)?.messageTimestamp,t]));
     const toolTiming = new Map(traces.filter(t=>t.type === "tool_end" || t.type === "tool_error").map(t=>[(t.data as {toolCallId?:string}|undefined)?.toolCallId,t.durationMs]));
     let modelMs=0, toolMs=0, timedResponses=0, timedTools=0, ttftMs=0, ttftCount=0, decodeMs=0, decodeTokens=0;
@@ -686,7 +694,7 @@ export class Runtime {
     const messages = persisted.filter(m=>!hidden.has(m.entryId!));
     const pending = [...session.messages as ChatMessage[], ...(session.state.streamingMessage ? [session.state.streamingMessage as ChatMessage] : [])];
     for (const message of pending) if (!known.has(key(message))) { messages.push(message); known.add(key(message)); }
-    return { record, messages, stats: own, aggregate, metrics, execution: { streaming, runningTools: [...tools.keys()], retry:record.status==="running"&&retry?.type==="auto_retry_start"?retry:undefined }, widgets: this.live.get(id)!.widgets, thinkingLevels: session.getAvailableThinkingLevels(), systemPrompt: session.systemPrompt,
+    return { record, messages, stats: own, aggregate, metrics, execution: { streaming, runningTools: [...tools.keys()], retry: record.status === "running" ? retry : undefined }, widgets: this.live.get(id)!.widgets, thinkingLevels: session.getAvailableThinkingLevels(), systemPrompt: session.systemPrompt,
       tools: session.getActiveToolNames(), model: session.model && `${session.model.provider}/${session.model.id}`, thinking: session.thinkingLevel,
       resources: {
         skills: loader.getSkills().skills.map(s => ({ name: s.name, description: s.description })),
@@ -733,7 +741,7 @@ export class Runtime {
       record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1; record.updatedAt = new Date().toISOString(); this.changed(record); return;
     }
     live.refreshRole();
-    live.workingMessage = undefined;
+    live.workingMessage = undefined; live.retry = undefined;
     record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1;
     record.status = "running"; record.error = undefined; if(!preserveDraft){record.draft = ""; record.draftImages = [];} record.updatedAt = new Date().toISOString();
     if (record.title === "新会话") { record.title = text.trim().slice(0, 64) || "图片任务"; live.session.setSessionName(record.title); }

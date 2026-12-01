@@ -195,7 +195,16 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const data = await body(req);const provider = text(data.provider, 150); const models = await runtime.modelRuntime();
     if (data.operation === "cancel_oauth") { runtime.authControllers.get(provider)?.abort(); json(res,{ok:true}); return; }
     if (data.operation === "logout") await models.logout(provider);
-    else if (data.operation === "api_key") { const key = text(data.key, 20000); if (!key.trim()) throw new Error("API Key 不能为空"); await models.login(provider, "api_key", { prompt: async () => key, notify() {} }); }
+    else if (data.operation === "api_key") {
+      const key = text(data.key, 20000).trim();
+      if (!key) throw new Error("API Key 不能为空");
+      let provided = false;
+      await models.login(provider, "api_key", { prompt: async prompt => {
+        if (prompt.type !== "secret" || provided) throw new Error("该供应商需要额外的认证信息");
+        provided = true;
+        return key;
+      }, notify() {} });
+    }
     else if (data.operation === "oauth") {
       const settings=SettingsManager.create(agentDir,agentDir),deviceId=settings.getOrCreateDeviceId();await settings.flush();
       runtime.authControllers.get(provider)?.abort();
@@ -209,7 +218,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       },{getDeviceId:()=>deviceId,agentName:"Pi Desk"})).then(async () => {if(data.selectModels===true&&runtime.store.state.preferences.modelSelection?.[provider]===undefined){const catalog=await runtime.models();(runtime.store.state.preferences.modelSelection??={})[provider]=catalog.defaultProvider===provider&&catalog.defaultModel?[catalog.defaultModel]:[];runtime.changed();}runtime.emit({ type: "models", data: await runtime.models() });update({status:"complete"});}).catch(error => {if(runtime.authControllers.get(provider)!==controller)return;const message=controller.signal.aborted?"登录已取消":safeError(error);update({status:controller.signal.aborted?"cancelled":"error",message});}).finally(() => {if(runtime.authControllers.get(provider)===controller)runtime.authControllers.delete(provider);});
       json(res, { started: true }); return;
     } else throw new Error("未知认证操作");
-    json(res, await runtime.models()); return;
+    const catalog = await runtime.models(); runtime.emit({ type: "models", data: catalog }); json(res, catalog); return;
   }
   if (resource === "ui" && id && method === "POST") { const data = await body(req); const pending = runtime.requests.get(id); if (!pending) throw new Error("请求已结束"); if(pending.request.type==="question"&&data.value!==undefined&&(typeof data.value!=="string"||!data.value.trim()||data.value.length>10000))throw new Error("请填写有效回答（最多 10000 字符）"); pending.resolve(data.value); json(res, { ok: true }); return; }
   if (path === "/api/preferences" && method === "POST") {
