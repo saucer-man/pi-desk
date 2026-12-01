@@ -8,7 +8,7 @@ Pi Desk 是基于 **Node.js + Pi SDK + React** 的开源编码工作台，在浏
 
 ### 直接运行
 
-需要 **Node.js 22.19+** 和 **Git**，直接运行 GitHub Releases 中的预构建包：
+使用 **Node.js 26.x 的最新稳定版**和 **Git** 运行 GitHub Releases 中的预构建包。
 
 ```sh
 npx https://github.com/saucer-man/pi-desk/releases/download/v2.1.1/pi-desk.tgz web
