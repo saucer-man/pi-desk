@@ -15,7 +15,7 @@ import { Type } from "typebox";
 import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type SystemMessage } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
-import { Store, agentDir, deskDir, sessionRoot, safeError, inside } from "./storage.ts";
+import { Store, agentDir, deskDir, sessionRoot, subagentSessionPrefix, safeError, inside } from "./storage.ts";
 import type { Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, embeddedPlugins, modelDraft } from "./resources.ts";
@@ -258,7 +258,7 @@ export class Runtime {
       if (info) infos.push(info);
     }
     if (this.closing) return;
-    let changed = false, removed = false;
+    let changed = false;
     const known = new Map(this.store.state.sessions.filter(r => r.sessionPath).map(r => [sessionKey(r.sessionPath!), r]));
     for (const info of infos) {
       if (!info.cwd || !existsSync(info.path)) continue;
@@ -271,6 +271,7 @@ export class Runtime {
         }
         continue;
       }
+      if (info.id.startsWith(subagentSessionPrefix)) continue;
       let workspace = this.store.state.workspaces.find(w => !w.remote && sessionKey(w.path) === sessionKey(info.cwd));
       if (!workspace) { workspace = { id: randomUUID(), name: info.cwd.split(/[/\\]/).filter(Boolean).at(-1) || info.cwd, path: info.cwd, trusted: true }; this.store.state.workspaces.push(workspace); }
       const imported: SessionRecord = { id: this.store.state.sessions.some(r => r.id === info.id) ? randomUUID() : info.id, title: info.name || info.firstMessage.slice(0, 80) || "历史会话", workspaceId: workspace.id, cwd: info.cwd, mode: "standard", depth: 0, status: "idle", sessionPath: info.path, draft: "", createdAt: info.created.toISOString(), updatedAt: info.modified.toISOString() };
@@ -286,11 +287,7 @@ export class Runtime {
       this.sessionOwners.delete(sessionKey(record.sessionPath));
       // Keep unsent input when its native conversation was removed elsewhere.
       if (record.draft || record.draftImages?.length || record.pending?.length) record.sessionPath = undefined;
-      else { this.store.state.sessions = this.store.state.sessions.filter(r => r.id !== record.id); removed = true; }
-    }
-    if (full || removed) {
-      const ids = new Set(this.store.state.sessions.map(r => r.id));
-      for (const record of this.store.state.sessions) if (record.parentId && !ids.has(record.parentId)) { record.parentId = undefined; record.depth = 0; changed = true; }
+      else this.store.state.sessions = this.store.state.sessions.filter(r => r.id !== record.id);
     }
     if (changed) this.changed();
     for (const [id, live] of this.live) {
@@ -410,7 +407,7 @@ export class Runtime {
     await measureSessionLoad("resources.reload", () => loader.reload({ resolveProjectTrust: async () => true }));
     const manager = record.sessionPath && existsSync(record.sessionPath)
       ? measureSessionLoad("history.open", () => SessionManager.open(record.sessionPath!, undefined, contextCwd))
-      : SessionManager.create(contextCwd, workspace.remote?join(sessionRoot,"--ssh-"+workspace.id+"--"):join(sessionRoot, `--${record.cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`));
+      : SessionManager.create(contextCwd, workspace.remote?join(sessionRoot,"--ssh-"+workspace.id+"--"):join(sessionRoot, `--${record.cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`), record.parentId ? { id: subagentSessionPrefix + record.id } : undefined);
     if (record.sessionPath && !workspace.remote) {
       const context = manager.buildSessionContext();
       record.model = context.model ? `${context.model.provider}/${context.model.modelId}` : undefined;

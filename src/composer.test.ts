@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {existsSync} from "node:fs";
-import {mkdtemp,realpath,mkdir,writeFile,readFile,unlink} from "node:fs/promises";
+import {mkdtemp,realpath,mkdir,writeFile,readFile,unlink,copyFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {basename,join,resolve} from "node:path";
 import {spawn} from "node:child_process";
@@ -424,6 +424,12 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.ok(answers.some(answer=>answer.includes("最小修改")));assert.ok(answers.some(answer=>answer.includes("使用现有组件")));assert.ok(answers.some(answer=>answer.includes("cancelled")));
   const grandchild=(await request("/state")).sessions.find((r:any)=>r.depth===2);
   assert.ok(grandchild,"grandchild questions are answered from the root composer");
+  const untrackedChildPath=join(agent,"sessions","untracked-subagent.jsonl");
+  await copyFile(grandchild.sessionPath,untrackedChildPath);
+  const rediscovered=await request("/discover",{});
+  assert.ok(!rediscovered.sessions.some((record:any)=>record.sessionPath===untrackedChildPath),"native discovery must not import a child as a top-level conversation");
+  await unlink(untrackedChildPath);
+  assert.equal(await sidebar.getByTitle(grandchild.title,{exact:true}).count(),0);
   const childPage=await context.newPage();
   try {
     await childPage.goto(`${url}/?sessionId=${grandchild.id}`);

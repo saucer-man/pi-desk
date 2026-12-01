@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, realpath, mkdir, writeFile, readFile, access, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -324,6 +324,12 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     const late=await inFlight;assert.deepEqual(late.map(item=>item.status),["idle","error"]);
     assert.ok(!seenUsers.includes("never run with fallback"));
   }
+  const removedParentPath = roleParent.sessionPath!;
+  await unlink(removedParentPath);
+  await runtime.discover([relative(sessionRoot, removedParentPath)]);
+  assert.ok(!runtime.store.state.sessions.some(record => record.id === roleParent.id));
+  assert.equal(selectedChild.parentId, roleParent.id);
+  assert.ok(!runtime.searchSessions(selectedChild.title).includes(selectedChild.id));
   await runtime.changePlugin(cwd,{id:packagePath,enabled:true});assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="package_probe"));
   await runtime.changePlugin(cwd,{id:packagePath,enabled:false});assert.ok(!(await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="package_probe"));assert.ok((await runtime.snapshot(pluginSession.id)).resources.skills.some(s=>s.name==="package-fixture"));
   const todoPlugin=embeddedPlugins.find(p=>p.name==="pi-desk-todo")!;await runtime.changePlugin(cwd,{id:todoPlugin.id,enabled:false});assert.ok(!(await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="todo"));await runtime.changePlugin(cwd,{id:todoPlugin.id,enabled:true});

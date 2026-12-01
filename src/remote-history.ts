@@ -5,7 +5,7 @@ import {join,posix} from "node:path";
 import type {Runtime} from "./runtime.ts";
 import type {Workspace,SessionRecord} from "./types.ts";
 import type {HelperConnection} from "./remote.ts";
-import {deskDir,sessionRoot} from "./storage.ts";
+import {deskDir,sessionRoot,subagentSessionPrefix} from "./storage.ts";
 
 const digest=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
 const missing=(error:unknown)=>/REMOTE_FILE_NOT_FOUND/.test(String(error));
@@ -60,7 +60,7 @@ export async function importRemoteHistory(runtime:Runtime,w:Workspace,connection
       else if(entry.kind==="file"&&entry.path.endsWith(".jsonl")){
         const full=posix.join(home,".pi",entry.path);if([...candidates.values()].some(item=>item.path===full))continue;
         const first=(await call("file.read",entry.path,{startLine:1,maxLines:1})).value;
-        const header=JSON.parse(first.content);if(header?.type!=="session"||header.cwd!==w.path)continue;
+        const header=JSON.parse(first.content);if(header?.type!=="session"||header.cwd!==w.path||typeof header.id!=="string"||header.id.startsWith(subagentSessionPrefix))continue;
         const id=mapped(header.id);if(!candidates.has(id))candidates.set(id,{path:full,source:{id:header.id,cwd:w.path,workspaceId:w.id,title:"历史会话",mode:"standard",status:"idle",depth:0,draft:"",createdAt:header.timestamp,updatedAt:header.timestamp}});
       }
     }

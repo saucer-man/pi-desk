@@ -8,6 +8,7 @@ import type { State, SessionRecord, DraftImage } from "./types.ts";
 export const agentDir = resolve((process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent")).replace(/^~(?=[/\\]|$)/, homedir()));
 export const deskDir = resolve(process.env.PI_DESK_DIR || join(homedir(), ".pi", "desk"));
 export const sessionRoot = process.env.PI_CODING_AGENT_SESSION_DIR || join(agentDir, "sessions");
+export const subagentSessionPrefix = "pi-desk-subagent-";
 const pendingWrites = new Map<string, Promise<unknown>>();
 export async function serial<T>(key: string, operation: () => Promise<T>): Promise<T> {
   const pending = (pendingWrites.get(key) || Promise.resolve()).catch(() => {}).then(operation);
