@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createServer, type IncomingMessage } from "node:http";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { mkdirSync, watch } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -28,7 +28,7 @@ let port = Number(values.port ?? (process.env.PORT || process.env.PI_DESK_PORT |
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("无效端口");
 const launchSecret = values.secret ?? randomBytes(32).toString("base64url");
 if (!launchSecret.trim()) throw new Error("--secret 需要非空口令");
-const sessionKey = randomBytes(32);
+const sessionKey = scryptSync(launchSecret, "pi-desk-session-v1", 32);
 await installSessionTiming();
 const runtime = new Runtime();
 mkdirSync(sessionRoot, { recursive: true });

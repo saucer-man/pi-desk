@@ -387,8 +387,8 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
   const startupSession=(id:string,workspaceId:string,updatedAt:string)=>({id,workspaceId,title:id,cwd:workspaceId==="older"?join(temp,"older"):cwd,mode:"minimal",status:"idle",depth:0,draft:"",createdAt:"2020-01-01T00:00:00.000Z",updatedAt});
   await mkdir(join(temp,"desk"));await writeFile(join(temp,"desk","state.json"),JSON.stringify({version:1,preferences:{theme:"light"},sessions:[startupSession("older-history","older","2021-01-01T00:00:00.000Z"),startupSession("newest-history","ssh-menu","2022-01-01T00:00:00.000Z"),startupSession("old-remote-history","ssh-menu","2020-01-01T00:00:00.000Z")],workspaces:[{id:"empty",name:"Empty fixture",path:join(temp,"empty"),trusted:true},{id:"older",name:"Older fixture",path:join(temp,"older"),trusted:true},{id:"ssh-menu",name:"SSH menu fixture",path:"/srv/fixture",trusted:false,remote:{target:"fixture@127.0.0.1",port:2222,historyImported:true}}]}));
   let child:ReturnType<typeof spawn>;
-  const start=(extraEnv:NodeJS.ProcessEnv={},secret?:string)=>{
-    child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open",...(secret===undefined?[]:[`--secret=${secret}`])],{windowsHide:true,env:{...process.env,...(process.platform==="linux"?{PATH:openerBin+":"+process.env.PATH,PI_DESK_OPEN_TEST_ARGS:openerArgs,PI_DESK_OPEN_TEST_CWD:openerCwd}:{}),PI_CODING_AGENT_DIR:agent,PI_DESK_DIR:join(temp,"desk"),...extraEnv},stdio:["ignore","pipe","pipe"]});
+  const start=(extraEnv:NodeJS.ProcessEnv={},secret?:string,port="0")=>{
+    child=spawn(process.execPath,[resolve("dist/server.js"),"--port",port,"--no-open",...(secret===undefined?[]:[`--secret=${secret}`])],{windowsHide:true,env:{...process.env,...(process.platform==="linux"?{PATH:openerBin+":"+process.env.PATH,PI_DESK_OPEN_TEST_ARGS:openerArgs,PI_DESK_OPEN_TEST_CWD:openerCwd}:{}),PI_CODING_AGENT_DIR:agent,PI_DESK_DIR:join(temp,"desk"),...extraEnv},stdio:["ignore","pipe","pipe"]});
     let output="",errors="";child.stderr!.on("data",chunk=>{errors+=chunk.toString();});
     return new Promise<string>((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error("service did not start: "+errors)),30000);child.stdout!.on("data",chunk=>{output+=chunk.toString();const match=launchUrlPattern.exec(output);if(match){clearTimeout(timer);resolve(match[0]);}});child.once("exit",code=>{clearTimeout(timer);reject(new Error(`service exited ${code}: ${errors}`));});});
   };
@@ -892,14 +892,17 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.equal((await request("/proxy",{provider:"mock",proxy:modelProxy})).status,200);
   assert.equal((await request("/proxy",{proxy:""})).status,200);
   const beforeRestart=proxyHits.map(hits=>hits.length);
-  const previousLaunch = launchUrl, previousCookie = cookie;
-  await stopChild(child!);launchUrl=await start({NODE_USE_ENV_PROXY:"1",HTTP_PROXY:globalProxy,HTTPS_PROXY:globalProxy,NO_PROXY:"",http_proxy:globalProxy,https_proxy:globalProxy,no_proxy:""});
+  const previousLaunch = launchUrl, port = new URL(origin).port;
+  await stopChild(child!);
+  assert.equal(await start({},fixedSecret,port),previousLaunch);
+  assert.equal((await authenticatedFetch(origin)).status,200,"the existing cookie loads the page after a restart with the same secret");
+  assert.equal((await request("/state")).status,200);
+  await stopChild(child!);launchUrl=await start({NODE_USE_ENV_PROXY:"1",HTTP_PROXY:globalProxy,HTTPS_PROXY:globalProxy,NO_PROXY:"",http_proxy:globalProxy,https_proxy:globalProxy,no_proxy:""},undefined,port);
   assert.match(new URL(launchUrl).searchParams.get("secret")!,/^[\w-]{43}$/);
-  ({origin, cookie, fetch: authenticatedFetch}=await signIn(launchUrl));
   assert.ok(new URL(previousLaunch).search !== new URL(launchUrl).search);
   assert.equal((await fetch(origin+new URL(previousLaunch).search)).status,401);
-  const expiredCookie = cookie.slice(0, cookie.indexOf("=")) + previousCookie.slice(previousCookie.indexOf("="));
-  assert.equal((await fetch(origin+"/api/state",{headers:{Cookie:expiredCookie}})).status,401);
+  assert.equal((await request("/state")).status,401);
+  ({origin, cookie, fetch: authenticatedFetch}=await signIn(launchUrl));
   assert.equal((await request("/state")).data.preferences.proxy.providers.mock,modelProxy);
   await Promise.all([runProxy(session.id),runProxy(google.id)]);
   assert.deepEqual(proxyHits.map(hits=>hits.length),[beforeRestart[0],beforeRestart[1]+1],"saved provider route survives restart and a blank global proxy bypasses the process proxy");
