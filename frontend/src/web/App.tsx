@@ -1309,9 +1309,9 @@ function QuestionCard({request,focusTarget}:{request?:UiRequest;focusTarget?:{id
   const respond=async(answer?:string)=>{if(!request||pending)return;setPending(true);setError("");try{await api(`/ui/${request.id}`,{value:answer});}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   if(!request)return null;
   return <form className={css["question-card"]} aria-label="助手提问" onSubmit={e=>{e.preventDefault();if(value.trim())void respond(value.trim());}}>
-    <strong>{request.title}</strong><p className={css.muted}>{request.options?"选择一个选项，或输入自己的回答":"请输入回答以继续对话"}</p>
+    <strong>{request.title}</strong>
     {request.options&&<div className={classes("interaction-options")}>{request.options.map((option,index)=><Button type="button" variant="outline" key={index} disabled={pending} onClick={()=>void respond(option)}>{option}</Button>)}</div>}
-    <label className={css["field-label"]}>你的回答<Input ref={input} aria-label="提问回答" value={value} disabled={pending} onChange={e=>setValue(e.target.value)}/></label>
+    <label className={css["field-label"]}>{request.options ? "自定义回答" : "你的回答"}<Input ref={input} aria-label="提问回答" value={value} disabled={pending} onChange={e=>setValue(e.target.value)}/></label>
     {error&&<p role="alert" className={css["inline-error"]}>{error}</p>}<div className={css["settings-actions"]}><Button type="button" variant="ghost" disabled={pending} onClick={()=>void respond()}>取消提问</Button><Button type="submit" disabled={pending||!value.trim()}>{pending?"提交中…":"提交回答"}</Button></div>
   </form>;
 }
