@@ -6,6 +6,7 @@
   <meta name="description" content="Pi Desk 是基于 Pi SDK 的开源本地 AI 编码工作台，可在 Windows、macOS、Linux 和浏览器中运行。">
   <meta name="theme-color" content="#f8faff">
   <title>Pi Desk · 本地 AI 编码工作台</title>
+  <link rel="icon" type="image/svg+xml" href="pi-desk.svg">
   <link rel="stylesheet" href="tokens.css">
   <style>
     /* Hallmark · macrostructure: Workbench · tone: Cobalt · anchor hue: blue */
@@ -26,7 +27,6 @@
     .header-inner, .footer-inner { display: flex; align-items: center; justify-content: space-between; gap: .75rem 1.5rem; flex-wrap: wrap; }
     .header-inner { min-height: 4.25rem; }
     .brand { display: inline-flex; align-items: center; gap: .55rem; color: var(--color-ink); font-family: var(--font-display); font-weight: 700; text-decoration: none; white-space: nowrap; }
-    .brand-mark { display: grid; place-items: center; width: 1.85rem; aspect-ratio: 1; border-radius: var(--radius-control); background: var(--color-accent); color: var(--color-panel-ink); font: 600 1.2rem/1 var(--font-code); }
     .nav { display: flex; align-items: center; gap: clamp(.9rem, 3vw, 2rem); }
     .nav a, .footer-links a { color: var(--color-muted); font-size: .875rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
     .nav a:hover, .footer-links a:hover { color: var(--color-accent); text-decoration: underline; }
@@ -81,7 +81,7 @@
   <a class="skip" href="#main">跳到正文</a>
   <header class="site-header">
     <div class="wrap header-inner">
-      <a class="brand" href="./" aria-label="Pi Desk 项目主页"><span class="brand-mark" aria-hidden="true">π</span>Pi Desk</a>
+      <a class="brand" href="./" aria-label="Pi Desk 项目主页"><img src="pi-desk.svg" width="32" height="32" alt="">Pi Desk</a>
       <nav class="nav" aria-label="站点导航">
         <a href="#features">功能对比</a>
         <a href="#start">快速开始</a>
@@ -106,9 +106,9 @@
       </div>
       <figure class="showcase">
         <a class="preview-link" href="screenshots/chat.jpg" aria-label="查看对话界面原图">
-          <img src="screenshots/chat.jpg" width="1528" height="651" alt="Pi Desk 对话界面，左侧为工作区和会话，右侧为对话和输入区" fetchpriority="high">
+          <img src="screenshots/chat.jpg" width="1440" height="744" alt="Pi Desk 在对话中解释笔记的排序规则，右侧同时预览 src/notes.ts 的实现" fetchpriority="high">
         </a>
-        <figcaption>Pi Desk 对话界面 · 演示会话</figcaption>
+        <figcaption>在对话中点击文件引用，即可在右侧查看对应代码。</figcaption>
       </figure>
     </section>
     <section id="features" class="features wrap" aria-labelledby="features-title">
@@ -118,9 +118,9 @@
       </div>
       <figure>
         <a class="preview-link" href="screenshots/settings.jpg" aria-label="查看设置界面原图">
-          <img src="screenshots/settings.jpg" width="1528" height="651" alt="Pi Desk 设置界面，侧栏列出模型、提示词、Skills、MCP 等设置入口" loading="lazy">
+          <img src="screenshots/settings.jpg" width="1280" height="720" alt="Windows 桌面版的 Agent 设置，包含模型重试次数、托盘通知和发送消息快捷键" loading="lazy">
         </a>
-        <figcaption>在设置中管理模型、代理、提示词、Skills、MCP 和插件。</figcaption>
+        <figcaption>在 Agent 设置中启用 Windows 托盘通知，点击通知可回到对应会话。</figcaption>
       </figure>
       <dl>
         <div><dt>待办与目标</dt><dd>用 <code>/todo</code> 查看清单里还有哪几项没完成。用 <code>/goal</code> 设定会话目标，随时暂停或继续。</dd></div>

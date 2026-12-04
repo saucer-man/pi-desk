@@ -61,11 +61,11 @@ npm start
 
 ## 运行截图
 
-真实运行界面，使用演示会话。
+以下截图来自 Pi Desk v2.3.1 Windows 桌面版，使用演示工作区。
 
-![对话页面](docs/screenshots/chat.jpg)
+![对话中查看笔记排序规则，右侧预览引用的代码文件](docs/screenshots/chat.jpg)
 
-![设置页面](docs/screenshots/settings.jpg)
+![Agent 设置中的重试次数、Windows 托盘通知和发送快捷键](docs/screenshots/settings.jpg)
 
 ## 项目主页
 
