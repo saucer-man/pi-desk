@@ -193,6 +193,10 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.keyboard.press("Escape");
   const roleSettings=await manageRoles();
   const settingsNav=roleSettings.getByRole("navigation",{name:"设置",exact:true});
+  await settingsNav.getByRole("button",{name:"外观",exact:true}).click();
+  assert.equal(await roleSettings.getByRole("combobox",{name:"字体",exact:true}).innerText(),"系统 UI 字体（默认）");
+  assert.match(await page.evaluate(()=>getComputedStyle(document.body).fontFamily),/^system-ui/);
+  for (const name of ["显示行号","长行自动换行"]) assert.ok(await roleSettings.getByRole("switch",{name}).isChecked());
   await settingsNav.getByRole("button",{name:"Agent 设置",exact:true}).click();
   await roleSettings.getByRole("combobox",{name:"发送消息按键",exact:true}).waitFor();
   assert.equal(await roleSettings.getByRole("heading",{name:"Agent 模式",exact:true}).count(),0);

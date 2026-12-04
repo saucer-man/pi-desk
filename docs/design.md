@@ -21,7 +21,7 @@ DSH 本机 Vite 为 6.4.3；本项目采用同一 6.4 分支的安全修订版 [
 
 ## 字体与视觉
 
-正文使用 DSH 原始系统字体栈：
+界面与对话正文默认使用系统 UI 字体（`system-ui`）。在「设置 → 外观」中选择「无衬线」时使用 DSH 原始字体栈。
 
 ```css
 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
@@ -30,7 +30,7 @@ DSH 本机 Vite 为 6.4.3；本项目采用同一 6.4 分支的安全修订版 [
 
 代码使用 `SF Mono`、`JetBrains Mono`、`Fira Code`、Consolas、`Liberation Mono`、Menlo、Courier 和中文系统字体；不追加可能导致 Windows 中文回退宋体的裸 `monospace`。Montserrat 仅用于品牌标识，字体文件随应用本地提供。字号与自定义字体可在设置中调整。
 
-“无衬线（默认）”使用上述字体栈。“系统 UI 字体”优先使用浏览器的 `system-ui`。衬线、等宽和已保存的自定义字体用于界面与正文，代码预览使用独立的字体和字号。
+代码预览默认显示行号并自动换行。这两项可在「设置 → 外观」中分别关闭。
 
 直接复用 DSH `base.css`、`design-platform.css`、`gradient-shadow-text.css`、滚动条与焦点样式。页面引用其语义 token；深色通过 `body[data-ds-dark-theme]` 切换，避免静态浅色气泡。仅状态变化使用 CSS 动画，并遵循 reduced-motion。
 

@@ -1,5 +1,5 @@
 import { t } from "./i18n.ts";
-import { useEffect, useRef, useState, useMemo, useId, memo, lazy, Suspense, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useMemo, useId, memo, lazy, Suspense, type ReactNode } from "react";
 import { Activity, Pin, Edit, ArrowLeft, ArrowRight, ArrowUp, Archive, Check, ChevronDown, ChevronRight, Copy, Download, File, FileCode2, Folder, FolderOpen,  GitFork, GripVertical, LayoutPanelLeft, LoaderCircle, MessageSquare, PanelRightClose, PanelRightOpen, Paperclip, Plus, Search, Settings2, ShieldCheck, Sparkles, Square, Trash2, MoreHorizontal, RotateCcw, TerminalSquare, Workflow, X, Zap, Sliders, List, ArchiveOff, Clock, Plugin, Database, Think, FolderAdd, Expand, type IconComponent } from "./icons";
 import { Button, Input, Textarea, Select, Badge, Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Menu, MenuItem, MenuLabel, MenuSeparator } from "./ui";
 import { Editor, type CommandOption } from "./Editor";
@@ -31,7 +31,13 @@ async function copyText(text: string) {
 const LazyCode = lazy(()=>import("./Code"));
 function Code(props:{text:string;path?:string;diff?:boolean}) { return <Suspense fallback={<pre className={css["file-preview"]}>{props.text}</pre>}><LazyCode {...props}/></Suspense>; }
 const separatorWidth = 9;
-const FONT_OPTIONS = [["",t("无衬线（默认）")],["system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif",t("系统 UI 字体")],["Georgia, 'Times New Roman', 'Songti SC', SimSun, serif",t("衬线（长文阅读）")],["var(--ds-font-family-code)",t("等宽字体")]] as const;
+const FONT_OPTIONS = [["system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif",t("系统 UI 字体（默认）")],["",t("无衬线")],["Georgia, 'Times New Roman', 'Songti SC', SimSun, serif",t("衬线（长文阅读）")],["var(--ds-font-family-code)",t("等宽字体")]] as const;
+function readTextFont() {
+  return localStorage.getItem("pi-desk.text-font") ?? FONT_OPTIONS[0][0];
+}
+function applyTextFont(value: string) {
+  document.body.style.setProperty("--dsh-font-family-text", value || "var(--dsh-font-family-text-default)");
+}
 
 const format = (n?: number) => n === undefined ? "—" : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : Math.round(n).toLocaleString();
 const thinkingLabel=(value:string)=>value==="xhigh"?"XHigh":value.charAt(0).toUpperCase()+value.slice(1);
@@ -158,7 +164,7 @@ export default function App() {
   useEffect(()=>{localStorage.setItem("pi-desk.nav-collapsed",String(collapsed));localStorage.setItem("pi-desk.pinned-collapsed",String(pinnedCollapsed));localStorage.setItem("pi-desk.workspaces-collapsed",String(workspacesCollapsed));},[collapsed,pinnedCollapsed,workspacesCollapsed]);
   useEffect(()=>{localStorage.setItem("pi-desk.expanded-workspaces",JSON.stringify(expandedWorkspaces));},[expandedWorkspaces]);
   useEffect(()=>{const read=()=>{if(active?.unread&&document.visibilityState==="visible")void api(`/sessions/${active.id}/read`,{}).catch(app.fail);};read();document.addEventListener("visibilitychange",read);return()=>document.removeEventListener("visibilitychange",read);},[active?.id,active?.unread]);
-  useEffect(()=>{const size=Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14));document.body.style.setProperty("--ui-font-scale",String(size/14));document.body.style.setProperty("--dsh-content-font-size",size+"px");document.body.style.setProperty("--dsh-content-font-delta",size-14+"px");const textFont=localStorage.getItem("pi-desk.text-font");if(textFont)document.body.style.setProperty("--dsh-font-family-text",textFont);},[]);
+  useLayoutEffect(()=>{const size=Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14));document.body.style.setProperty("--ui-font-scale",String(size/14));document.body.style.setProperty("--dsh-content-font-size",size+"px");document.body.style.setProperty("--dsh-content-font-delta",size-14+"px");applyTextFont(readTextFont());},[]);
   useEffect(()=>{const change=()=>{setWide(innerWidth>=1100);setViewport(innerWidth);};window.addEventListener("resize",change);return()=>window.removeEventListener("resize",change);},[]);
   useEffect(()=>{const q=matchMedia("(prefers-color-scheme: dark)");const apply=()=>{const dark=app.state?.preferences.theme==="dark"||app.state?.preferences.theme==="system"&&q.matches;document.documentElement.classList.toggle("dark",dark);document.body.toggleAttribute("data-ds-dark-theme",dark);document.body.dataset.codeTheme=dark?app.code.darkTheme:app.code.lightTheme;};apply();q.addEventListener("change",apply);return()=>q.removeEventListener("change",apply);},[app.state?.preferences.theme,app.code.lightTheme,app.code.darkTheme]);
   useEffect(()=>{const files=(e:Event)=>{useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});setFileRequest({workspaceId:workspace?.id||"",path:(e as CustomEvent<{path?:string}>).detail?.path||""});setInspector(true);};window.addEventListener("pi-request-files",files);window.addEventListener("pi-open-files",files);return()=>{window.removeEventListener("pi-request-files",files);window.removeEventListener("pi-open-files",files);};},[workspace?.id]);
@@ -1158,11 +1164,11 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
     }
   }
   const enableNotifications=async()=>{setError("");if(window.piDeskWindows){try{await api("/preferences",{windowsNotifications:!app.state?.preferences.windowsNotifications});await app.refresh();}catch(error){fail(error);}return;}if(notifications){setNotifications(false);localStorage.setItem("pi-desk.notifications","false");return;}try{if(!("Notification" in window))throw Error(t("当前浏览器不支持通知"));const permission=await Notification.requestPermission();if(permission!=="granted")throw Error(t("未获得通知权限，请在浏览器站点设置中允许通知"));setNotifications(true);localStorage.setItem("pi-desk.notifications","true");}catch(error){fail(error);}};
-  const [fontSize,setFontSize]=useState(()=>Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14)));const [textFont,setTextFont]=useState(()=>localStorage.getItem("pi-desk.text-font")||"");const [enter,setEnter]=useState(()=>localStorage.getItem("pi-desk.enter")||"enter");
+  const [fontSize,setFontSize]=useState(()=>Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14)));const [textFont,setTextFont]=useState(readTextFont);const [enter,setEnter]=useState(()=>localStorage.getItem("pi-desk.enter")||"enter");
   useEffect(()=>{if(open && tab==="models")void app.loadModels().catch(fail);},[open,tab]);
   const titles:Record<string,string>={appearance:t("外观"),agent:t("Agent 设置"),modes:t("模式管理"),roles:t("角色"),models:t("模型管理"),prompts:t("提示词管理"),skills:t("技能管理"),mcp:t("MCP 管理"),plugins:t("插件管理"),about:t("关于软件")};
   const size=(value:number)=>{const n=Math.max(12,Math.min(18,value));setFontSize(n);document.body.style.setProperty("--ui-font-scale",String(n/14));localStorage.setItem("pi-desk.font-size",String(n));document.body.style.setProperty("--dsh-content-font-size",n+"px");document.body.style.setProperty("--dsh-content-font-delta",n-14+"px");};
-  const font=(value:string)=>{localStorage.setItem("pi-desk.text-font",value);document.body.style.setProperty("--dsh-font-family-text",value||"var(--dsh-font-family-text-default)");};
+  const font=(value:string)=>{localStorage.setItem("pi-desk.text-font",value);applyTextFont(value);};
   return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>{t("设置")}</DialogTitle><DialogDescription className={classes("sr-only")}>{t("Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。")}</DialogDescription><nav className={classes("settings-nav")} aria-label={t("设置")}>{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
     {tab==="appearance"&&<>

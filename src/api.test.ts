@@ -465,6 +465,9 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   for(const resource of ["skills","plugins","mcp"])assert.equal((await request(`/${resource}/${w.id}`)).status,200);
   const session = (await request("/sessions", { workspaceId: w.id, mode: "minimal" })).data;
   const pluginList=await request(`/plugins/${w.id}`);assert.equal(pluginList.status,200);
+  for (const name of ["codemode","tool-search","mcp","pi-desk-todo","pi-desk-goal","subagent","desk_browser","request_user_input"]) {
+    assert.equal(pluginList.data.find((plugin:any)=>plugin.name===name)?.enabled,true,`bundled plugin ${name} is enabled by default`);
+  }
   assert.ok(pluginList.data.some((p:any)=>p.id==="builtin:subagent"&&p.name==="subagent"&&p.enabled));assert.match((await request(`/plugins/${w.id}?id=builtin%3Asubagent`)).data.text,/function delegate/);
   assert.equal((await request(`/plugins/${w.id}`,{id:"builtin:subagent",enabled:false})).data.plugins.find((p:any)=>p.id==="builtin:subagent").enabled,false);
   assert.equal((await request(`/plugins/${w.id}`,{id:"builtin:subagent",enabled:true})).status,200);

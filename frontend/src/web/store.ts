@@ -12,7 +12,7 @@ interface CodePreferences { lightTheme: string; darkTheme: string; lineNumbers: 
 function readCodePreferences(): CodePreferences {
   let saved: Partial<CodePreferences> = {}; try { saved = JSON.parse(localStorage.getItem("pi-desk.code") || "{}") || {}; } catch {}
   const theme = (value: unknown, fallback: string) => CODE_THEMES.some(([id])=>id===value) ? String(value) : fallback;
-  return { lightTheme:theme(saved.lightTheme,"github-light"), darkTheme:theme(saved.darkTheme,"github-dark"), lineNumbers:saved.lineNumbers===true, wrap:saved.wrap===true, fontSize:typeof saved.fontSize==="number"&&Number.isInteger(saved.fontSize)&&saved.fontSize>=10&&saved.fontSize<=18?saved.fontSize:12 };
+  return { lightTheme:theme(saved.lightTheme,"github-light"), darkTheme:theme(saved.darkTheme,"github-dark"), lineNumbers:saved.lineNumbers!==false, wrap:saved.wrap!==false, fontSize:typeof saved.fontSize==="number"&&Number.isInteger(saved.fontSize)&&saved.fontSize>=10&&saved.fontSize<=18?saved.fontSize:12 };
 }
 type HistoryMode = "push" | "replace";
 const missingSession = t("会话不存在或已删除。");
