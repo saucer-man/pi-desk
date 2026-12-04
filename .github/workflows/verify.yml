@@ -47,6 +47,10 @@ jobs:
         run: |
           if [[ -z "$CSC_LINK" ]]; then unset CSC_LINK CSC_KEY_PASSWORD; fi
           if ! npm run pack:desktop 2>&1 | tee desktop-build.log; then
+            if [[ "$RUNNER_OS" == macOS ]] && grep -q "Unable to detach device cleanly:.*Resource busy" desktop-build.log; then
+              sleep 5
+              if npm run pack:desktop 2>&1 | tee desktop-build.log; then exit 0; fi
+            fi
             node -e "const log=require('node:fs').readFileSync('desktop-build.log','utf8').slice(-3000); console.log('::error title=Desktop build::'+log.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A'))"
             exit 1
           fi
