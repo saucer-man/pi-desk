@@ -14,7 +14,7 @@ async function smoke() {
   const home = await mkdtemp(join(tmpdir(), "pi-desk-smoke-"));
   const output = resolve(__dirname, "../build/desktop");
   const win = process.platform === "win32", mac = process.platform === "darwin";
-  const name = win ? "Pi-Desk-windows-x64-setup.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x64.AppImage";
+  const name = win ? "Pi-Desk-windows-x64-setup.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
   const manifest = win ? "latest.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
   const feed = createServer(async (request, response) => {
     const file = new URL(request.url, "http://localhost").pathname.slice(1);

@@ -44,8 +44,9 @@ jobs:
           CSC_LINK: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_LINK || runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
           CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_KEY_PASSWORD || runner.os == 'macOS' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
         run: |
+          if [[ -z "$CSC_LINK" ]]; then unset CSC_LINK CSC_KEY_PASSWORD; fi
           if ! npm run pack:desktop 2>&1 | tee desktop-build.log; then
-            node -e "const log=require('node:fs').readFileSync('desktop-build.log','utf8').slice(-10000); console.log('::error title=Desktop build::'+log.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A'))"
+            node -e "const log=require('node:fs').readFileSync('desktop-build.log','utf8').slice(-3000); console.log('::error title=Desktop build::'+log.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A'))"
             exit 1
           fi
       - name: Test the packaged desktop, terminal and update download
@@ -159,7 +160,7 @@ jobs:
         run: |
           mv package/*.tgz desktop/pi-desk.tgz
           cd desktop
-          for asset in Pi-Desk-windows-x64-setup.exe Pi-Desk-macos-{arm64,x64}.dmg Pi-Desk-linux-x64.AppImage latest.yml latest-{arm64,x64}-mac.yml latest-linux.yml; do
+          for asset in Pi-Desk-windows-x64-setup.exe Pi-Desk-macos-{arm64,x64}.dmg Pi-Desk-linux-x86_64.AppImage latest.yml latest-{arm64,x64}-mac.yml latest-linux.yml; do
             test -s "$asset"
           done
           sha256sum pi-desk.tgz Pi-Desk-* latest*.yml > SHA256SUMS
@@ -189,7 +190,7 @@ jobs:
           npm ci --ignore-scripts
           case "$RUNNER_OS-$RUNNER_ARCH" in
             Windows-X64) asset=Pi-Desk-windows-x64-setup.exe ;;
-            Linux-X64) asset=Pi-Desk-linux-x64.AppImage ;;
+            Linux-X64) asset=Pi-Desk-linux-x86_64.AppImage ;;
             macOS-ARM64) asset=Pi-Desk-macos-arm64.dmg ;;
             macOS-X64) asset=Pi-Desk-macos-x64.dmg ;;
             *) exit 1 ;;
