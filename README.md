@@ -26,7 +26,7 @@ npm ci
 npm run pack:desktop
 ```
 
-安装包和更新清单位于 `build/desktop/`。版本标签触发 GitHub Actions，所有平台通过验证后发布桌面安装包和网页预构建包。
+安装包和更新清单位于 `build/desktop/`。在对应提交的 main 分支 CI 全部通过后推送版本标签。GitHub Actions 会将这次 CI 已验证的桌面安装包和网页预构建包原样发布。要重试已有标签的发布，可推送同名的 release 分支，如 `release/v2.2.0`。
 
 ### 直接运行
 
