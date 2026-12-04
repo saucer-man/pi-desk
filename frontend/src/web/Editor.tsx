@@ -1,18 +1,18 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
-import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalEditor, type NodeKey, type SerializedLexicalNode } from "lexical";
+import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalNode, $isElementNode, type LexicalEditor, type RangeSelection, type NodeKey, type SerializedLexicalNode } from "lexical";
 import { registerPlainText } from "@lexical/plain-text";
 import { registerHistory, createEmptyHistoryState } from "@lexical/history";
 import { observeComposition } from "./dsh/keyboard-composition";
 import { FileCode2, FolderOpen, LoaderCircle, TerminalSquare, X } from "./icons";
-import type { SlashCommandInfo } from "../../../src/types";
+import type { DraftFile, SlashCommandInfo } from "../../../src/types";
 import { api } from "./store";
 import { resolveLink } from "./lib/links";
 import css from "./ui.module.css";
 
-export const fileReference=(path:string)=>`[@${path.replaceAll("\\","/").split("/").at(-1)!.replace(/[\\[\]]/g,"\\$&")}](${path.replaceAll("\\","/").split("/").map(part=>encodeURIComponent(part).replace(/[()]/g,c=>"%"+c.charCodeAt(0).toString(16))).join("/")})`;
+const fileReference=(path:string)=>`[@${path.replaceAll("\\","/").split("/").at(-1)!.replace(/[\\[\]]/g,"\\$&")}](${path.replaceAll("\\","/").split("/").map(part=>encodeURIComponent(part).replace(/[()]/g,c=>"%"+c.charCodeAt(0).toString(16))).join("/")})`;
 
-// References stay ordinary Markdown in saved drafts, queues and model input.
+// The SDK receives Markdown. Drafts also retain the identity of user-inserted files.
 class FileReference extends DecoratorNode<ReactNode> {
   __path: string;
   constructor(path="",key?:NodeKey){super(key);this.__path=path;}
@@ -24,7 +24,7 @@ class FileReference extends DecoratorNode<ReactNode> {
   isInline(){return true;}
   createDOM(){const element=document.createElement("span");element.className=css.fileReference;element.contentEditable="false";return element;}
   updateDOM(){return false;}
-  decorate(editor:LexicalEditor){return <><button type="button" className={css.fileReferenceName} title={this.__path} aria-label={`预览文件：${this.__path}`} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path}</span></button><button type="button" className={css.fileReferenceRemove} aria-label={`移除文件引用：${this.__path}`} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button></>;}
+  decorate(editor:LexicalEditor){return <><button type="button" className={css.fileReferenceName} title={this.__path} aria-label={`预览文件：${this.__path}`} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path.split('/').at(-1)||this.__path}</span></button><button type="button" className={css.fileReferenceRemove} aria-label={`移除文件引用：${this.__path}`} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button></>;}
 }
 
 export type CommandOption = SlashCommandInfo & { label?: string; type: string };
@@ -66,13 +66,47 @@ function leadingCommand(text: string, commands: readonly CommandOption[]) {
   return commands.find(command=>command.name===name);
 }
 
-function $draftParagraph(text:string, commands: readonly CommandOption[]){
+function $draftFiles() {
+  const files: DraftFile[] = [];
+  let offset = 0;
+  const visit = (node: LexicalNode) => {
+    if ($isElementNode(node)) {
+      for (const child of node.getChildren()) {
+        visit(child);
+        if ($isElementNode(child) && !child.isInline() && child.getNextSibling()) offset += 2;
+      }
+    } else {
+      if (node instanceof FileReference) files.push({offset, path:node.__path});
+      offset += node.getTextContentSize();
+    }
+  };
+  visit($getRoot());
+  return files;
+}
+
+function $draftParagraph(text:string, commands: readonly CommandOption[], files?: DraftFile[]){
   const paragraph=$createParagraphNode();
   const command = leadingCommand(text, commands);
   if (command) {
     paragraph.append(new CommandToken(command.name));
     text = text.slice(command.name.length + 1);
   }
+  if (files) {
+    const start = command ? command.name.length + 1 : 0;
+    const appendText = (value: string) => value.split("\n").forEach((line,index)=>{
+      if(index)paragraph.append($createLineBreakNode());
+      if(line)paragraph.append($createTextNode(line));
+    });
+    let offset = 0;
+    for(const file of files){
+      const at=file.offset-start, token=fileReference(file.path);
+      if(at < offset || !text.startsWith(token,at)) continue;
+      appendText(text.slice(offset,at)); paragraph.append(new FileReference(file.path)); offset=at+token.length;
+    }
+    appendText(text.slice(offset));
+    return paragraph;
+  }
+  // Legacy drafts saved only Markdown.
   text.split("\n").forEach((line,index)=>{
     if(index)paragraph.append($createLineBreakNode());
     let offset=0;
@@ -89,12 +123,14 @@ function $draftParagraph(text:string, commands: readonly CommandOption[]){
 
 type Mention={key:string;start:number;end:number;query:string;trigger:"@"|"/"};
 const mentionKey=(mention?: Mention)=>mention?`${mention.trigger}:${mention.key}:${mention.start}:${mention.end}:${mention.query}`:"";
-export function Editor({value,onChange,onSend,onFiles,onError,commands,workspaceId,fileRequest=0,disabled=false,placeholder}:{value:string;onChange:(text:string)=>void;onSend:()=>void;onFiles:(files:File[])=>Promise<string[]>;onError:(error:unknown)=>void;commands:readonly CommandOption[];workspaceId?:string;fileRequest?:number;disabled?:boolean;placeholder:string}) {
+export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,commands,workspaceId,fileRequest=0,disabled=false,placeholder}:{value:string;files?:DraftFile[];onChange:(text:string,files:DraftFile[])=>void;onSend:()=>void;onFiles:(files:File[])=>Promise<string[]>;insertFiles:MutableRefObject<((files:File[])=>void)|null>;onError:(error:unknown)=>void;commands:readonly CommandOption[];workspaceId?:string;fileRequest?:number;disabled?:boolean;placeholder:string}) {
   const root=useRef<HTMLDivElement>(null),list=useRef<HTMLDivElement>(null);const change=useRef(onChange);change.current=onChange;const send=useRef(onSend);send.current=onSend;
   const handlers=useRef({onFiles,onError,workspaceId,disabled,commands});handlers.current={onFiles,onError,workspaceId,disabled,commands};
   const [decorators,setDecorators]=useState<Record<string,ReactNode>>({}),[mention,setMention]=useState<Mention>(),[paths,setPaths]=useState<string[]>([]),[selected,setSelected]=useState(0),[fileLoading,setFileLoading]=useState(false),[fileError,setFileError]=useState("");
   const id=useId(),dismissed=useRef(""),requested=useRef(fileRequest);
   const editor=useRef<ReturnType<typeof createEditor>>();if(!editor.current)editor.current=createEditor({namespace:"pi-desk-dsh",nodes:[FileReference,CommandToken],onError:error=>{throw error;}});
+  const lastSelection=useRef<RangeSelection|null>(null);
+  const targetSelection=(saved:RangeSelection|null)=>saved&&$getNodeByKey(saved.anchor.key)?.isAttached()&&$getNodeByKey(saved.focus.key)?.isAttached()?saved:$getRoot().selectEnd();
   const slash = mention?.trigger === "/";
   const open = Boolean(mention && (slash || workspaceId) && !disabled);
   const query = mention?.query.toLowerCase() ?? "";
@@ -123,10 +159,11 @@ export function Editor({value,onChange,onSend,onFiles,onError,commands,workspace
       const text = node.getTextContent(), command = leadingCommand(text, handlers.current.commands);
       if (command && text[command.name.length + 1] === " ") node.splitText(command.name.length + 1)[0].replace(new CommandToken(command.name));
     });
-    const update=e.registerUpdateListener(({editorState,tags})=>{
+    const update=e.registerUpdateListener(({editorState,tags,dirtyElements,dirtyLeaves})=>{
       editorState.read(()=>{
-        if(!tags.has("external"))change.current($getRoot().getTextContent());
+        if(!tags.has("external") && (dirtyElements.size || dirtyLeaves.size))change.current($getRoot().getTextContent(),$draftFiles());
         const selection=$getSelection(),node=$isRangeSelection(selection)&&selection.isCollapsed()?selection.anchor.getNode():undefined;
+        if($isRangeSelection(selection))lastSelection.current=selection.clone();
         let next: Mention | undefined;
         if ($isTextNode(node) && !node.isToken() && $isRangeSelection(selection) && document.activeElement===root.current) {
           const text = node.getTextContent(), end = selection.anchor.offset, prefix = text.slice(0,end);
@@ -141,19 +178,27 @@ export function Editor({value,onChange,onSend,onFiles,onError,commands,workspace
         setMention(current=>mentionKey(current)===key?current:next);
       });
     });
+    const insert=(paths:string[],selection:RangeSelection|null)=>{
+      if(!paths.length||!e.getRootElement()||!e.isEditable())return;
+      e.update(()=>targetSelection(selection).insertNodes(paths.flatMap(path=>[new FileReference(path.replaceAll("\\","/")),$createTextNode(" ")])));
+    };
+    insertFiles.current=files=>{
+      if(!e.isEditable())return;
+      const selection=lastSelection.current?.clone()??null;
+      void handlers.current.onFiles(files).then(paths=>insert(paths,selection)).catch(handlers.current.onError);
+    };
     const paste=e.registerCommand(PASTE_COMMAND,event=>{
       if(!(event instanceof ClipboardEvent)||!event.clipboardData||handlers.current.disabled)return false;
       const data=event.clipboardData,files=Array.from(data.files),text=data.getData("text/plain"),uri=data.getData("text/uri-list");
       const lines=(uri||text).trim().split(/\r?\n/).filter(line=>line&&!line.startsWith("#")).map(line=>line.replace(/^"|"$/g,""));
       const paths=lines.length&&lines.every(line=>/^(?:file:\/\/|[a-z]:[/\\]|\/[^/\s]+\/|~[/\\]|\\\\)/i.test(line))?lines.map(line=>resolveLink(line,"/")).filter(target=>target?.kind==="file").map(target=>target!.kind==="file"?target.path:""):[];
       if(!paths.length&&!files.length&&(text||data.types.includes("text/html")))return false;
-      event.preventDefault();const selection=$getSelection()?.clone();
-      const insert=(paths:string[])=>{if(!paths.length||!e.getRootElement()||!e.isEditable())return;e.update(()=>{const target=selection&&$isRangeSelection(selection)&&$getNodeByKey(selection.anchor.key)?.isAttached()?selection:$getRoot().selectEnd();target.insertNodes(paths.flatMap(path=>[new FileReference(path.replaceAll("\\","/")),$createTextNode(" ")]));});};
+      event.preventDefault();const selection=lastSelection.current?.clone()??null;
       void (async()=>{
-        if(paths.length){insert(paths);return;}
+        if(paths.length){insert(paths,selection);return;}
         const h=handlers.current;
-        if(h.workspaceId){const result=await api<{paths:string[]}>(`/files/${h.workspaceId}/attach`,{clipboard:true,names:files.map(file=>file.name)}).catch(error=>{if(files.length)return {paths:[]};throw error;});if(result.paths.length){insert(result.paths);return;}}
-        if(files.length)insert(await h.onFiles(files));
+        if(h.workspaceId){const result=await api<{paths:string[]}>(`/files/${h.workspaceId}/attach`,{clipboard:true,names:files.map(file=>file.name)}).catch(error=>{if(files.length)return {paths:[]};throw error;});if(result.paths.length){insert(result.paths,selection);return;}}
+        if(files.length)insert(await h.onFiles(files),selection);
       })().catch(error=>handlers.current.onError(error));return true;
     },COMMAND_PRIORITY_HIGH);
     const enter=e.registerCommand(KEY_ENTER_COMMAND,event=>{
@@ -165,7 +210,8 @@ export function Editor({value,onChange,onSend,onFiles,onError,commands,workspace
       if(p.open&&!event.shiftKey){
         const match=p.matches[p.selected];
         if(!p.loading&&!p.error&&match){p.choose(match.value);return true;}
-        if(!p.slash)return true;
+        if(!p.slash&&p.loading)return true;
+        p.close();
       }
       if(event.shiftKey||(localStorage.getItem("pi-desk.enter")==="ctrl-enter"&&!event.ctrlKey&&!event.metaKey)){e.update(()=>{const selection=$getSelection();if($isRangeSelection(selection))selection.insertLineBreak();});}else send.current();return true;
     },COMMAND_PRIORITY_HIGH);
@@ -176,26 +222,30 @@ export function Editor({value,onChange,onSend,onFiles,onError,commands,workspace
       if(!["ArrowDown","ArrowUp"].includes(event.key))return false;
       event.preventDefault();setSelected(index=>p.matches.length?(index+(event.key==="ArrowDown"?1:-1)+p.matches.length)%p.matches.length:0);return true;
     },COMMAND_PRIORITY_HIGH);
-    return()=>{plain();history();decorated();format();update();paste();enter();keys();composition.dispose();e.setRootElement(null);};
+    return()=>{insertFiles.current=null;plain();history();decorated();format();update();paste();enter();keys();composition.dispose();e.setRootElement(null);};
   },[]);
   useEffect(()=>{const e=editor.current!;e.setEditable(!disabled);setDecorators({...e.getDecorators()});},[disabled]);
   useEffect(()=>{
     const e=editor.current!;
-    const same=e.getEditorState().read(()=>$getRoot().getTextContent()===value);
+    const same=e.getEditorState().read(()=>$getRoot().getTextContent()===value && (!files || JSON.stringify(files)===JSON.stringify($draftFiles())));
     if(same){
       // Session resources can arrive after the saved draft.
       if(document.activeElement!==root.current && e.getEditorState().read(()=>$isTextNode($getRoot().getFirstDescendant()) && Boolean(leadingCommand(value,commands)))) {
-        e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands));},{tag:"external"});
+        e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands,files));},{tag:"external"});
       }
       return;
     }
-    e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands));},{tag:"external",onUpdate:()=>e.dispatchCommand(CLEAR_HISTORY_COMMAND,undefined)});
+    e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands,files));},{tag:"external",onUpdate:()=>e.dispatchCommand(CLEAR_HISTORY_COMMAND,undefined)});
     setMention(undefined);
-  },[value,commands]);
+  },[value,commands,files]);
   useEffect(()=>{
     if(requested.current===fileRequest)return;requested.current=fileRequest;
     if(!fileRequest||!workspaceId||disabled)return;
-    const frame=requestAnimationFrame(()=>editor.current!.focus(()=>editor.current!.update(()=>{const r=$getRoot();r.selectEnd().insertText((r.getTextContent()&&!/\s$/.test(r.getTextContent())?" ":"")+"@");})));return()=>cancelAnimationFrame(frame);
+    const saved=lastSelection.current?.clone()??null;
+    const frame=requestAnimationFrame(()=>editor.current!.focus(()=>editor.current!.update(()=>{
+      const target=targetSelection(saved),node=target.anchor.getNode(),prefix=$isTextNode(node)?node.getTextContent().slice(0,target.anchor.offset):"";
+      target.insertText((prefix&&!/\s$/.test(prefix)?" ":"")+"@");
+    })));return()=>cancelAnimationFrame(frame);
   },[fileRequest]);
   const searchFiles = open && !slash;
   useEffect(()=>{setSelected(0);},[mention?.trigger,mention?.query]);

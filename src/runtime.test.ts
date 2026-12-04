@@ -54,6 +54,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     await new Promise(resolve => setTimeout(resolve, user.includes("slow") ? 700 : 200));
     if (!res.destroyed) {
       if (tool) { send({ tool_calls: [{ index: 0, id: "call-" + Math.random(), type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.args) } }] }); send({}, "tool_calls"); }
+      else if (user === "truncated chain step") { send({content:"未完成的前半段"}); send({},"length"); }
       else if (user === "nested-leaf") { send({ content: longChildReply }); send({}, "stop"); }
       else { if (user === "hello") { send({ reasoning_content: "Inspect the fixture before replying" }); await new Promise(resolve => setTimeout(resolve, 250)); } send({ content: "SDK " }); await new Promise(resolve => setTimeout(resolve, 20)); send({ content: "verified" }); send({}, "stop"); }
       res.write(`data: ${JSON.stringify({ id: "mock", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } })}\n\ndata: [DONE]\n\n`); res.end();
@@ -269,6 +270,64 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   assert.equal(new Store().state.preferences.pluginOverrides?.["builtin:browser"],false);
   await runtime.changePlugin(cwd,{id:"builtin:browser",enabled:true});for(const id of [pluginSession.id,pluginChild.id,browserDisabled.id])assert.ok((await runtime.get(id)).session.getAllTools().some(t=>t.name==="desk_browser"));
   for(const record of [disabledChild,runtime.create("project","minimal")])assert.ok(!(await runtime.get(record.id)).session.getAllTools().some(t=>t.name==="desk_browser"));
+  await t.test("editable modes filter resources and respect global disables", async () => {
+    const omittedMarker = join(temp,"mode-mcp-omitted");
+    const projectMcp = join(cwd,".pi","mcp.json");
+    await writeFile(projectMcp,JSON.stringify({mcpServers:{omitted:{command:process.execPath,args:["-e",
+      "require('node:fs').writeFileSync("+JSON.stringify(omittedMarker)+",'started')"],exposure:"direct"}}}));
+    const minimalResources = {skills:["fixture"],plugins:["builtin:question"],mcp:["probe"]};
+    await runtime.saveMode("minimal",minimalResources);
+    const editedMinimal = runtime.create("project","minimal");
+    try {
+      await runtime.prompt(editedMinimal.id,"editable minimal resources");
+      const edited = await runtime.snapshot(editedMinimal.id);
+      assert.deepEqual(edited.resources.skills.map(skill=>skill.name),["fixture"]);
+      assert.ok(["read","bash","edit","write","request_user_input"].every(name=>edited.tools.includes(name)));
+      assert.ok(edited.tools.some(name=>name.includes("probe")&&name.endsWith("echo")));
+      assert.ok(!edited.tools.includes("desk_browser"));
+      await assert.rejects(access(omittedMarker));
+    } finally { await unlink(projectMcp); }
+
+    const config = {name:"文档整理",skills:["fixture"],plugins:["builtin:subagent","builtin:question",togglePath],mcp:[]};
+    const custom = await runtime.saveMode(undefined,config);
+    const session = runtime.create("project",custom.id);
+    assert.deepEqual((await runtime.snapshot(session.id)).resources.skills.map(skill=>skill.name),["fixture"]);
+    const [child] = await delegate(runtime,session,{task:"inherit custom mode",access:"read"});
+    assert.equal(runtime.store.record(child.id).mode,custom.id);
+    await runtime.changePlugin(cwd,{id:togglePath,enabled:true});
+    assert.ok((await runtime.get(session.id)).session.getAllTools().some(tool=>tool.name==="toggle_probe"));
+    assert.ok(!(await runtime.get(editedMinimal.id)).session.getAllTools().some(tool=>tool.name==="toggle_probe"));
+    await runtime.changePlugin(cwd,{id:togglePath,enabled:false});
+    assert.ok(!(await runtime.get(session.id)).session.getAllTools().some(tool=>tool.name==="toggle_probe"));
+    await runtime.changePlugin(cwd,{id:"builtin:question",enabled:false});
+    for(const id of [session.id,editedMinimal.id,pluginSession.id]){
+      assert.ok(!(await runtime.get(id)).session.getAllTools().some(tool=>tool.name==="request_user_input"));
+    }
+    assert.deepEqual(new Store().state.preferences.modes?.find(mode=>mode.id===custom.id)?.plugins,config.plugins);
+    await runtime.changePlugin(cwd,{id:"builtin:question",enabled:true});
+    assert.ok((await runtime.get(session.id)).session.getAllTools().some(tool=>tool.name==="request_user_input"));
+    await runtime.changePlugin(cwd,{id:"builtin:mcp",enabled:false});
+    assert.ok(!(await runtime.snapshot(editedMinimal.id)).tools.some(name=>name.includes("probe")));
+    await runtime.changePlugin(cwd,{id:"builtin:mcp",enabled:true});
+    const before = await runtime.get(session.id);
+    const run = runtime.prompt(session.id,"slow settings reload");
+    await new Promise<void>((resolve,reject)=>{
+      const deadline=Date.now()+3000;
+      const timer=setInterval(()=>{
+        if(session.status==="running"){clearInterval(timer);resolve();}
+        else if(Date.now()>deadline){clearInterval(timer);reject(Error("mode test prompt did not start"));}
+      },10);
+    });
+    await runtime.saveMode(custom.id,{...config,skills:[],plugins:[]});
+    assert.equal(await runtime.get(session.id),before);
+    await run;
+    assert.deepEqual((await runtime.snapshot(session.id)).resources.skills,[]);
+    assert.ok(!(await runtime.get(session.id)).session.getAllTools().some(tool=>tool.name==="subagent"));
+    await runtime.saveMode("minimal",{skills:[],plugins:[],mcp:[]});
+    assert.deepEqual((await runtime.snapshot(editedMinimal.id)).tools,["read","bash","edit","write"]);
+    await assert.rejects(runtime.saveMode(undefined,{...config,name:"默认模式"}),/已存在/);
+    await assert.rejects(runtime.saveMode(custom.id,{...config,plugins:[null]}),/资源选择无效/);
+  });
   const roleParent=runtime.create("project","standard");
   const settingsRole={id:"审阅",name:"审阅",prompt:"Selected child preamble fixture"};
   const defaultOverride={id:"default",name:"默认角色",prompt:"Edited default child preamble fixture"};
@@ -304,6 +363,11 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   assert.equal(runtime.store.record(inherited.id).roleId, "default");
   assert.deepEqual(await listRoles(),seededRoles);
   assert.ok((await runtime.snapshot(selectedChild.id)).systemPrompt.startsWith(defaultOverride.prompt));
+  const childLive=await runtime.get(defaultChild.id);
+  const failedCompaction={type:"compaction_end" as const,reason:"overflow" as const,result:undefined,aborted:false,willRetry:false,errorMessage:"fixture summary stream failed"};
+  childLive.session["_emit"](failedCompaction);
+  childLive.session["_emit"]({type:"agent_settled",aborted:false} as any);
+  assert.equal(defaultChild.status,"error");assert.equal(defaultChild.error,failedCompaction.errorMessage);
   const childCount=runtime.store.state.sessions.length;
   const invalidTask = { task: "invalid arguments", unknownOption: true };
   await assert.rejects(delegate(runtime,roleParent,invalidTask), /不支持的参数/);
@@ -440,6 +504,10 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   resent=await resend(lastUser.entryId!,"second revised fixture");
   assert.equal(resent.messages.filter(m=>m.role==="user").length,2);assert.ok(!resent.messages.some(m=>m.entryId===oldReply.entryId||m.entryId===lastUser.entryId||m.entryId===firstReply.entryId));
   assert.ok(resendManager.getEntry(oldReply.entryId!));assert.match(seenContexts.at(-1)!,/earlier edit survives resend/);assert.ok(!seenContexts.at(-1)!.includes("second original fixture"));
+  await runtime.mutateMessage(resendRecord.id,firstResent.entryId!,"exclude");
+  resent=await resend(resent.messages.findLast(m=>m.role==="user")!.entryId!,"resend after manual exclusion");
+  assert.equal(resent.messages.find(m=>m.entryId===firstResent.entryId)?.manuallyExcluded,true);
+  assert.ok(!seenContexts.at(-1)!.includes("earlier edit survives resend"));
   assert.deepEqual((await runtime.reload(resendRecord.id)).messages,resent.messages,"the replacement branch survives reload");
   const excludedLast=resent.messages.findLast(m=>m.role==="user")!;await runtime.mutateMessage(resendRecord.id,excludedLast.entryId!,"exclude");
   await assert.rejects(runtime.mutateMessage(resendRecord.id,excludedLast.entryId!,"resend","excluded"),/已排除/);
@@ -452,7 +520,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   await runtime.prompt(minimal.id,"continue after edit"); assert.match(seenContexts.at(-1)!,/Edited reply fixture/);
   const excludedReply=await runtime.mutateMessage(minimal.id,reply.entryId!,"exclude");
   const excluded=excludedReply.messages.find(m=>m.entryId===reply.entryId)!;
-  assert.equal(excluded.contextExcluded,true); assert.match(JSON.stringify(excluded.content),/Edited reply fixture/);
+  assert.equal(excluded.contextExcluded,true); assert.equal(excluded.manuallyExcluded,true); assert.match(JSON.stringify(excluded.content),/Edited reply fixture/);
   await assert.rejects(runtime.mutateMessage(minimal.id,reply.entryId!,"edit","cannot restore implicitly"),/已排除/);
   await runtime.reload(minimal.id);
   assert.equal((await runtime.snapshot(minimal.id)).messages.find(m=>m.entryId===reply.entryId)?.contextExcluded,true);
@@ -634,6 +702,13 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   assert.equal((results as unknown[]).length, 10); assert.ok(peak > 4, `observed ${peak} concurrent model requests`);
   assert.equal(runtime.store.state.sessions.filter(r => r.parentId === parent.id).length, 10);
   const aggregate = (await runtime.snapshot(parent.id)).aggregate; assert.equal(aggregate.sessions, 11); assert.equal(aggregate.modelRequests, 10); assert.equal(aggregate.tokens.output, 20);
+  await t.test("a token-limited child keeps its partial answer and stops the chain",async()=>{
+    const result=await delegate(runtime,parent,{mode:"chain",tasks:[{task:"truncated chain step",access:"read"},{task:"never consume truncated output",access:"read"}]});
+    assert.deepEqual(result.map(step=>step.status),["truncated","skipped"]);
+    assert.match(result[0].result,/未完成/);
+    assert.equal(runtime.store.record(result[0].id).outcome,"truncated");
+    assert.ok(!seenUsers.some(prompt=>prompt.includes("never consume truncated output")));
+  });
   const chain=await delegate(runtime,parent,{mode:"chain",tasks:[{task:"chain first",access:"read"},{task:"chain second",access:"read"}]}); assert.equal(chain.length,2); assert.ok(seenUsers.some(user=>user.startsWith("chain second")&&user.includes("SDK verified")));
   const cancelParent=runtime.create("project","standard");const cancelRun=runtime.prompt(cancelParent.id,"nested-slow-parent");
   for(let i=0;i<40;i++){if(runtime.store.state.sessions.filter(r=>r.parentId===cancelParent.id&&r.status==="running").length===2)break;await new Promise(resolve=>setTimeout(resolve,30));}

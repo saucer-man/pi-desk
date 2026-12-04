@@ -3,9 +3,9 @@ import type { BrowserCapture, State, SessionSnapshot, SessionConfiguration, Serv
 
 export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal): Promise<T> {
   const res = await fetch("/api" + path, { method, signal, headers: data === undefined ? undefined : { "Content-Type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
-  const body = await res.json(); if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`); return body;
+  const body = await res.json(); if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`),{status:res.status}); return body;
 }
-export interface Catalog { defaultProvider?: string; defaultModel?: string; models: ModelInfo[]; allModels?: ModelInfo[]; selection?:Record<string,string[]>; providers: { id: string; name: string; configured: boolean; oauth: boolean; apiKey: boolean; builtinApiKey?: boolean; authType?:"api_key"|"oauth" }[]; warning?: string; agentDir: string }
+export interface Catalog { globalDefault?:string; defaultProvider?: string; defaultModel?: string; models: ModelInfo[]; allModels?: ModelInfo[]; selection?:Record<string,string[]>; providers: { id: string; name: string; configured: boolean; oauth: boolean; apiKey: boolean; builtinApiKey?: boolean; builtinKeyStored?:boolean; authType?:"api_key"|"oauth" }[]; warning?: string; agentDir: string }
 export const CODE_THEMES = [["github-light","GitHub Light"],["github-dark","GitHub Dark"],["vitesse-light","Vitesse Light"],["vitesse-dark","Vitesse Dark"],["minimal-light","Minimal Light"],["minimal-dark","Minimal Dark"],["github-hc-light","GitHub HC Light"],["github-hc-dark","GitHub HC Dark"],["catppuccin-latte","Catppuccin Latte"],["catppuccin-mocha","Catppuccin Mocha"]] as const;
 interface CodePreferences { lightTheme: string; darkTheme: string; lineNumbers: boolean; wrap: boolean; fontSize: number }
 function readCodePreferences(): CodePreferences {
@@ -29,6 +29,7 @@ interface AppState {
   snapshot?: SessionSnapshot; history?: ChatMessage[]; loading: boolean; error: string; catalog?: Catalog; traces: Record<string, TraceEntry[]>;
   modelsLoading:boolean; modelsError:string; configuration?:SessionConfiguration & {sessionId:string};
   subagentId:string; subagentSnapshot?:SessionSnapshot;
+  agentTab?:string; followBrowser?:boolean;
   browserRequest?: { id?:string; url?:string; fresh?:boolean; version:number };
   browserCapture?: BrowserCapture & { sessionId: string; workspaceId: string };
   requests: UiRequest[]; subagentProgress: Record<string, string | undefined>; auth?: OAuthState;
@@ -43,8 +44,17 @@ let selection: { id: string; controller: AbortController } | undefined;
 let modelsController: AbortController | undefined;
 const notify = () => { clearTimeout(pending); pending = undefined; for (const listener of listeners) listener(); };
 const set = (update: Update, streaming=false, mode?: HistoryMode) => {
+  const previous = state;
   const previousId = state.subagentId || state.activeId;
   state = { ...state, ...(typeof update === "function" ? update(state) : update) };
+  if (previous.workspaceId !== state.workspaceId || previous.activeId !== state.activeId) {
+    modelsController?.abort();
+    modelsController = undefined;
+    state.browserRequest = undefined;state.agentTab=undefined;state.followBrowser=undefined;
+    state.catalog = undefined;
+    state.modelsError = "";
+    state.modelsLoading = true;
+  }
   if (!state.activeId && state.subagentId) { state.subagentId = ""; state.subagentSnapshot = undefined; }
   const id = state.subagentId || state.activeId;
   if (mode || id !== previousId) updateSessionUrl(id, mode ?? "push");
@@ -181,7 +191,16 @@ let state: AppState = ({
       if (trace.type === "run_start" && id === get().activeId && get().snapshot) set(s => ({ snapshot: { ...s.snapshot!, metrics: { startedAt: trace.at } } }));
     }
     if (event.type === "notice") { const notice = event.data as { message: string }; set({ error: notice.message }); }
-    if (event.type === "browser" && (event.sessionId === get().activeId || get().state?.sessions.some(r=>r.id===event.sessionId&&r.parentId===get().activeId))) set(s=>({browserRequest:{id:(event.data as {id?:string}|undefined)?.id,version:(s.browserRequest?.version||0)+1}}));
+    if (event.type === "browser" && event.sessionId) {
+      const {state,activeId}=get(), id=(event.data as {id?:string})?.id;
+      let owner=event.sessionId;
+      while(owner!==activeId){
+        const parent=state?.sessions.find(r=>r.id===owner)?.parentId;
+        if(!parent)break;
+        owner=parent;
+      }
+      if(id && owner===activeId && id!==get().agentTab)set(s=>({agentTab:id,...(s.followBrowser===false?{}:{browserRequest:{id,version:(s.browserRequest?.version||0)+1}})}));
+    }
     if (event.type === "activity") {
       const { requestIds, subagentProgress } = event.data as { requestIds: string[]; subagentProgress: AppState["subagentProgress"] };
       set(s => ({ requests: s.requests.filter(request => requestIds.includes(request.id)), subagentProgress }));
@@ -194,7 +213,7 @@ let state: AppState = ({
       set({ subagentProgress: progress });
     }
     if (event.type === "ui_done") set(s => ({ requests: s.requests.filter(r => r.id !== (event.data as { id: string }).id) }));
-    if (event.type === "models") set({ catalog: event.data as Catalog });
+    if (event.type === "models") void get().loadModels().catch(()=>{});
     if (event.type === "widget" && event.sessionId === get().activeId && get().snapshot) { const widget = event.data as { key: string; lines: string[] }; set(s => ({ snapshot: { ...s.snapshot!, widgets: { ...s.snapshot!.widgets, [widget.key]: widget.lines } } })); }
     if (event.type === "auth") { const auth=event.data as OAuthState; set({auth:auth.status==="cancelled"?undefined:auth}); }
   },
@@ -229,11 +248,20 @@ export function connect() {
     subscription = query; events?.close();
     const source = events = new EventSource("/api/events?" + query);
     let reconnecting=false;
-    source.onopen = () => { if (events !== source) return; set({ connected: true }); const { state, activeId, loading } = get(); if (reconnecting&&state?.sessions.some(r => r.id === activeId)&&!loading) void get().refresh().catch(get().fail);reconnecting=false; };
+    source.onopen = () => {
+      if (events !== source) return;
+      set({connected:true});
+      if (reconnecting) {
+        const {state,activeId,loading}=get();
+        void get().loadModels().catch(()=>{});
+        if(state?.sessions.some(r=>r.id===activeId)&&!loading)void get().refresh().catch(get().fail);
+        reconnecting=false;
+      }
+    };
     source.onmessage = message => { if (events !== source) return; try { get().receive(JSON.parse(message.data)); } catch (error) { get().fail(error); } };
     source.onerror = () => { if (events === source) {reconnecting=true;set({ connected: false });} };
   };
   if (typeof window !== "undefined") window.addEventListener("popstate", navigate);
   listeners.add(open); open();
-  void get().loadModels().catch(()=>{}); return () => { if (typeof window !== "undefined") window.removeEventListener("popstate", navigate); listeners.delete(open); events?.close(); events = undefined; };
+  return () => { if (typeof window !== "undefined") window.removeEventListener("popstate", navigate); listeners.delete(open); events?.close(); events = undefined; };
 }

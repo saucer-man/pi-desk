@@ -140,7 +140,11 @@ test("web subscriptions: switching sessions, opening children, reconnecting and 
     disconnect();assert.equal(sources[2].closed,true);useApp.setState({activeId:"after cleanup"});assert.equal(sources.length,3);
     useApp.setState({browserRequest:undefined});useApp.getState().receive({type:"browser",sessionId:"after cleanup",data:{id:"managed-tab"}});assert.deepEqual(useApp.getState().browserRequest,{id:"managed-tab",version:1});
     useApp.getState().receive({type:"browser",sessionId:"background",data:{id:"other-tab"}});assert.equal(useApp.getState().browserRequest?.id,"managed-tab");
-    useApp.getState().receive({type:"browser",sessionId:"after cleanup",data:{id:"managed-tab"}});assert.equal(useApp.getState().browserRequest?.version,2);
+    useApp.getState().receive({type:"browser",sessionId:"after cleanup",data:{id:"managed-tab"}});assert.equal(useApp.getState().browserRequest?.version,1,"a repeated read keeps the current panel");
+    useApp.setState({state:{...original.state,sessions:[{id:"child",parentId:"after cleanup"},{id:"nested",parentId:"child"}]} as any});
+    useApp.getState().receive({type:"browser",sessionId:"nested",data:{id:"nested-tab"}});
+    assert.equal(useApp.getState().browserRequest?.id,"nested-tab");
+    useApp.setState({activeId:"background"});assert.equal(useApp.getState().browserRequest,undefined);
   }finally{
     disconnect();useApp.setState(original);
     for(const key of Object.keys(saved)){if(saved[key])Object.defineProperty(globalThis,key,saved[key]!);else Reflect.deleteProperty(globalThis,key);}
@@ -365,14 +369,34 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
 test("production HTTP: local origin boundary, default-enabled workspace, SSE reconnect, background task, PTY", { timeout: 120000 }, async t => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "pi-desk-web-"))); const cwd = join(temp, "project & space 'quoted'"); const agent = join(temp, "agent");
   await mkdir(cwd); await mkdir(agent); await mkdir(join(temp,"older")); await writeFile(join(cwd, "hello.txt"), "workspace preview"); await writeFile(join(temp, "outside.txt"), "outside-workspace");
+  const fableRequests:any[]=[];
   const proxyHits:string[][]=[[],[]],proxyAuth:string[]=[],proxyPorts=new Map<number,number>();
-  const mock = createServer(async (req, res) => { if(req.method==="GET"&&req.url==="/redirect"){res.writeHead(302,{Location:"/sidebar"}).end();return;}if(req.method==="GET"&&req.url==="/sidebar"){res.writeHead(200,{"Content-Type":"text/html"});res.end("<title>Sidebar fixture</title><h1>Embedded link fixture</h1><button id='pick-target' style='position:fixed;left:50%;top:50%;transform:translate(-50%,-50%)' onclick=\"document.title='Unexpected click'\">Pick me</button>");return;}if(req.method==="GET"&&req.url==="/v1/models"){const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url);res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({data:[{id:"discovered-one"},{id:"discovered-two",contextWindow:64000,maxTokens:1000}]}));return;} let body="";for await (const chunk of req)body+=chunk; res.writeHead(200, { "Content-Type": "text/event-stream" }); await new Promise(resolve => setTimeout(resolve, body.includes("workspace live order fixture")?1500:250));
+  const mock = createServer(async (req, res) => { if(req.method==="GET"&&req.url==="/redirect"){res.writeHead(302,{Location:"/sidebar"}).end();return;}if(req.method==="GET"&&req.url==="/sidebar"){res.writeHead(200,{"Content-Type":"text/html"});res.end("<title>Sidebar fixture</title><h1>Embedded link fixture</h1><button id='pick-target' style='position:fixed;left:50%;top:50%;transform:translate(-50%,-50%)' onclick=\"document.title='Unexpected click'\">Pick me</button>");return;}if(req.method==="GET"&&req.url==="/fable/v1/models"){res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({data:[{id:"claude-fable-5-2"}]}));return;}if(req.method==="GET"&&req.url==="/v1/models"){const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url);res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({data:[{id:"discovered-one"},{id:"discovered-two",contextWindow:64000,maxTokens:1000}]}));return;} let body="";for await (const chunk of req)body+=chunk;
+    if(req.url?.split("?")[0]==="/fable/v1/messages") {
+      const payload = JSON.parse(body);
+      fableRequests.push(payload);
+      if(payload.thinking && (payload.thinking.type!=="adaptive" || !["low","medium","high","xhigh","max"].includes(payload.output_config?.effort))) {
+        res.writeHead(400,{"Content-Type":"application/json"}).end(JSON.stringify({type:"error",error:{type:"invalid_request_error",message:"claude-fable-5-2 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort"}}));
+        return;
+      }
+      const events = [
+        {type:"message_start",message:{id:"fable-fixture",model:payload.model,usage:{input_tokens:3,output_tokens:0}}},
+        {type:"content_block_start",index:0,content_block:{type:"text",text:""}},
+        {type:"content_block_delta",index:0,delta:{type:"text_delta",text:"Fable test passed"}},
+        {type:"content_block_stop",index:0},
+        {type:"message_delta",delta:{stop_reason:"end_turn"},usage:{output_tokens:2}},
+        {type:"message_stop"},
+      ];
+      res.writeHead(200,{"Content-Type":"text/event-stream"}).end(events.map(event=>`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" }); await new Promise(resolve => setTimeout(resolve, body.includes("workspace live order fixture")?1500:250));
     const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url!);
     if(req.url?.includes("streamGenerateContent")){res.end(`data: ${JSON.stringify({candidates:[{content:{role:"model",parts:[{text:"Google proxy verified"}]},finishReason:"STOP"}],usageMetadata:{promptTokenCount:10,candidatesTokenCount:3,totalTokenCount:13}})}\n\n`);return;}
     for (const chunk of [{ choices: [{ index: 0, delta: { role: "assistant", content: "HTTP SDK verified" }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } }]) res.write(`data: ${JSON.stringify({ id: "http", object: "chat.completion.chunk", created: 1, model: "mock", ...chunk })}\n\n`);
     res.end("data: [DONE]\n\n"); });
   mock.listen(0, "127.0.0.1"); await once(mock, "listening"); const modelPort = (mock.address() as { port: number }).port;
-  await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { mock: { api: "openai-completions", baseUrl: `http://127.0.0.1:${modelPort}/v1`, apiKey: "local-test", models: [{ id: "mock", contextWindow: 100000, maxTokens: 1000 }] } } }));
+  await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { mock: { api: "openai-completions", baseUrl: `http://127.0.0.1:${modelPort}/v1`, apiKey: "local-test", models: [{ id: "mock", contextWindow: 100000, maxTokens: 1000 }, {id:"removed-model"}] } } }));
   await writeFile(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "mock", defaultModel: "mock", retry: { enabled: false }, skills:[join(temp,"explicit-skill")], packages:["npm:@pi-desk/fixture-never-installed"] }));
   const skillFixtures=[
     [join(agent,"skills","pi-desk-shared"),"pi-desk-shared","User description"],
@@ -474,6 +498,9 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.equal(composer.text, "**Markdown** draft"); assert.equal(composer.images[0].data, draftImage.data);
   assert.ok(!("data" in (await request("/state")).data.sessions.find((r: any) => r.id === session.id).draftImages[0]));
   const missing = (await request("/sessions", { workspaceId: w.id, mode: "minimal", model: "mock/removed-model" })).data;
+  assert.ok(missing.id);
+  assert.equal((await request("/model-config",{operation:"delete_model",provider:"mock",model:"removed-model"})).status,200);
+  assert.equal((await request("/sessions",{workspaceId:w.id,mode:"minimal",model:"mock/removed-model"})).status,400);
   await request(`/sessions/${missing.id}`, { draft: "preserve this draft" }, "PATCH");
   assert.equal((await request(`/sessions/${missing.id}/prompt`, { text: "preserve this draft" })).status, 400);
   assert.equal((await request(`/sessions/${missing.id}`)).data.record.draft, "preserve this draft");
@@ -631,6 +658,64 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   const renamedPreferences=(await request("/state")).data.preferences;assert.deepEqual(renamedPreferences.modelSelection["import-renamed"],["discovered-one"]);assert.equal(renamedPreferences.modelSelection["import-fixture"],undefined);assert.equal(renamedPreferences.proxy.providers["import-renamed"],null);assert.equal(renamedPreferences.proxy.providers["import-fixture"],undefined);
   const beforeInvalidProvider=await readFile(join(agent,"models.json"),"utf8");assert.equal((await request("/model-config",{operation:"save_provider",provider:{...importProvider,id:"import-renamed",baseUrl:"file:///invalid"}})).status,400);assert.equal(await readFile(join(agent,"models.json"),"utf8"),beforeInvalidProvider);
   assert.equal((await request("/model-config",{operation:"delete_provider",provider:"import-renamed"})).status,200);
+  await t.test("Fable 5.2 import uses adaptive thinking for draft probes and sessions", async () => {
+    const provider={id:"fable-fixture",api:"anthropic-messages",baseUrl:`http://127.0.0.1:${modelPort}/fable`,apiKey:"fable-fixture-key"};
+    const loaded=await request("/models/discover",{provider});
+    assert.equal(loaded.status,200,JSON.stringify(loaded.data));
+    const model=loaded.data[0];
+    assert.equal(model.id,"claude-fable-5-2");
+    const draft=await request("/models/test",{provider:provider.id,model:model.id,draft:{provider,model:{...model,reasoning:true}}});
+    assert.equal(draft.status,200,JSON.stringify(draft.data));
+    assert.equal(draft.data.text,"Fable test passed");
+    assert.equal(fableRequests.at(-1).thinking.type,"adaptive");
+    assert.equal(fableRequests.at(-1).output_config.effort,"low");
+
+    const imported=await request("/model-config",{operation:"import",createProvider:true,provider,models:[model]});
+    assert.equal(imported.status,200,JSON.stringify(imported.data));
+    const importedModel=imported.data.catalog.models.find((m:any)=>m.provider===provider.id&&m.id===model.id);
+    assert.ok(importedModel.thinkingLevels.includes("xhigh"));
+    assert.ok(!importedModel.thinkingLevels.includes("off"));
+    const modelsPath=join(agent,"models.json"),document=JSON.parse(await readFile(modelsPath,"utf8"));
+    const saved=document.providers[provider.id].models[0];
+    assert.equal(saved.compat.forceAdaptiveThinking,true);
+    assert.equal(saved.thinkingLevelMap.off,null);
+
+    const created=await request("/sessions",{workspaceId:w.id,mode:"minimal",model:`${provider.id}/${model.id}`,thinking:"xhigh"});
+    assert.equal(created.status,200,JSON.stringify(created.data));
+    assert.equal((await request(`/sessions/${created.data.id}/prompt`,{text:"Fable session test"})).status,202);
+    let snapshot:any;
+    for(let i=0;i<60;i++){
+      snapshot=(await request(`/sessions/${created.data.id}`)).data;
+      if(snapshot.record.status==="error"||snapshot.messages.some((message:any)=>message.role==="assistant"))break;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert.equal(snapshot.record.error,undefined);
+    assert.ok(snapshot.messages.some((message:any)=>message.role==="assistant"&&message.content.some((block:any)=>block.text==="Fable test passed")));
+    assert.equal(fableRequests.at(-1).thinking.type,"adaptive");
+    assert.equal(fableRequests.at(-1).output_config.effort,"xhigh");
+
+    delete saved.compat;
+    delete saved.thinkingLevelMap;
+    await writeFile(modelsPath,JSON.stringify(document));
+    assert.equal((await request("/models/test",{provider:provider.id,model:model.id})).status,200);
+    assert.equal(fableRequests.at(-1).thinking.type,"adaptive","previously imported models use adaptive thinking when probed again");
+    const legacyCatalog=(await request("/models")).data.models.find((m:any)=>m.provider===provider.id);
+    assert.ok(legacyCatalog.thinkingLevels.includes("max"),"the picker exposes Max for older Fable imports");
+    const legacySession=await request(`/sessions/${created.data.id}/reload`,{});
+    assert.equal(legacySession.status,200,JSON.stringify(legacySession.data));
+    assert.ok(legacySession.data.thinkingLevels.includes("max"));
+    assert.ok(!legacySession.data.thinkingLevels.includes("off"));
+    const selection=await request(`/sessions/${created.data.id}?configuration=1`,{thinking:"max"},"PATCH");
+    assert.equal(selection.status,200,JSON.stringify(selection.data));
+    assert.equal(selection.data.thinking,"max");
+    const nextReply=await request(`/sessions/${created.data.id}/prompt`,{text:"Use Max with old Fable settings"});
+    assert.equal(nextReply.status,202);
+    for(let i=0;i<60&&fableRequests.at(-1).output_config.effort!=="max";i++) {
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert.equal(fableRequests.at(-1).output_config.effort,"max");
+    assert.equal((await request("/model-config",{operation:"delete_provider",provider:provider.id})).status,200);
+  });
   // Model CRUD stays in Pi's native files, keeps secrets private, and defaults affect new sessions.
   const configUrl = "/model-config";
   const nativeModels = JSON.parse(await readFile(join(agent,"models.json"),"utf8")); nativeModels.customRoot = {preserve:true};
@@ -852,6 +937,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   routes.providers.mock.models.push({id:"proxy-other",contextWindow:100000,maxTokens:1000});
   routes.providers["google-fixture"]={api:"google-generative-ai",apiKey:"fixture",baseUrl:`http://127.0.0.1:${modelPort}`,models:[{id:"gemini-fixture",contextWindow:100000,maxTokens:1000}]};
   await writeFile(join(agent,"models.json"),JSON.stringify(routes));
+  assert.equal((await request("/models/selection",{provider:"mock",models:["mock","proxy-other"]})).status,200);
   const other=(await request("/sessions",{workspaceId:w.id,mode:"minimal",model:"mock/proxy-other"})).data;
   const google=(await request("/sessions",{workspaceId:w.id,mode:"minimal",model:"google-fixture/gemini-fixture"})).data;
   const runProxy=async(id:string)=>{

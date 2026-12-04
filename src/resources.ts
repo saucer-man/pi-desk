@@ -5,10 +5,12 @@ import { randomUUID, createHash } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { Compile } from "typebox/compile";
 import { DefaultPackageManager, SettingsManager, getPackageDir, loadSkills, createCodemodeExtension, createToolSearchExtension, createMcpExtension, type InlineExtension } from "@earendil-works/pi-coding-agent";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { agentDir, inside, safeError } from "./storage.ts";
 import type { McpServerConfig } from "@earendil-works/pi-coding-agent";
-import type { McpCatalog, McpDefinition, McpDebugResult, PluginSummary } from "./types.ts";
+import { modeIncludes } from "./types.ts";
+import type { McpCatalog, McpDefinition, McpDebugResult, PluginSummary, ResourceSelection } from "./types.ts";
 
 const MASK = "[已保存]";
 async function readJson(path: string) { try { return JSON.parse((await readFile(path, "utf8")).replace(/^\uFEFF/,"")); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}; throw error; } }
@@ -48,8 +50,10 @@ export async function skillCatalog(cwd: string, path?: string, disabledSkills: r
   const settings=SettingsManager.create(cwd,agentDir); settings.setProjectTrusted(true);
   const manager=new DefaultPackageManager({cwd,agentDir,settingsManager:settings});
   const resolved=await manager.resolve(async()=>"skip");
-  const {skills}=loadSkills({cwd,agentDir,skillPaths:resolved.skills.filter(s=>s.enabled).map(s=>s.path),includeDefaults:false});
-  if(path===undefined)return skills.map(s=>({name:s.name,description:s.description,path:s.filePath,enabled:!disabledSkills.includes(s.name)}));
+  const enabled = resolved.skills.filter(resource=>resource.enabled);
+  const {skills}=loadSkills({cwd,agentDir,skillPaths:enabled.map(resource=>resource.path),includeDefaults:false});
+  if(path===undefined)return skills.map(skill=>({name:skill.name, description:skill.description, path:skill.filePath,
+    enabled:!disabledSkills.includes(skill.name), scope:enabled.find(resource=>inside(resource.path,skill.filePath))?.metadata.scope ?? skill.sourceInfo.scope}));
   const skill=skills.find(s=>s.filePath===path); if(!skill)throw new Error("Skill 不存在或未启用，请重新打开列表");
   if((await stat(skill.filePath)).size>1024*1024)throw new Error("Skill 内容预览仅支持 1 MiB 以内的文件");
   return {path:skill.filePath,text:await readFile(skill.filePath,"utf8")};
@@ -69,7 +73,7 @@ export async function pluginCatalog(cwd:string,overrides:Record<string,boolean>=
     const id=pluginId(resource.path);if(legacyPlugins.has(id))continue;
     const embedded=embeddedPlugins.find(p=>p.id===id),type=embedded?.type||(resource.metadata.origin==="package"?"资源包插件":resource.metadata.scope==="project"?"项目插件":"用户插件");
     const name=basename(resource.path,extname(resource.path));
-    rows.set(id,{id,name:embedded?.name||(name==="index"&&resource.metadata.packageRoot?basename(resource.metadata.packageRoot):name),type,path:embedded?.path||resource.path,source:resource.metadata.source,description:embedded?.description||`${type} · ${resource.metadata.source==="auto"?"自动发现":resource.metadata.source}`,enabled:overrides[id]??resource.enabled});
+    rows.set(id,{id,name:embedded?.name||(name==="index"&&resource.metadata.packageRoot?basename(resource.metadata.packageRoot):name),type,path:embedded?.path||resource.path,source:resource.metadata.source,scope:resource.metadata.scope,description:embedded?.description||`${type} · ${resource.metadata.source==="auto"?"自动发现":resource.metadata.source}`,enabled:overrides[id]??resource.enabled});
   }
   rows.set("builtin:subagent",{id:"builtin:subagent",name:"subagent",type:"Pi Desk 内置工具",path:fileURLToPath(new URL(`./subagents${extname(fileURLToPath(import.meta.url))}`,import.meta.url)),source:"pi-desk",description:"按所选角色和模式委派子 Agent",enabled:overrides["builtin:subagent"]!==false});
   rows.set("builtin:browser",{id:"builtin:browser",name:"desk_browser",type:"Pi Desk 内置工具",path:fileURLToPath(new URL(`./browser${extname(fileURLToPath(import.meta.url))}`,import.meta.url)),source:"pi-desk",description:"在右侧面板查看和操作浏览器；默认允许控制",enabled:overrides["builtin:browser"]!==false});
@@ -111,6 +115,13 @@ async function resourceConfigPath(root: string,path: string) { try { if(!inside(
 // These helpers are shipped with the pinned SDK but are not re-exported by its package entry.
 const mcpConfig=import(pathToFileURL(join(getPackageDir(),"dist/extensions/mcp/config.js")).href) as Promise<typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/config.js")>;
 const mcpCore=import(pathToFileURL(join(getPackageDir(),"dist/core/mcp-servers.js")).href) as Promise<typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/mcp-servers.js")>;
+export async function modeMcpFactory(selection: ResourceSelection) {
+  const {loadMcpConfig} = await mcpConfig;
+  return createMcpExtension({loadConfig(ctx) {
+    const loaded = loadMcpConfig({agentDir, cwd:ctx.cwd, projectTrusted:ctx.isProjectTrusted()});
+    return {...loaded, servers:loaded.servers.filter(server => modeIncludes(selection, server.name))};
+  }});
+}
 const mcpWrites=new Map<string,Promise<unknown>>();
 function mcpName(value:unknown){if(typeof value!=="string"||value.length>256||! /^[a-zA-Z0-9_-]+$/.test(value))throw new Error("MCP 名称仅支持字母、数字、下划线和连字符，最多 256 字符");return value;}
 async function mcpPath(cwd:string,scope:unknown,create=false){if(scope!=="global"&&scope!=="project")throw new Error("无效 MCP 作用域");const base=scope==="global"?agentDir:join(cwd,".pi");let root:string;try{root=await realpath(base);}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;if(!create)return join(base,"mcp.json");root=await resourceRoot(cwd,scope==="global"?"user":"project");}if(scope==="project"&&!inside(await realpath(cwd),root))throw new Error("项目 .pi 目录指向工作区外部");const path=join(root,"mcp.json");await resourceConfigPath(root,path);return path;}
@@ -188,6 +199,14 @@ function validateModel(model:Record<string,any>) {
   if (model.maxTokens > model.contextWindow) throw new Error("最大输出不能超过上下文窗口");
   validateEndpoint(model.baseUrl);
 }
+// Custom Claude providers often list IDs without the thinking capabilities.
+export function withRequiredAdaptiveThinking<T extends {id:string; api?:string; compat?:object; thinkingLevelMap?:object}>(model:T, providerApi?:string):T {
+  if ((model.api ?? providerApi) !== "anthropic-messages") return model;
+  const builtin = getBuiltinModels("anthropic").find(candidate=>candidate.id===model.id);
+  if (builtin?.thinkingLevelMap?.off !== null || builtin.compat?.forceAdaptiveThinking !== true) return model;
+  return {...model, reasoning:true, compat:{...model.compat, forceAdaptiveThinking:true},
+    thinkingLevelMap:{...builtin.thinkingLevelMap, ...model.thinkingLevelMap, off:null}};
+}
 export function modelDraft(data:Record<string,any>,document=modelDocument()) {
   const input=configObject(data.provider,"提供商"),id=identifier(input.id,"提供商 ID"),original=document.providers[data.originalProvider?identifier(data.originalProvider,"原提供商 ID"):id];
   const {id:_id,models:_models,hasApiKey:_has,...fields}=input;
@@ -196,7 +215,7 @@ export function modelDraft(data:Record<string,any>,document=modelDocument()) {
   const definition=configObject(data.model||{id:"connection-test"},"模型");
   const model={name:definition.id,reasoning:false,input:["text"],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:128000,maxTokens:16384,...definition};validateModel(model);
   if(!modelSchema.Check({providers:{[id]:{...provider,models:[model]}}}))throw new Error("模型或提供商配置无效");
-  return {id,provider,model};
+  return {id,provider,model:withRequiredAdaptiveThinking(model,provider.api ?? (id==="anthropic"?"anthropic-messages":undefined))};
 }
 // Synchronous read/validate/rename keeps concurrent HTTP edits from losing each other's changes.
 // Restore both documents if the second rename fails; never overwrite a malformed source file.
@@ -234,7 +253,7 @@ export function mutateModelConfig(data: Record<string, any>, knownProviders: rea
     validateEndpoint(provider.baseUrl);
     if (!providerOnly) {
       const { compaction: _compaction, ...modelFields } = modelInput;
-      const model = protect(modelFields, models[index], false, false); model.id = modelId;
+      const model = withRequiredAdaptiveThinking({...protect(modelFields, models[index], false, false),id:modelId},provider.api ?? (id==="anthropic"?"anthropic-messages":undefined));
       if (model.cost === undefined && models[index]?.cost !== undefined) model.cost = models[index].cost;
       validateModel(model);
       if (!knownProviders.includes(id) || oldProvider && oldProvider !== id) {

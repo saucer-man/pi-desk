@@ -33,11 +33,14 @@ export class Scheduler {
     const previous=id?this.find(id):undefined;if (previous && this.pending.has(previous.id)) throw new Error("任务运行中，停止后再编辑");
     const value={...previous,...data} as unknown as ScheduledTask;
     for (const [key,max] of [["name",200],["prompt",1024*1024],["workspaceId",100],["model",500]] as const) if (typeof value[key]!=="string" || !value[key].trim() || value[key].length>max) throw new Error("任务名称、内容、工作区和模型不能为空或过长");
-    if (!["standard","minimal"].includes(value.mode) || typeof value.enabled!=="boolean" || !["once","daily","weekly"].includes(value.frequency)) throw new Error("任务模式或频率无效");
+    this.runtime.resolveMode(value.mode);
+    if (typeof value.enabled!=="boolean" || !["once","daily","weekly"].includes(value.frequency)) throw new Error("任务模式或频率无效");
     if (value.thinking!==undefined && !["off","minimal","low","medium","high","xhigh","max"].includes(value.thinking)) throw new Error("推理等级无效");
     const workspace=this.runtime.store.state.workspaces.find(w=>w.id===value.workspaceId&&!w.hidden);if(!workspace)throw new Error("工作区不存在或已移除");
-    const catalog=await this.runtime.models();
-    if (!catalog.models.some((m:{provider:string;id:string})=>`${m.provider}/${m.id}`===value.model)) throw new Error("请选择已认证的可用模型，不会自动替换模型");
+    const catalog=await this.runtime.models(undefined,false,workspace.id);
+    const model=catalog.models.find(m=>`${m.provider}/${m.id}`===value.model);
+    if (!model) throw new Error("请选择已认证的可用模型，不会自动替换模型");
+    if (!model.thinkingLevels.some(level=>level===(value.thinking??"off"))) throw new Error("当前模型不支持此思考强度");
     if (value.frequency==="once" && (!value.runAt || !Number.isFinite(Date.parse(value.runAt)))) throw new Error("单次任务需要有效日期时间");
     const next=nextRun(value);if(value.enabled&&!next)throw new Error("单次运行时间必须晚于当前时间");
     const now=new Date().toISOString();
@@ -65,7 +68,7 @@ export class Scheduler {
       await this.runtime.change(record.id,{model:task.model,thinking:task.thinking||"off"});await this.runtime.prompt(record.id,task.prompt);
       const snapshot=await this.runtime.snapshot(record.id);
       const error=snapshot.messages.at(-1)?.errorMessage;if(error)throw new Error(error);
-      task.lastStatus=snapshot.record.status==="paused"?"paused":snapshot.record.status==="error"?"error":"idle";task.lastError=snapshot.record.error;
+      task.lastStatus=snapshot.record.outcome==="truncated"?"truncated":snapshot.record.status==="paused"?"paused":snapshot.record.status==="error"?"error":"idle";task.lastError=snapshot.record.error;
     } catch(error) {const record=this.runtime.store.state.sessions.find(r=>r.id===task.lastSessionId);task.lastStatus=this.closing||record?.status==="paused"?"paused":"error";task.lastError=safeError(error);if(record&&record.status!=="paused"){record.status=task.lastStatus==="paused"?"paused":"error";record.error=task.lastError;record.unread=true;}}
     finally {task.updatedAt=new Date().toISOString();this.runtime.changed();}
   }

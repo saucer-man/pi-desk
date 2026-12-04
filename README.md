@@ -13,6 +13,19 @@ Pi Desk 是基于 **Node.js + Pi SDK + React** 的开源agent
 
 ## 运行
 
+### Windows x64 单文件版
+
+双击 `Pi-Desk-<版本>-windows-x64.exe`，在默认浏览器中使用。EXE 自带 Node.js。首次启动会在 `%LOCALAPPDATA%\Pi Desk\runtime` 缓存运行时、应用归档和许可证，后续启动复用这些文件。Git 工作区需要安装 Git。
+
+在 Windows x64 上用支持 `--vfs-load` 的 Node.js（已验证 26.14.0）和 Go 构建：
+
+```powershell
+npm ci
+npm run pack:win
+```
+
+生成的 EXE 位于 `build/npm/`，支持下方的端口和登录参数。
+
 ### 直接运行
 
 使用 **Node.js 26.x 的最新稳定版**和 **Git** 运行 GitHub Releases 中的预构建包。

@@ -31,6 +31,7 @@
   "scripts": {
     "dev": "node src/build-helper.ts && node --watch src/server.ts --dev",
     "build": "node src/build-helper.ts && npm run build --workspace frontend && tsc -p tsconfig.json",
+    "pack:win": "npm run build && node scripts/pack-windows.mjs",
     "start": "node dist/server.js",
     "prepack": "npm run build",
     "test": "npm run build && go test ./internal/remotehelper ./internal/remoteprotocol && node --test src/*.test.ts",

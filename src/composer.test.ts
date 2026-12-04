@@ -10,14 +10,14 @@ import {createServer} from "node:http";
 import {randomUUID} from "node:crypto";
 import {chromium} from "playwright-core";
 
-test("composer: project file search, references, file paste, reasoning sync and interactive questions",{timeout:120000},async t=>{
+test("composer: project file search, references, file paste, reasoning sync and interactive questions",{timeout:200000},async t=>{
   const executablePath=[process.env.PI_DESK_BROWSER_EXECUTABLE,"C:/Program Files/Google/Chrome/Application/chrome.exe","C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe","/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/usr/bin/chromium","/usr/bin/google-chrome"].find(path=>path&&existsSync(path));
   if(!executablePath){t.skip("Chrome / Edge / Chromium unavailable");return;}
   const temp=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-composer-"))),project=join(temp,"project"),agent=join(temp,"agent");
   await mkdir(join(project,"src"),{recursive:true});await mkdir(join(project,"docs"));await mkdir(agent);
   for(const path of ["src/app.tsx","docs/app.tsx","docs/设计 (草稿) [v1].md"])await writeFile(join(project,path),"fixture content");
   await writeFile(join(project,"AGENTS.md"),"Project instructions fixture");
-  const answers:string[]=[],requests:any[]=[];
+  const answers:string[]=[],requests:any[]=[],deepseekAuth:(string|undefined)[]=[];
   const goalObjective="核对发布准备\n确认构建结果";
   let releaseSwitch!:()=>void,startedSwitch!:()=>void;const switchGate=new Promise<void>(resolve=>releaseSwitch=resolve),switchStarted=new Promise<void>(resolve=>startedSwitch=resolve);t.after(()=>releaseSwitch());
   let releaseFork!:()=>void;const forkGate=new Promise<void>(resolve=>releaseFork=resolve);t.after(()=>releaseFork());
@@ -25,8 +25,14 @@ test("composer: project file search, references, file paste, reasoning sync and 
   let retryAttempts=0,releaseRetry!:()=>void;const retryGate=new Promise<void>(resolve=>releaseRetry=resolve);t.after(()=>releaseRetry());
   let releaseTodo!:()=>void;const todoGate=new Promise<void>(resolve=>releaseTodo=resolve);t.after(()=>releaseTodo());
   let releaseGoal!:()=>void;const goalGate=new Promise<void>(resolve=>releaseGoal=resolve);t.after(()=>releaseGoal());
+  const writerStarted=Promise.withResolvers<void>(),writerRelease=Promise.withResolvers<void>();
+  t.after(()=>writerRelease.resolve());
+  let releaseNavigation!:()=>void;
+  const navigationGate=new Promise<void>(resolve=>releaseNavigation=resolve);t.after(()=>releaseNavigation());
   const model=createServer(async(req,res)=>{
+    if(req.url==="/preview"){await navigationGate;res.writeHead(200,{"Content-Type":"text/html; charset=utf-8"}).end("<title>项目预览</title><h1>工作区预览</h1>");return;}
     if(req.url==="/mcp"&&req.method!=="POST"){res.writeHead(405).end();return;}
+    if(req.method!=="POST"){res.writeHead(404).end();return;}
     let body="";for await(const chunk of req)body+=chunk;const request=JSON.parse(body);
     if(req.url==="/mcp"){
       if(req.headers.authorization!=="Bearer timing-fixture-secret"){res.writeHead(401).end();return;}
@@ -36,11 +42,14 @@ test("composer: project file search, references, file paste, reasoning sync and 
       res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));return;
     }
     const last=request.messages.at(-1);requests.push(request);
+    if(request.model==="deepseek-flash")deepseekAuth.push(req.headers.authorization);
+    if(last.role==="user" && JSON.stringify(last).includes("hold first writer")){writerStarted.resolve();await writerRelease.promise;}
     const retry=last.role==="user"&&JSON.stringify(last).includes("live-retry-fixture");
     if(retry&&++retryAttempts===1){res.writeHead(503,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Service temporarily unavailable"}}));return;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("live-switch")){startedSwitch();await switchGate;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("question-delegate-child"))await childGate;
     const userPrompt=last.role==="user"?JSON.stringify(last):"";
+    const truncated=userPrompt.includes("检查发布说明，模拟输出截断");
     const goalId=userPrompt.includes("The user explicitly resumed the paused /goal.")
       ? /<goal_id>([^<]+)<\/goal_id>/.exec(userPrompt)?.[1] : undefined;
     const todoAdd=!goalId&&userPrompt.includes("核对发布准备");
@@ -53,15 +62,18 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await (retry?retryGate:forkGate);
     }
     const switching=last.role!=="tool"&&JSON.stringify(last).includes("live-switch");
-    const tool=goalId||todoAdd||todoToggle||switching||last.role!=="tool"&&JSON.stringify(last).includes("question-");
+    const browse=userPrompt.includes("browser-panel-fixture");
+    const selectTab=/选择原标签 ([\w-]+)/.exec(userPrompt)?.[1];
+    const browserRead=Boolean(selectTab)||userPrompt.includes("复核网页内容"),secondTab=userPrompt.includes("打开第二个标签");
+    const tool=secondTab||browserRead||browse||goalId||todoAdd||todoToggle||switching||last.role!=="tool"&&JSON.stringify(last).includes("question-");
     if(last.role==="tool")answers.push(last.content);
     const delegated=last.role!=="tool"&&JSON.stringify(last).includes("question-delegate");
     const args=switching?{path:"src/app.tsx"}:delegated?{tasks:[{task:JSON.stringify(last).includes("question-delegate-child")?"question-choice":"question-delegate-child",mode:"standard",access:"read"}]}:{question:"请选择实现方式",...(JSON.stringify(last).includes("question-choice")?{options:["最小修改","完整重写"]}:{})};
-    const call=goalId?{id:"goal-complete",name:"goal_complete",args:{goal_id:goalId,summary:"发布检查通过"}}
+    const call=browserRead?{id:"browser-read",name:"desk_browser",args:{action:"read",id:selectTab}}:browse||secondTab?{id:"browser-tab",name:"desk_browser",args:{action:secondTab?"open":"navigate",url:`http://127.0.0.1:${(model.address() as {port:number}).port}/preview`}}:goalId?{id:"goal-complete",name:"goal_complete",args:{goal_id:goalId,summary:"发布检查通过"}}
       :todoAdd?{id:"todo-add",name:"todo",args:{action:"add",text:"核对构建结果"}}
       :todoToggle?{id:"todo-toggle",name:"todo",args:{action:"toggle",id:1}}
       :{id:"ask",name:switching?"read":delegated?"subagent":"request_user_input",args};
-    for(const chunk of [{choices:[{index:0,delta:tool?{role:"assistant",tool_calls:[{index:0,id:call.id,type:"function",function:{name:call.name,arguments:JSON.stringify(call.args)}}]}:{role:"assistant",content:"回答已收到"},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:tool?"tool_calls":"stop"}]},{choices:[],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13}}])res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",...chunk})}\n\n`);
+    for(const chunk of [{choices:[{index:0,delta:tool?{role:"assistant",tool_calls:[{index:0,id:call.id,type:"function",function:{name:call.name,arguments:JSON.stringify(call.args)}}]}:{role:"assistant",content:truncated?"已核对发布说明的构建步骤。剩余条目尚待检查。":"回答已收到"},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:tool?"tool_calls":truncated?"length":"stop"}]},{choices:[],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13}}])res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",...chunk})}\n\n`);
     res.end("data: [DONE]\n\n");
   });model.listen(0,"127.0.0.1");await once(model,"listening");t.after(()=>{model.close();model.closeAllConnections();});
   await writeFile(join(agent,"models.json"),JSON.stringify({providers:{mock:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as {port:number}).port}/v1`,apiKey:"fixture",models:[{id:"mock",reasoning:true,contextWindow:100000,maxTokens:1000},{id:"plain",reasoning:false},{id:"limited",reasoning:true,thinkingLevelMap:{high:null,xhigh:"high"}}]}}}));
@@ -72,7 +84,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await mkdir(join(project,".pi","extensions"));
   await writeFile(join(project,".pi","skills","slash-skill","SKILL.md"),"---\nname: slash-skill\ndescription: Skill fixture\n---\nSkill body.");
   await writeFile(join(project,".pi","prompts","slash-template.md"),"Template fixture.");
-  await writeFile(join(project,".pi","extensions","slash-extension.ts"),`export default pi => { pi.registerCommand("slash-extension", { description: "Extension fixture", handler() {} }); pi.on("before_agent_start", (event, ctx) => { if (event.prompt === "question-delegate-child") ctx.ui.setWorkingMessage("正在检查子任务"); }); };`);
+  await writeFile(join(project,".pi","extensions","slash-extension.ts"),`export default pi => { pi.registerProvider("deepseek",{baseUrl:"http://127.0.0.1:${(model.address() as {port:number}).port}/v1"}); pi.registerCommand("slash-extension", { description: "Extension fixture", handler() {} }); pi.on("before_agent_start", (event, ctx) => { if (event.prompt === "question-delegate-child") ctx.ui.setWorkingMessage("正在检查子任务"); }); };`);
   const child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open"],{windowsHide:true,env:{...process.env,DEEPSEEK_API_KEY:"",PI_DESK_SESSION_TIMING:"1",PI_DESK_DIR:join(temp,"desk"),PI_CODING_AGENT_DIR:agent,PI_CODING_AGENT_SESSION_DIR:join(agent,"sessions")},stdio:["ignore","pipe","pipe"]});
   let stderr="";child.stderr.setEncoding("utf8").on("data",chunk=>stderr+=chunk);
   const timings=()=>stderr.split(/\r?\n/).filter(line=>line.startsWith("[session-timing] ")&&line.endsWith("}")).map(line=>JSON.parse(line.slice(17)));
@@ -80,6 +92,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   let stdout="";
   const launchUrl=await new Promise<string>((resolve,reject)=>{const timer=setTimeout(()=>reject(Error("production server startup timeout")),15000);child.once("error",reject);child.stdout.on("data",chunk=>{stdout+=String(chunk);const match=/http:\/\/127\.0\.0\.1:\d+\/\?secret=[\w-]{43}(?=\r?\n)/.exec(stdout);if(match){clearTimeout(timer);resolve(match[0]);}});child.once("exit",code=>{clearTimeout(timer);reject(Error(`production server exited: ${code}`));});});
   const url=new URL(launchUrl).origin;
+  const reviewDir=process.env.PI_DESK_REVIEW_DIR||temp;await mkdir(reviewDir,{recursive:true});
   const login=await fetch(launchUrl,{redirect:"manual"});
   assert.equal(login.status,303);
   const cookie=login.headers.get("set-cookie")!.split(";")[0];
@@ -101,8 +114,50 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const editor=page.getByRole("textbox",{name:"任务输入",exact:true}),options=page.getByRole("option"),picker=page.getByRole("listbox",{name:"项目文件搜索结果"});
   await editor.waitFor();
   let failCatalog=true;await page.route("**/api/models{,?*}",async route=>{if(failCatalog)await route.fulfill({status:503,json:{error:"catalog unavailable fixture"}});else await route.continue();});
-  await page.reload();await page.getByRole("button",{name:"选择模型",exact:true}).click();const failedThinking=page.getByRole("menuitem",{name:"推理等级",exact:true});await page.waitForFunction(()=>document.querySelector('[aria-label="推理等级"]')?.textContent?.includes("加载失败"));assert.equal(await failedThinking.isDisabled(),false);await failedThinking.click();
-  failCatalog=false;await page.getByRole("menuitem",{name:"重新加载模型",exact:true}).click();await page.unroute("**/api/models{,?*}");
+  await page.reload();
+  await page.getByRole("alert").filter({hasText:"catalog unavailable fixture"}).waitFor();
+  const draftSend=page.getByRole("button",{name:"发送任务",exact:true});
+  await editor.fill("保留草稿");assert.equal(await draftSend.isDisabled(),true);
+  await editor.press("Enter");assert.equal(await page.getByRole("dialog").count(),0);
+  failCatalog=false;await page.getByRole("button",{name:"重新加载模型",exact:true}).click();
+  await page.waitForFunction(()=>!document.querySelector<HTMLButtonElement>('[aria-label="发送任务"]')?.disabled);
+  assert.equal(await editor.innerText(),"保留草稿");await page.unroute("**/api/models{,?*}");
+
+  await page.locator('input[type="file"][multiple]').evaluate((input:HTMLInputElement)=>{
+    const selection=new DataTransfer(),data=new Uint8Array(9*1024*1024);
+    for(let i=0;i<3;i++)selection.items.add(new File([data],i+".png",{type:"image/png"}));
+    input.files=selection.files;input.dispatchEvent(new Event("change",{bubbles:true}));
+  });
+  await page.getByRole("alert").filter({hasText:"32 MiB"}).waitFor();
+  assert.equal(await page.getByRole("button",{name:/^移除 .*png$/}).count(),0);
+  assert.equal(await editor.innerText(),"保留草稿");await page.getByRole("button",{name:"关闭提示"}).click();
+
+  const alternate=join(temp,".alternate");
+  await mkdir(join(alternate,".pi"),{recursive:true});await writeFile(join(alternate,".pi","settings.json"),JSON.stringify({defaultProvider:"mock",defaultModel:"plain"}));
+  const addWorkspace=page.getByRole("button",{name:"添加工作区",exact:true});
+  const dialog=page.getByRole("dialog",{name:"添加工作区",exact:true});
+  await addWorkspace.click();const pathField=dialog.getByLabel("项目路径");
+  await pathField.fill(join(project,"docs"));await dialog.getByRole("button",{name:"浏览",exact:true}).click();
+  await dialog.getByText("此目录没有子目录，可直接添加为工作区。").waitFor();
+  await dialog.getByRole("button",{name:"取消",exact:true}).click();
+  await addWorkspace.click();await dialog.getByRole("button",{name:"上级目录"}).waitFor();assert.notEqual(await pathField.inputValue(),join(project,"docs"));
+  await pathField.fill(temp);await dialog.getByRole("button",{name:"浏览",exact:true}).click();
+  let releaseAlternate!:()=>void;
+  const alternateGate=new Promise<void>(resolve=>releaseAlternate=resolve);
+  await page.route("**/api/models?workspaceId=*",async route=>{await alternateGate;await route.continue().catch(()=>{});});
+  await dialog.getByRole("button",{name:"添加 .alternate 为工作区",exact:true}).click();await dialog.waitFor({state:"detached"});
+  assert.equal(await draftSend.isDisabled(),true);await editor.press("Enter");assert.equal((await request("/state")).sessions.length,0);
+  releaseAlternate();await page.waitForFunction(()=>document.querySelector('[aria-label="选择模型"]')?.textContent?.includes("plain"));await page.unroute("**/api/models?workspaceId=*");
+  await request("/models/selection",{provider:"mock",models:["mock","plain","limited"]});
+  await page.getByRole("button",{name:"定时任务",exact:true}).click();await page.getByRole("button",{name:"新建定时任务"}).click();
+  const schedule=page.getByRole("dialog",{name:"定时任务",exact:true}),taskModel=schedule.getByRole("combobox",{name:"任务模型"});
+  await taskModel.getByText("plain · mock",{exact:true}).waitFor();
+  await schedule.getByRole("combobox",{name:"任务工作区"}).click();await page.getByRole("option",{name:"project",exact:true}).click();
+  await taskModel.getByText("mock · mock",{exact:true}).waitFor();await schedule.getByRole("button",{name:"关闭",exact:true}).click();
+  assert.match(await page.getByRole("button",{name:"选择模型",exact:true}).innerText(),/plain/);
+  await addWorkspace.click();await pathField.fill(project);await pathField.press("Enter");await dialog.waitFor({state:"detached"});
+  await page.waitForFunction(()=>document.querySelector('[aria-label="选择模型"]')?.textContent?.includes("mock"));
+  await editor.fill("");
   const shutdownHook=join(project,".pi","extensions","shutdown.ts");await writeFile(shutdownHook,'export default function(pi){pi.on("session_shutdown",()=>new Promise(()=>{}));}');
   const emptyLoaded=page.waitForResponse(r=>r.request().method()==="GET"&&/\/api\/sessions\/[^/?]+$/.test(r.url())&&r.status()===200);
   await page.getByRole("button",{name:"新建任务",exact:true}).click();await emptyLoaded;await page.getByRole("button",{name:"更多操作：新会话",exact:true}).focus();await page.keyboard.press("Enter");
@@ -137,10 +192,40 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.keyboard.press("Escape");
   const roleSettings=await manageRoles();
   const settingsNav=roleSettings.getByRole("navigation",{name:"设置",exact:true});
-  await settingsNav.getByRole("button",{name:"agent设置",exact:true}).click();
-  await roleSettings.getByRole("heading",{name:"Agent 模式",exact:true}).waitFor();
+  await settingsNav.getByRole("button",{name:"Agent 设置",exact:true}).click();
+  await roleSettings.getByRole("combobox",{name:"发送消息按键",exact:true}).waitFor();
+  assert.equal(await roleSettings.getByRole("heading",{name:"Agent 模式",exact:true}).count(),0);
   assert.equal(await roleSettings.getByRole("heading",{name:/子 Agent/}).count(),0);
   assert.equal(await roleSettings.getByRole("button",{name:"新建角色",exact:true}).count(),0);
+  await settingsNav.getByRole("button",{name:"角色",exact:true}).click();
+  await settingsNav.getByRole("button",{name:"模式管理",exact:true}).click();
+  await roleSettings.getByRole("button",{name:/^默认模式/}).click();
+  const skillPolicy = roleSettings.getByRole("combobox",{name:"Skills加载范围"});
+  assert.match(await skillPolicy.innerText(),/全部可用/);
+  await roleSettings.getByRole("button",{name:"返回列表",exact:true}).click();
+  await roleSettings.getByRole("button",{name:/^极简模式/}).click();
+  assert.match(await skillPolicy.innerText(),/仅加载选中项/);
+  await roleSettings.getByRole("button",{name:"返回列表",exact:true}).click();
+  await roleSettings.getByRole("button",{name:"新建模式",exact:true}).click();
+  await roleSettings.getByRole("textbox",{name:"模式名称"}).fill("文档模式");
+  const modePlugin = roleSettings.getByRole("region",{name:"插件",exact:true}).getByRole("checkbox",{name:"request_user_input",exact:true});
+  await modePlugin.check();
+  await roleSettings.getByRole("button",{name:"保存模式",exact:true}).click();
+  const customMode = roleSettings.getByRole("button",{name:/^文档模式/});
+  await customMode.click();
+  await modePlugin.waitFor();
+  assert.equal(await modePlugin.isChecked(),true);
+  await roleSettings.getByRole("button",{name:"返回列表",exact:true}).click();
+  const modeConfig = (await request("/modes")).find((mode:any)=>mode.name==="文档模式");
+  assert.deepEqual(modeConfig.plugins,["builtin:question"]);
+  await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
+  await modePicker.click();
+  await page.getByRole("menuitemradio",{name:"文档模式",exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('button[aria-label="运行模式"]')?.textContent?.includes("文档模式"));
+  await modePicker.click();
+  await page.getByRole("menuitemradio",{name:"默认模式",exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('button[aria-label="运行模式"]')?.textContent?.includes("默认模式"));
+  await page.getByRole("button",{name:"设置",exact:true}).click();
   await settingsNav.getByRole("button",{name:"角色",exact:true}).click();
   const defaultRoleDetails=roleSettings.getByLabel("默认角色",{exact:true});
   await defaultRoleDetails.click();
@@ -262,6 +347,9 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const parent=await request(`/sessions/${session.id}`),reply=parent.messages.find((m:any)=>m.role==="assistant"),user=parent.messages.find((m:any)=>m.role==="user");
   await request(`/sessions/${session.id}/prompt`,{text:"live-fork"});
   const streamingReply=page.locator("article").filter({hasText:"fork-streaming-fixture"});await streamingReply.waitFor();
+  assert.equal(await streamingReply.locator("xpath=ancestor::details").count(),0,"streamed prose is already in the answer area");
+  await streamingReply.scrollIntoViewIfNeeded();
+  await page.screenshot({path:join(reviewDir,"streaming-answer.png")});
   assert.match(modelPrompt(requests.length-1),/Next-turn role fixture/);
   assert.equal(await streamingReply.getByRole("toolbar").count(),0,"unfinished replies have no fork action");
   assert.equal((await request(`/sessions/${session.id}`)).messages.at(-1).entryId,undefined);
@@ -313,15 +401,15 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await editor.evaluate((element,path)=>{const data=new DataTransfer();data.setData("text/plain",`"${path}"`);element.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:data}));},nativePath);
   await page.getByRole("button",{name:`预览文件：${nativePath}`,exact:true}).waitFor();
   await new Promise(resolve=>setTimeout(resolve,750));await page.reload();
-  assert.equal(await editor.getByRole("button",{name:`预览文件：${nativePath}`,exact:true}).innerText(),nativePath);
+  assert.equal(await editor.getByRole("button",{name:`预览文件：${nativePath}`,exact:true}).innerText(),nativePath.split("/").at(-1));
   await editor.click();await editor.press("ControlOrMeta+a");await editor.press("Backspace");
   await page.setViewportSize({width:375,height:812});
   const homePath="~/pentest/refer/ARTEX",longPath=`~/pentest/${"long-folder".repeat(15)}/ARTEX`;
   await editor.evaluate((element,text)=>{const data=new DataTransfer();data.setData("text/plain",text);element.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:data}));},`${homePath}\n${longPath}`);
-  assert.equal(await editor.getByRole("button",{name:`预览文件：${homePath}`,exact:true}).innerText(),homePath);
+  assert.equal(await editor.getByRole("button",{name:`预览文件：${homePath}`,exact:true}).innerText(),"ARTEX");
   const longLabel=editor.getByRole("button",{name:`预览文件：${longPath}`,exact:true}).locator("span");
-  assert.equal(await longLabel.textContent(),longPath);
-  assert.equal(await longLabel.evaluate(element=>{const range=document.createRange();range.selectNodeContents(element);return range.getClientRects().length>1&&element.scrollWidth<=element.clientWidth;}),true,"the whole path wraps inside a narrow composer");
+  assert.equal(await longLabel.textContent(),"ARTEX");
+  assert.equal(await longLabel.locator("..").getAttribute("title"),longPath,"the compact reference keeps its full path");
   await page.setViewportSize({width:1280,height:900});
   await editor.click();await editor.press("ControlOrMeta+a");await editor.press("Backspace");
   await editor.evaluate(element=>{const data=new DataTransfer();data.setData("text/plain","/todo");element.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:data}));});
@@ -350,7 +438,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const emptySearch=page.waitForResponse(response=>new URL(response.url()).searchParams.get("search")==="does-not-exist"&&response.ok());
   await page.keyboard.insertText("does-not-exist");assert.deepEqual((await (await emptySearch).json()).matches,[]);
   await picker.getByText("未找到匹配文件，试试文件名或路径。",{exact:true}).waitFor();
-  await editor.press("Enter");assert.equal(await picker.count(),1);await editor.press("Escape");assert.equal(await picker.count(),0);
+  await page.evaluate(()=>localStorage.setItem("pi-desk.enter","ctrl-enter"));await editor.press("Enter");assert.equal(await picker.count(),0,"no-match Enter follows the configured newline shortcut");await page.evaluate(()=>localStorage.removeItem("pi-desk.enter"));
   await editor.fill("test@example.com");await new Promise(resolve=>setTimeout(resolve,200));assert.equal(await picker.count(),0);
   await page.route("**/api/files/*?search=*",route=>route.fulfill({status:503,contentType:"application/json",body:'{"error":"fixture unavailable"}'}));
   await editor.fill("@failure");await page.getByRole("alert").filter({hasText:"无法搜索：fixture unavailable"}).waitFor();await editor.press("Escape");await page.unroute("**/api/files/*?search=*");
@@ -440,18 +528,23 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await request(`/plugins/${workspace.id}`,{id:"builtin:question",enabled:true});assert.ok((await request(`/sessions/${interactive.id}`)).tools.includes("request_user_input"));
   // Repeated retry failures collapse visually; their native entries and final action target survive.
   const {SessionManager}=await import("@earendil-works/pi-coding-agent"),retryHistory=SessionManager.create(project,join(agent,"sessions"));
-  const firstRetryUser=retryHistory.appendMessage({role:"user",content:"Repeated connection errors",timestamp:Date.now()});retryHistory.appendSessionInfo("Repeated connection errors");
-  const appendFailures=(count:number,errorMessage="Connection error.",excludeAll=false,content:any[]=[])=>{let id="";for(let i=0;i<count;i++){id=retryHistory.appendMessage({role:"assistant",api:"openai-completions",provider:"mock",model:"mock",stopReason:"error",usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},content,errorMessage,timestamp:Date.now()});if(excludeAll||i<count-1)retryHistory.appendContextEdit(id,null);}return id;};
+  let retryTime=Date.now()-1000;
+  const firstRetryUser=retryHistory.appendMessage({role:"user",content:"Repeated connection errors",timestamp:++retryTime});retryHistory.appendSessionInfo("Repeated connection errors");
+  const appendFailures=(count:number,errorMessage="Connection error.",excludeAll=false,content:any[]=[])=>{let id="";for(let i=0;i<count;i++){id=retryHistory.appendMessage({role:"assistant",api:"openai-completions",provider:"mock",model:"mock",stopReason:"error",usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},content,errorMessage,timestamp:++retryTime});if(excludeAll||i<count-1)retryHistory.appendContextEdit(id,null);}return id;};
   const lastFailure=appendFailures(4);
-  const nextRetryUser=retryHistory.appendMessage({role:"user",content:"Separate retry round",timestamp:Date.now()});retryHistory.appendContextEdit(nextRetryUser,null);const excludedFailure=appendFailures(1,"Connection error.: Client network socket disconnected before secure TLS connection was established (ECONNRESET)",true);
-  const interruptedUser=retryHistory.appendMessage({role:"user",content:"Interrupted retries",timestamp:Date.now()});appendFailures(2,"Connection error.",true);
+  const baseReply=(retryHistory.getEntry(lastFailure) as any).message,thinking={type:"thinking",thinking:"Retry reasoning fixture"};
+  const nextRetryUser=retryHistory.appendMessage({role:"user",content:"Separate retry round",timestamp:++retryTime});retryHistory.appendContextEdit(nextRetryUser,null);
+  const streamError="Anthropic stream ended without a stop reason";appendFailures(1,streamError,true);
+  const lengthReply=retryHistory.appendMessage({...baseReply,stopReason:"length",errorMessage:undefined,content:[thinking],timestamp:++retryTime});retryHistory.appendContextEdit(lengthReply,null);
+  const excludedFailure=appendFailures(1,"Connection error.: Client network socket disconnected before secure TLS connection was established (ECONNRESET)",true);
+  const interruptedUser=retryHistory.appendMessage({role:"user",content:"Interrupted retries",timestamp:++retryTime});appendFailures(2,"Connection error.",true);
   appendFailures(1,"Connection error.",false,[{type:"toolCall",id:"retry-read",name:"read",arguments:{path:"src/app.tsx"}}]);
-  retryHistory.appendMessage({role:"toolResult",toolCallId:"retry-read",toolName:"read",content:[{type:"text",text:"retry tool result"}],isError:false,timestamp:Date.now()});
+  retryHistory.appendMessage({role:"toolResult",toolCallId:"retry-read",toolName:"read",content:[{type:"text",text:"retry tool result"}],isError:false,timestamp:++retryTime});
   appendFailures(2,"Connection error.",true);appendFailures(1,"Request timeout.");appendFailures(1,"Connection error.",false,[{type:"text",text:"Partial answer before failure"}]);appendFailures(1);
   retryHistory.appendCompaction("Retry compaction boundary",interruptedUser,1000);appendFailures(1);
-  const recoveredUser=retryHistory.appendMessage({role:"user",content:"Recovered retry round",timestamp:Date.now()});appendFailures(3,"Connection error.",true);
-  const successfulReply={...(retryHistory.getEntry(lastFailure) as any).message,stopReason:"stop",errorMessage:undefined,content:[{type:"text",text:"Retry recovered successfully"}],timestamp:Date.now()};retryHistory.appendMessage(successfulReply);
-  const failedAgainUser=retryHistory.appendMessage({role:"user",content:"Later failed retry round",timestamp:Date.now()});appendFailures(2);
+  const recoveredUser=retryHistory.appendMessage({role:"user",content:"Recovered retry round",timestamp:++retryTime});appendFailures(3,"Connection error.",true);
+  retryHistory.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,content:[thinking,{type:"text",text:"Retry recovered successfully"}],timestamp:++retryTime});
+  const failedAgainUser=retryHistory.appendMessage({role:"user",content:"Later failed retry round",timestamp:++retryTime});appendFailures(2);
   const retryPath=retryHistory.getSessionFile()!,retryBytes=await readFile(retryPath,"utf8"),discovered=await request("/discover",{});
   assert.equal(discovered.sessions.find((record:any)=>record.id===retryHistory.getSessionId())?.workspaceId,workspace.id);
   await page.getByTitle("Repeated connection errors",{exact:true}).click();
@@ -460,19 +553,160 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.equal(await firstRetryTurn.locator("article").count(),2);assert.equal(await firstRetryTurn.getByText("已从上下文排除",{exact:true}).count(),0,"the merged error uses the final attempt's context state");
   const excludedTurn=retryConversation.locator(`[data-message-id="${nextRetryUser}"]`);
   const connectionFailure=excludedTurn.locator("article").filter({hasText:"ECONNRESET"});await connectionFailure.waitFor();
-  assert.equal(await connectionFailure.getByText("已从上下文排除",{exact:true}).count(),0,"connection errors with details hide the exclusion note");
-  assert.equal(await excludedTurn.locator("article").filter({hasText:"Separate retry round"}).getByText("已从上下文排除",{exact:true}).count(),1,"ordinary excluded messages retain their note");
+  await excludedTurn.getByLabel(/展开或收起执行过程/).click();
+  await excludedTurn.getByText(streamError,{exact:true}).waitFor();await excludedTurn.getByText("思考过程",{exact:true}).waitFor();
+  assert.equal(await excludedTurn.getByText("已从上下文排除",{exact:true}).count(),0,"native exclusions do not label user messages, stream errors or thinking-only replies");
   const interrupted=retryConversation.locator(`[data-message-id="${interruptedUser}"]`);await interrupted.getByLabel(/展开或收起执行过程/).click();
   assert.equal(await interrupted.getByText("连续出现 2 次",{exact:false}).count(),2,"tool calls split repeated error groups");await interrupted.getByText("Request timeout.",{exact:true}).waitFor();await interrupted.getByText("Partial answer before failure",{exact:true}).waitFor();
-  const recoveredTurn=retryConversation.locator(`[data-message-id="${recoveredUser}"]`);await recoveredTurn.getByText("Retry recovered successfully",{exact:true}).waitFor();assert.equal(await recoveredTurn.locator("article").count(),2,"a completed retry hides earlier connection errors in its own turn");assert.equal(await recoveredTurn.getByText("Connection error.",{exact:false}).count(),0);
+  const recoveredTurn=retryConversation.locator(`[data-message-id="${recoveredUser}"]`);await recoveredTurn.getByText("Retry recovered successfully",{exact:true}).waitFor();assert.equal(await recoveredTurn.getByText("Connection error.",{exact:false}).count(),0);
   await retryConversation.locator(`[data-message-id="${failedAgainUser}"]`).getByText("连续出现 2 次",{exact:false}).waitFor();
   const retryFork=page.waitForResponse(r=>r.url().endsWith(`/sessions/${retryHistory.getSessionId()}/fork`));await firstRetryTurn.getByRole("button",{name:"fork",exact:true}).last().click();const retryBranch=await(await retryFork).json();
   assert.equal((await request(`/sessions/${retryBranch.id}`)).messages.at(-1).entryId,lastFailure,"merged actions target the final failed attempt");
-  await page.getByTitle("Repeated connection errors",{exact:true}).click();await page.reload();await firstRetryTurn.getByText("连续出现 4 次",{exact:false}).waitFor();
-  const retrySnapshot=await request(`/sessions/${retryHistory.getSessionId()}`);assert.equal(retrySnapshot.messages.find((m:any)=>m.entryId===excludedFailure).contextExcluded,true,"hiding the note preserves the actual exclusion");assert.equal(retrySnapshot.messages.filter((m:any)=>m.errorMessage).length,19,"all original errors remain available to the trajectory");assert.equal(await recoveredTurn.getByText("Connection error.",{exact:false}).count(),0,"recovered errors stay hidden after reload");assert.ok((await readFile(retryPath,"utf8")).startsWith(retryBytes),"display merging preserves every original entry");await retryConversation.getByText("上下文已压缩",{exact:true}).waitFor();
+  await page.getByTitle("Repeated connection errors",{exact:true}).click();
+  for(const turn of [firstRetryTurn,recoveredTurn]){
+    await turn.getByRole("toolbar",{name:"回复操作"}).getByRole("button",{name:"从上下文中排除",exact:true}).click();
+    await page.getByRole("dialog",{name:"从上下文中排除",exact:true}).getByRole("button",{name:"确认排除",exact:true}).click();
+    await turn.getByText("已从上下文排除",{exact:true}).waitFor();
+  }
+  await page.reload();await firstRetryTurn.getByText("已从上下文排除",{exact:true}).waitFor();await recoveredTurn.getByText("已从上下文排除",{exact:true}).waitFor();
+  assert.equal(await firstRetryTurn.getByText("连续出现 3 次",{exact:false}).count(),1,"the manually excluded error is kept separate");
+  assert.equal(await retryConversation.getByText("已从上下文排除",{exact:true}).count(),2,"each manual action labels one message, including a split thinking/text reply");
+  const retrySnapshot=await request(`/sessions/${retryHistory.getSessionId()}`);assert.equal(retrySnapshot.messages.find((m:any)=>m.entryId===excludedFailure).contextExcluded,true,"hiding the note preserves the actual exclusion");assert.equal(retrySnapshot.messages.filter((m:any)=>m.errorMessage).length,20,"all original errors remain available to the trajectory");assert.equal(await recoveredTurn.getByText("Connection error.",{exact:false}).count(),0,"recovered errors stay hidden after reload");assert.ok((await readFile(retryPath,"utf8")).startsWith(retryBytes),"display merging preserves every original entry");await retryConversation.getByText("上下文已压缩",{exact:true}).waitFor();
   const recoveredMessages=retrySnapshot.messages.slice(retrySnapshot.messages.findIndex((m:any)=>m.entryId===recoveredUser)+1,retrySnapshot.messages.findIndex((m:any)=>m.entryId===failedAgainUser)),recoveredErrors=recoveredMessages.filter((m:any)=>m.errorMessage);assert.equal(recoveredErrors.length,3);
   await page.getByRole("tab",{name:"轨迹",exact:true}).click();for(const error of recoveredErrors)await page.locator(`[data-trace-id^="message-${error.entryId}-"]`).waitFor();await page.getByRole("tab",{name:"对话",exact:true}).click();
   await page.screenshot({path:join(temp,"merged-retry-errors.png")});
+  await t.test("settings navigation and a catalog failure leave a configured session usable",async()=>{
+    const tab=await context.newPage(),id=session.id;
+    try{
+      let catalogs=0,reloads=0;
+      tab.on("request",req=>{if(req.url().endsWith("/reload"))reloads++;});
+      await tab.route("**/api/models{,?*}",route=>{catalogs++;return route.fulfill({status:503,json:{error:"模型目录暂时不可用"}});});
+      await tab.goto(url+"/?sessionId="+id);
+      await tab.getByRole("alert").filter({hasText:"模型目录暂时不可用"}).waitFor();
+      const box=tab.getByRole("textbox",{name:"任务输入"});await box.fill("请确认当前模型仍可继续。");
+      const button=tab.getByRole("button",{name:"发送任务",exact:true});await tab.waitForFunction(()=>!document.querySelector<HTMLButtonElement>('[aria-label="发送任务"]')?.disabled);
+      const before=catalogs;await tab.getByRole("button",{name:"设置",exact:true}).click();
+      const settings=tab.getByRole("dialog",{name:"设置",exact:true});await settings.getByRole("button",{name:"关于软件",exact:true}).click();
+      await settings.getByRole("heading",{name:"关于软件",exact:true}).waitFor();
+      assert.equal(catalogs,before);assert.equal(reloads,0);
+      await settings.getByRole("button",{name:"关闭",exact:true}).click();
+      const reply=tab.waitForResponse(r=>r.url().endsWith("/prompt")&&r.status()===202);await button.click();await reply;
+    }finally{await tab.close();}
+  });
+  await t.test("file layout restores only the selected preview and keeps a failed tab for retry",async()=>{
+    const tab=await context.newPage(),reads:string[]=[];let fail=true;
+    try{
+      await tab.addInitScript(id=>{
+        localStorage.setItem("pi-desk.inspector","true");
+        localStorage.setItem("pi-desk.layout."+id,JSON.stringify({paths:["src/app.tsx","docs/app.tsx"],active:"src/app.tsx",tab:"files"}));
+      },workspace.id);
+      await tab.route("**/api/files/*/preview",async route=>{
+        const path=route.request().postDataJSON().path;reads.push(path);
+        if(path==="docs/app.tsx"&&fail)await route.fulfill({status:503,json:{error:"读取超时"}});
+        else await route.continue();
+      });
+      await tab.goto(url+"/?sessionId="+session.id);
+      const pane=tab.getByRole("complementary",{name:"右侧文件与浏览器面板"});
+      await pane.getByText("fixture content",{exact:true}).first().waitFor();
+      assert.deepEqual(reads,["src/app.tsx"]);
+      const doc=pane.locator('[role="tab"][title="docs/app.tsx"]');
+      await doc.click();await pane.getByRole("alert").getByText(/读取超时/).waitFor();assert.equal(await doc.getAttribute("aria-selected"),"true");
+      await pane.locator('[role="tab"][title="src/app.tsx"]').click();await pane.getByText("fixture content",{exact:true}).first().waitFor();
+      assert.equal(await pane.getByRole("alert").count(),0);
+      await doc.click();fail=false;await pane.getByRole("button",{name:"重试"}).click();await pane.getByText("fixture content",{exact:true}).first().waitFor();
+      assert.deepEqual(reads,["src/app.tsx","docs/app.tsx","docs/app.tsx"]);
+    }finally{await tab.close();}
+  });
+  await t.test("two windows preserve the current draft and recover a conflicting edit",async()=>{
+    const shared=await request("/sessions",{workspaceId:workspace.id,mode:"minimal"});
+    const open=async()=>{
+      const tab=await context.newPage(),loaded=tab.waitForResponse(r=>r.url().endsWith("/"+shared.id+"/composer"));
+      await tab.goto(url+"/?sessionId="+shared.id);await loaded;
+      const box=tab.getByRole("textbox",{name:"任务输入"});await box.waitFor();return {tab,box};
+    };
+    const a=await open(),b=await open();
+    try{
+      const save=a.tab.waitForResponse(r=>r.request().method()==="PATCH"&&r.request().postDataJSON()?.draft==="项目说明更新");
+      await a.box.fill("项目说明更新");assert.equal((await save).status(),200);
+      await b.tab.getByTitle("File reference draft",{exact:true}).click();
+      assert.equal((await request("/sessions/"+shared.id+"/composer")).text,"项目说明更新");
+      const loaded=b.tab.waitForResponse(r=>r.url().endsWith("/"+shared.id+"/composer"));await b.tab.goto(url+"/?sessionId="+shared.id);await loaded;
+      const literal="示例代码\n```md\n[@app.tsx](src/app.tsx)\n```";
+      const updated=a.tab.waitForResponse(r=>r.request().method()==="PATCH"&&r.request().postDataJSON()?.draft===literal);
+      await a.box.fill(literal);await updated;
+      await b.box.fill("本窗口编辑的发布说明");await b.tab.getByRole("button",{name:"保存此窗口草稿"}).waitFor();
+      assert.equal((await request("/sessions/"+shared.id+"/composer")).text,literal);
+      assert.equal(await b.box.innerText(),"本窗口编辑的发布说明");
+      await b.tab.screenshot({path:join(reviewDir,"draft-conflict.png")});
+      await a.tab.reload();await a.tab.getByText("[@app.tsx](src/app.tsx)",{exact:false}).first().waitFor();
+      assert.equal(await a.box.getByRole("button",{name:/预览文件/}).count(),0);
+      await b.tab.getByRole("button",{name:"保存此窗口草稿"}).click();await b.tab.getByRole("button",{name:"保存此窗口草稿"}).waitFor({state:"hidden"});
+      assert.equal((await request("/sessions/"+shared.id+"/composer")).text,"本窗口编辑的发布说明");
+    }finally{await a.tab.close();await b.tab.close();}
+  });
+
+  const inspectChild=async(id:string,label:string,shot:string)=>{
+    const tab=await context.newPage();
+    try{
+      await tab.goto(url+"/?sessionId="+id);
+      const panel=tab.getByRole("complementary",{name:"子 Agent 对话"});
+      await panel.getByText(label,{exact:false}).first().waitFor();
+      await panel.getByText(shot==="truncated-child"?/剩余条目尚待检查/:/尚无执行记录/).waitFor();
+      await tab.getByText("正在加载会话…",{exact:true}).waitFor({state:"hidden"});
+      await tab.screenshot({path:join(reviewDir,shot+".png")});
+    }finally{await tab.close();}
+  };
+  await t.test("a truncated child shows its partial reply and the next step stays skipped",async()=>{
+    const parent=await request("/sessions",{workspaceId:workspace.id,mode:"standard"});
+    await request("/sessions/"+parent.id,{title:"发布说明审查"},"PATCH");
+    const steps=await request("/sessions/"+parent.id+"/delegate",{mode:"chain",tasks:[{task:"检查发布说明，模拟输出截断",access:"read"},{task:"提交最终发布清单",access:"read"}]});
+    assert.deepEqual(steps.map((step:any)=>step.status),["truncated","skipped"]);
+    assert.match(steps[0].result,/剩余条目尚待检查/);
+    await inspectChild(steps[0].id,"达到输出上限","truncated-child");
+  });
+  await t.test("stopping HTTP delegation cancels a queued non-Git writer",async()=>{
+    const parent=await request("/sessions",{workspaceId:workspace.id,mode:"standard"});
+    await request("/sessions/"+parent.id,{title:"停止等待中的写入任务"},"PATCH");
+    const batch=request("/sessions/"+parent.id+"/delegate",{mode:"parallel",tasks:[{task:"hold first writer",access:"write"}]});
+    await writerStarted.promise;
+    const queued=request("/sessions/"+parent.id+"/delegate",{mode:"parallel",tasks:[{task:"must never start queued writer",access:"write"}]});
+    try{
+      for(let i=0;i<200;i++){if((await request("/state")).sessions.filter((r:any)=>r.parentId===parent.id).length===2)break;await new Promise(r=>setTimeout(r,15));}
+      assert.equal((await request("/state")).sessions.filter((r:any)=>r.parentId===parent.id).length,2);
+      await request("/sessions/"+parent.id+"/stop",{});
+    }finally{writerRelease.resolve();}
+    const [first,second]=await Promise.all([batch,queued]);assert.equal(first[0].status,"paused");assert.equal(second[0].status,"paused");
+    assert.ok(!requests.some(q=>JSON.stringify(q.messages.at(-1)).includes("must never start queued writer")));
+    await inspectChild(second[0].id,"已暂停","cancelled-writer");
+  });
+  const browsing=await request("/sessions",{workspaceId:workspace.id,mode:"standard",model:"mock/mock"});
+  await page.goto(url+"/?sessionId="+browsing.id);
+  const closePane=page.getByRole("button",{name:"关闭右侧面板",exact:true});
+  await editor.waitFor();if(await closePane.count())await closePane.click();
+  await request("/sessions/"+browsing.id+"/prompt",{text:"browser-panel-fixture"});
+  try{await page.getByRole("tabpanel",{name:"浏览器",exact:true}).waitFor();}finally{releaseNavigation();}
+  await page.getByRole("tab",{name:"项目预览",exact:true}).waitFor();
+  await page.screenshot({path:join(reviewDir,"agent-browser.png")});
+  await t.test("reading a browser tab leaves the user's file selected",async()=>{
+    await page.getByRole("button",{name:"打开工具"}).click();await page.getByRole("menuitem",{name:"工作区文件"}).click();
+    await page.getByRole("button",{name:"AGENTS.md",exact:true}).click();
+    const file=page.getByRole("tab",{name:"AGENTS.md",exact:true});await file.waitFor();
+    const first=(await request("/browser")).tabs.find((tab:any)=>tab.title==="项目预览").id;
+    for(const text of ["打开第二个标签","选择原标签 "+first,"复核网页内容","复核网页内容"]){
+      await request("/sessions/"+browsing.id+"/prompt?wait=1",{text});
+      assert.equal(await file.getAttribute("aria-selected"),"true");
+    }
+    assert.equal(await file.getAttribute("aria-selected"),"true");
+    const snapshot=await request("/sessions/"+browsing.id);
+    const toolResults=snapshot.messages.filter((m:any)=>m.role==="toolResult"&&m.toolName==="desk_browser"&&!m.isError);
+    assert.equal(toolResults.length,5);
+    assert.notEqual(toolResults[1].details.id,first);
+    assert.ok(toolResults.slice(2).every((m:any)=>m.details.id===first),"implicit reads stay on the explicitly selected tab");
+    await page.screenshot({path:join(reviewDir,"file-while-agent-reads.png")});
+    await page.getByRole("button",{name:"打开工具"}).click();await page.getByRole("menuitemradio",{name:"跟随 Agent 浏览器"}).click();
+    await page.getByRole("tabpanel",{name:"浏览器",exact:true}).waitFor();
+  });
+  await closePane.click();
   await request("/preferences",{maxRetries:3});
   const retryRun=await request("/sessions",{workspaceId:workspace.id,mode:"minimal",model:"mock/mock"});
   await page.goto(`${url}/?sessionId=${retryRun.id}`);
@@ -560,7 +794,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await auth.getByRole("combobox",{name:"内置供应商",exact:true}).click();
   await page.getByRole("option",{name:"DeepSeek (deepseek)",exact:true}).click();
   const keyInput=auth.getByLabel("API Key",{exact:true}),key="sk-deepseek-browser-fixture";
-  assert.equal(await keyInput.getAttribute("type"),"password");
+  assert.equal(await keyInput.getAttribute("type"),"text");
   await keyInput.fill(key);
   const catalogResponse=page.waitForResponse(response=>response.url().endsWith("/api/models")&&response.request().method()==="POST");
   await auth.getByRole("button",{name:"保存 API Key",exact:true}).click();
@@ -570,12 +804,82 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.equal(await readFile(join(agent,"models.json"),"utf8"),modelsBefore);
   const modelSelection=page.getByRole("dialog",{name:"选择启用模型",exact:true});
   const flash=modelSelection.getByRole("checkbox",{name:/deepseek-flash/});
-  await flash.check();
+  await flash.check();await modelSelection.getByRole("checkbox",{name:/deepseek-v4-pro/}).uncheck();
   await modelSelection.getByRole("button",{name:"保存选择",exact:true}).click();
   await modelSelection.waitFor({state:"hidden"});
   await settings.getByRole("button",{name:"关闭",exact:true}).click();
   await chooseModel("DeepSeek V4.1 Flash");await waitSaved();
   assert.match(await page.getByRole("button",{name:"选择模型",exact:true}).innerText(),/DeepSeek V4\.1 Flash/);
+
+  await t.test("DeepSeek settings rotate the effective key in an existing session and preserve model selection",async()=>{
+    const keySession=await request("/sessions",{workspaceId:workspace.id,mode:"standard",model:"deepseek/deepseek-flash"});
+    const keySessionReady=page.waitForResponse(r=>r.url().endsWith(`/api/sessions/${keySession.id}`)&&r.request().method()==="GET"&&r.ok());
+    await page.goto(`${url}/?sessionId=${keySession.id}`);await keySessionReady;
+    await page.getByRole("button",{name:"选择模型",exact:true}).filter({hasText:"DeepSeek V4.1 Flash"}).waitFor();
+    const sendKeyProbe=async(turn:number)=>{
+      await editor.fill(`密钥测试 ${turn}`);
+      await page.getByRole("button",{name:"发送任务",exact:true}).click();
+      await page.getByRole("tabpanel",{name:"对话",exact:true}).getByText("回答已收到",{exact:true}).nth(turn-1).waitFor();
+      await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
+    };
+    await sendKeyProbe(1);assert.deepEqual(deepseekAuth,[`Bearer ${key}`]);
+    await page.getByRole("button",{name:"设置",exact:true}).click();
+    await settings.getByRole("button",{name:"模型管理",exact:true}).click();
+    const openDeepSeek=async()=>{
+      await settings.getByRole("button",{name:"管理供应商 deepseek",exact:true}).click();
+      await page.getByRole("menuitem",{name:"供应商设置",exact:true}).click();
+      await providerDialog.locator("input:enabled").waitFor();
+    };
+    await openDeepSeek();
+    const replacement=providerDialog.getByRole("textbox",{name:"API Key",exact:true}),updateKey=providerDialog.getByRole("button",{name:"更新 API Key",exact:true});
+    assert.equal(await replacement.getAttribute("type"),"text");
+    assert.equal(await replacement.inputValue(),key);assert.ok(await updateKey.isDisabled());
+    await providerDialog.screenshot({path:join(reviewDir,"deepseek-existing-api-key.png")});
+    await replacement.fill("   ");assert.ok(await updateKey.isDisabled());
+    await replacement.fill("discarded-fixture");await providerDialog.getByRole("button",{name:"关闭",exact:true}).click();
+    await openDeepSeek();assert.equal(await replacement.inputValue(),key);
+    const nextKey="sk-deepseek-rotated-fixture";
+    await replacement.fill(nextKey);
+    await page.route("**/api/models",route=>route.fulfill({status:503,json:{error:"测试保存失败"}}),{times:1});
+    await updateKey.click();await providerDialog.getByRole("alert").filter({hasText:"测试保存失败"}).waitFor();
+    assert.equal(await replacement.inputValue(),nextKey);
+    assert.equal(JSON.parse(await readFile(join(agent,"auth.json"),"utf8")).deepseek.key,key);
+    await updateKey.click();
+    await providerDialog.getByRole("status").filter({hasText:"API Key 已更新"}).waitFor();
+    assert.equal(await replacement.inputValue(),nextKey);assert.ok(await updateKey.isDisabled());
+    await providerDialog.screenshot({path:join(reviewDir,"deepseek-key-settings.png")});
+    assert.deepEqual(JSON.parse(await readFile(join(agent,"auth.json"),"utf8")).deepseek,{type:"api_key",key:nextKey});
+    assert.equal(await readFile(join(agent,"models.json"),"utf8"),modelsBefore);
+    const rotatedCatalog=await request("/models");
+    assert.deepEqual(rotatedCatalog.selection.deepseek,["deepseek-flash"]);assert.equal(rotatedCatalog.globalDefault,"mock/mock");
+    assert.ok(!JSON.stringify(rotatedCatalog).includes(nextKey));
+    await providerDialog.getByRole("button",{name:"关闭",exact:true}).click();
+    await settings.getByRole("button",{name:"关闭",exact:true}).click();
+    await sendKeyProbe(2);assert.deepEqual(deepseekAuth,[`Bearer ${key}`,`Bearer ${nextKey}`]);
+
+    const overrides=JSON.parse(modelsBefore);
+    overrides.providers.deepseek={baseUrl:`http://127.0.0.1:${(model.address() as {port:number}).port}/v1`,apiKey:"fallback-fixture"};
+    await writeFile(join(agent,"models.json"),JSON.stringify(overrides));
+    try {
+      await page.getByRole("button",{name:"设置",exact:true}).click();
+      await settings.getByRole("button",{name:"模型管理",exact:true}).click();
+      await openDeepSeek();
+      assert.equal(await replacement.inputValue(),nextKey);
+      const overrideKey="sk-deepseek-override-fixture";
+      await replacement.fill(overrideKey);await updateKey.click();
+      await providerDialog.getByRole("status").filter({hasText:"API Key 已更新"}).waitFor();
+      await providerDialog.getByRole("button",{name:"关闭",exact:true}).click();
+      await settings.getByRole("button",{name:"管理供应商 deepseek",exact:true}).click();
+      await page.getByRole("menuitem",{name:"编辑 API 连接",exact:true}).click();
+      const fallback=providerDialog.getByRole("textbox",{name:"备用 API Key",exact:true});
+      assert.equal(await fallback.inputValue(),"fallback-fixture");
+      assert.equal(await providerDialog.getByLabel("API 地址",{exact:true}).inputValue(),overrides.providers.deepseek.baseUrl);
+      assert.deepEqual(JSON.parse(await readFile(join(agent,"models.json"),"utf8")),overrides);
+      await providerDialog.getByRole("button",{name:"关闭",exact:true}).click();
+      await settings.getByRole("button",{name:"关闭",exact:true}).click();
+      await sendKeyProbe(3);assert.deepEqual(deepseekAuth,[`Bearer ${key}`,`Bearer ${nextKey}`,`Bearer ${overrideKey}`]);
+    } finally { await writeFile(join(agent,"models.json"),modelsBefore); }
+  });
 
   const todoSession=await request("/sessions",{workspaceId:workspace.id,mode:"standard",model:"mock/mock"});
   const loadedTodoSession=page.waitForResponse(r=>r.url().endsWith(`/api/sessions/${todoSession.id}`)&&r.request().method()==="GET"&&r.ok());

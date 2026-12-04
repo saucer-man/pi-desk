@@ -15,18 +15,22 @@ import { versions, sdkVersion, latestRelease, diagnostics } from "./maintenance.
 import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
 import { git, delegate } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
+import { agentModes, maxRequestBytes } from "./types.ts";
 import { sshIdentity } from "./remote.ts";
-import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { readStoredCredential, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
 
 export function json(res: ServerResponse, data: unknown, status = 200) { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(measureSessionLoad("response.serialize", () => JSON.stringify(data, (key, value) => key === "cost" ? undefined : value))); }
 async function body(req: IncomingMessage): Promise<Record<string, any>> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("请求必须使用 application/json");
   const chunks: Buffer[] = []; let size = 0;
-  for await (const chunk of req) { size += chunk.length; if (size > 32 * 1024 * 1024) throw new Error("请求不能超过 32 MiB"); chunks.push(Buffer.from(chunk)); }
+  for await (const chunk of req) { size += chunk.length; if (size > maxRequestBytes) throw new Error("请求不能超过 32 MiB"); chunks.push(Buffer.from(chunk)); }
   const data = JSON.parse(Buffer.concat(chunks).toString("utf8")); if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("请求数据必须是对象"); return data;
 }
 function text(value: unknown, max = 10000) { if (typeof value !== "string" || value.length > max) throw new Error("文本字段缺失或超过长度限制"); return value; }
+function validateDraftFiles(files:unknown,draft:string) {
+  if (files !== undefined && (!Array.isArray(files) || files.some((file: {offset:number;path:string}, i: number) => !file || typeof file.path !== "string" || !file.path || file.path.length > 32768 || !Number.isInteger(file.offset) || file.offset < 0 || file.offset >= draft.length || i > 0 && file.offset <= files[i-1].offset))) throw Error("文件引用位置无效");
+}
 export function workspace(runtime: Runtime, id: string) { const w = runtime.store.state.workspaces.find(w => w.id === id); if (!w) throw new Error("工作区不存在"); return w; }
 async function fileIn(root: string, path: string) { const canonical = await realpath(resolve(root, path)); if (!inside(root, canonical)) throw new Error("路径超出工作区"); return canonical; }
 async function findFiles(root: string, query: string) {
@@ -68,6 +72,34 @@ async function workspaceApplications() {
 
 export async function api(runtime: Runtime, req: IncomingMessage, res: ServerResponse, url: URL) {
   const path = url.pathname; const method = req.method; const [, , resource, id, action] = path.split("/");
+  if (resource === "modes" && !action) {
+    const preferences = runtime.store.state.preferences;
+    if (method === "GET" && !id) { json(res, agentModes(preferences.modes)); return; }
+    if (method === "GET" && id === "resources") {
+      const workspaceId = url.searchParams.get("workspaceId");
+      const w = workspaceId ? workspace(runtime, workspaceId) : undefined;
+      const cwd = w?.remote ? await runtime.remote.anchor(w) : w?.path ?? agentDir;
+      const [skills, plugins, mcp] = await Promise.all([
+        skillCatalog(cwd, undefined, preferences.disabledSkills),
+        pluginCatalog(cwd, preferences.pluginOverrides), mcpCatalog(cwd, w ? "effective" : "global"),
+      ]);
+      json(res, {
+        skills: Array.isArray(skills) ? skills.filter(skill=>w||skill.scope!=="project").map(skill => ({id:skill.name, name:skill.name,
+          source:skill.scope==="project" ? "项目" : "用户", enabled:skill.enabled})) : [],
+        plugins: plugins.filter(plugin => plugin.id !== "builtin:mcp" && (w || plugin.scope !== "project"))
+          .map(plugin => ({id:plugin.id, name:plugin.name,
+            source:plugin.type==="资源包插件" ? (plugin.scope==="project"?"项目资源包":"用户资源包") : plugin.type, enabled:plugin.enabled})),
+        mcp: mcp.servers.map(server => ({id:server.name, name:server.name,
+          source:server.overridden ? "项目覆盖" : server.scope === "project" ? "项目" : "用户", enabled:server.enabled})),
+        mcpEnabled: plugins.some(plugin => plugin.id === "builtin:mcp" && plugin.enabled), errors:mcp.errors,
+      });
+      return;
+    }
+    if ((!id && method === "POST") || (id && method === "PATCH")) {
+      json(res, await runtime.saveMode(id, await body(req)), id ? 200 : 201);
+      return;
+    }
+  }
   if (resource === "roles" && !action) {
     const requested = id ? decodeURIComponent(id) : url.searchParams.get("name") ?? undefined;
     const key = requested === "默认角色" ? "default" : requested;
@@ -181,6 +213,15 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const catalog = await runtime.models(); runtime.emit({ type: "models", data: catalog }); json(res, { ...modelConfig(), catalog }); return;
   }
   if (path === "/api/models" && method === "GET") { json(res, await runtime.models(url.searchParams.get("sessionId") || undefined, url.searchParams.get("refresh")==="1", url.searchParams.get("workspaceId") || undefined)); return; }
+  if (path === "/api/models/api-key" && method === "GET") {
+    const provider=text(url.searchParams.get("provider"),150),stored=readStoredCredential(provider,join(agentDir,"auth.json"));
+    let key=stored?.type==="api_key"?stored.key:"";
+    if(!stored){
+      const models=await runtime.modelRuntime();
+      if(models.getProviderAuthStatus(provider).source==="environment"&&(await models.checkAuth(provider))?.type==="api_key")key=(await models.getAuth(provider))?.auth.apiKey||"";
+    }
+    json(res,{key});return;
+  }
   if (path === "/api/models/selection" && method === "POST") {const data=await body(req);json(res,await runtime.selectModels(text(data.provider,256),data.models));return;}
   if (path === "/api/models/discover" && method === "POST") {const data=await body(req),controller=new AbortController(),cancel=()=>controller.abort();res.on("close",cancel);try{json(res,await runtime.discoverModels(data,controller.signal));}finally{res.off("close",cancel);}return;}
   if (path === "/api/models/test" && method === "POST") {
@@ -233,12 +274,18 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if (path === "/api/browse" && method === "GET") {
     const dir = await directory(url.searchParams.get("path") || homedir()); const entries = await readdir(dir, { withFileTypes: true });
-    json(res, { path: dir, parent: resolve(dir, ".."), entries: entries.filter(e => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules").map(e => ({ name: e.name, path: join(dir, e.name) })) }); return;
+    const parent = dirname(dir);
+    const drives = process.platform === "win32" && parent === dir
+      ? (await Promise.all(Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ", async letter => {
+          const root = letter + ":\\";
+          return root !== dir && await stat(root).then(s=>s.isDirectory(),()=>false) ? root : "";
+        }))).filter(Boolean) : undefined;
+    json(res, { path: dir, parent, drives, entries: entries.filter(e => e.isDirectory()).map(e => ({ name: e.name, path: join(dir, e.name) })).sort((a,b)=>a.name.localeCompare(b.name)) }); return;
   }
   if (resource === "workspaces") {
     if (!id && method === "POST") {
-      const data = await body(req);if(data.remote===true){json(res,await runtime.remote.add(data));return;} const cwd = await directory(text(data.path)); let w = runtime.store.state.workspaces.find(w => w.path.toLowerCase() === cwd.toLowerCase());
-      if (!w) { w = { id: randomUUID(), name: typeof data.name === "string" && data.name.trim() ? data.name.slice(0, 100) : basename(cwd), path: cwd, trusted: true }; runtime.store.state.workspaces.push(w); } else w.trusted = true;
+      const data = await body(req);if(data.remote===true){json(res,await runtime.remote.add(data));return;} const cwd = await directory(text(data.path)); let w = runtime.store.state.workspaces.find(w => !w.remote && relative(w.path, cwd) === "");
+      if (!w) { w = { id: randomUUID(), name: typeof data.name === "string" && data.name.trim() ? data.name.slice(0, 100) : basename(cwd) || cwd, path: cwd, trusted: true }; runtime.store.state.workspaces.push(w); } else w.trusted = true;
       w.hidden=false; runtime.changed(); json(res, w); return;
     }
     if(id&&action==="reconnect"&&method==="POST"){const w=workspace(runtime,id);if(!w.remote)throw new Error("不是 SSH 工作区");await runtime.remote.connect(w);json(res,w);return;}
@@ -273,7 +320,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   if(resource==="mcp"&&id){
     const w=workspace(runtime,id),cwd=w.remote?await runtime.remote.anchor(w):w.path,scope=url.searchParams.get("scope")||"effective";
     if(method==="GET"){json(res,url.searchParams.has("name")?await mcpDefinition(cwd,scope,text(url.searchParams.get("name"),256)):await mcpCatalog(cwd,scope));return;}
-    if(method==="POST"){const data=await body(req);if(data.operation==="debug"){const controller=new AbortController(),close=()=>controller.abort();res.once("close",close);try{const result=await debugMcp(cwd,data,async provider=>{try{return(await(await runtime.modelRuntime()).getAuth(provider))?.auth.apiKey;}catch{return undefined;}},controller.signal);if(!res.destroyed)json(res,result);}finally{res.off("close",close);}return;}await mutateMcp(cwd,data);json(res,await mcpCatalog(cwd,scope));return;}
+    if(method==="POST"){const data=await body(req);if(data.operation==="debug"){const controller=new AbortController(),close=()=>controller.abort();res.once("close",close);try{const result=await debugMcp(cwd,data,async provider=>{try{return(await(await runtime.modelRuntime()).getAuth(provider))?.auth.apiKey;}catch{return undefined;}},controller.signal);if(!res.destroyed)json(res,result);}finally{res.off("close",close);}return;}await mutateMcp(cwd,data);await runtime.invalidateResources();json(res,await mcpCatalog(cwd,scope));return;}
   }
   if (resource === "resources" && id) {
     const w=workspace(runtime,id),cwd=w.remote?await runtime.remote.anchor(w):w.path; const scope=url.searchParams.get("scope") || "project";
@@ -283,9 +330,14 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   if (resource === "sessions") {
     if (!id && method === "GET") { json(res, runtime.searchSessions(text(url.searchParams.get("search") ?? "", 1000))); return; }
     if (!id && method === "POST") {
-      const data = await body(req);if (!["standard", "minimal"].includes(data.mode)) throw new Error("无效模式");
-      if(data.thinking!==undefined && !(await runtime.models(undefined,false,data.workspaceId)).models.find(m=>`${m.provider}/${m.id}`===data.model)?.thinkingLevels.includes(data.thinking))throw new Error("当前模型不支持此思考强度");
-      json(res, runtime.create(text(data.workspaceId), data.mode, {...(typeof data.model === "string" && data.model ? { model: data.model } : {}),...(data.thinking!==undefined?{thinking:data.thinking}:{}),roleId:runtime.resolveRoleId(data.roleId)})); return;
+      const data = await body(req), mode = runtime.resolveMode(data.mode);
+      if (data.model || data.thinking !== undefined) {
+        const {models} = await runtime.models(undefined, false, data.workspaceId);
+        const selected = models.find(m=>`${m.provider}/${m.id}`===data.model);
+        if (!selected) throw new Error("请选择工作区中已启用且已认证的模型");
+        if (data.thinking !== undefined && !selected.thinkingLevels.includes(data.thinking)) throw new Error("当前模型不支持此思考强度");
+      }
+      json(res, runtime.create(text(data.workspaceId), mode.id, {...(typeof data.model === "string" && data.model ? { model: data.model } : {}),...(data.thinking!==undefined?{thinking:data.thinking}:{}),roleId:runtime.resolveRoleId(data.roleId)})); return;
     }
     if (!id) throw new Error("缺少会话 id"); const record = runtime.store.record(id);
     if (action === "export" && method === "GET") {
@@ -309,7 +361,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (action === "role" && method === "POST") { json(res, await runtime.selectRole(id, (await body(req)).roleId)); return; }
     if (!action && method === "DELETE") { json(res, await runtime.remove(id, url.searchParams.get("children") === "1")); return; }
     if (action === "read" && method === "POST") { record.unread=false;runtime.changed(record);json(res,{ok:true});return; }
-    if (action === "composer" && method === "GET") { json(res, { text: record.draft, images: runtime.store.images(record.draftImages), pending: (record.pending || []).map(p => ({ ...p, images: runtime.store.images(p.images) })) }); return; }
+    if (action === "composer" && method === "GET") { json(res, { text: record.draft, files: record.draftFiles, version:record.draftVersion ?? 0, images: runtime.store.images(record.draftImages), pending: (record.pending || []).map(p => ({ ...p, images: runtime.store.images(p.images) })) }); return; }
     if (!action && method === "GET") {
       const history = url.searchParams.get("history") === "1";
       return traceSessionLoad(id, () => measureSessionLoad(history ? "request.history" : "request.snapshot", async () => {
@@ -322,7 +374,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if(configurationOnly&&(!data.model&&!data.thinking||Object.keys(data).some(key=>key!=="model"&&key!=="thinking")))throw new Error("此请求仅支持模型和思考强度");
       let configuration;
       if (data.pinned !== undefined && typeof data.pinned !== "boolean") throw new Error("置顶状态必须是布尔值");
-      if (data.mode || data.model || data.thinking) { if (data.mode && !["standard", "minimal"].includes(data.mode)) throw new Error("无效模式"); if (data.thinking && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(data.thinking)) throw new Error("无效思考强度"); configuration=await runtime.change(id, data); }
+      if (data.mode !== undefined || data.model || data.thinking) { if (data.thinking && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(data.thinking)) throw new Error("无效思考强度"); configuration=await runtime.change(id, data); }
       if(configurationOnly){json(res,configuration);return;}
       if (data.title !== undefined) {
         const title = text(data.title, 200), live = runtime.live.get(id);
@@ -330,8 +382,16 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
         else if (record.sessionPath) { if (!statSync(record.sessionPath, { throwIfNoEntry: false })) throw new Error("Pi 会话文件已删除，请刷新会话列表"); SessionManager.open(record.sessionPath).appendSessionInfo(title); }
         record.title = title;
       }
-      if (data.draft !== undefined) record.draft = text(data.draft, 1024 * 1024);
-      if (data.draftImages !== undefined) record.draftImages = runtime.store.cacheImages(data.draftImages);
+      if (data.draft !== undefined || data.draftImages !== undefined) {
+        if (data.draftVersion !== undefined && data.draftVersion !== (record.draftVersion ?? 0)) {
+          json(res, {error:"其他窗口已更改草稿，当前窗口的编辑已保留。"}, 409); return;
+        }
+        const draft = data.draft === undefined ? record.draft : text(data.draft, 1024 * 1024);
+        validateDraftFiles(data.draftFiles,draft);
+        const images = data.draftImages === undefined ? record.draftImages : runtime.store.cacheImages(data.draftImages);
+        if (data.draft !== undefined) record.draftFiles = data.draftFiles;
+        record.draft = draft; record.draftImages = images; record.draftVersion = (record.draftVersion ?? 0) + 1;
+      }
       if (data.pinned !== undefined) record.pinned = data.pinned;
       if (data.archived !== undefined) { if (record.status === "running") throw new Error("运行中的会话不能归档"); record.archived = Boolean(data.archived); }
       runtime.changed(record); json(res, record); return;
@@ -347,9 +407,10 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if (images !== undefined && (!Array.isArray(images) || images.length > 20 || images.some((i: any) => i.type !== "image" || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(i.mimeType) || typeof i.data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(i.data)))) throw new Error("图片附件格式不受支持");
       const live = await runtime.preparePrompt(id); if (!value.trim() && !images?.length) throw new Error("请输入消息或添加图片"); if (record.archived) throw new Error("请先恢复归档会话");
       const running = live.session.isStreaming || record.status === "running";
-      if (running) await runtime.prompt(id, value, images, data.behavior === "steer" ? "steer" : "followUp");
-      else if(url.searchParams.get("wait")==="1")await runtime.prompt(id,value,images);
-      else void runtime.prompt(id, value, images).catch(error => runtime.emit({ type: "notice", sessionId: id, data: { type: "error", message: safeError(error) } }));
+      const preserveDraft = data.preserveDraft === true;
+      if (running) await runtime.prompt(id, value, images, data.behavior === "steer" ? "steer" : "followUp", undefined, preserveDraft);
+      else if(url.searchParams.get("wait")==="1")await runtime.prompt(id,value,images,"followUp",undefined,preserveDraft);
+      else void runtime.prompt(id, value, images,"followUp",undefined,preserveDraft).catch(error => runtime.emit({ type: "notice", sessionId: id, data: { type: "error", message: safeError(error) } }));
       json(res, { accepted: true, queued: running }, 202); return;
     }
     if (action === "stop" && method === "POST") { await runtime.stop(id); json(res, { ok: true }); return; }
@@ -364,7 +425,11 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if (data.operation === "replace") { runtime.updateQueue(id, data.pending); json(res, { ok: true }); return; }
       if (data.operation === "move") { runtime.moveQueued(id, text(data.id, 100), text(data.targetId, 100)); json(res, { ok: true }); return; }
       if (data.operation === "delete") { runtime.deleteQueued(id, text(data.id, 100)); json(res, { ok: true }); return; }
-      if (data.operation === "edit") { json(res, runtime.editQueued(id, text(data.id, 100), text(data.draft ?? "", 1024 * 1024), data.images || [])); return; }
+      if (data.operation === "edit") {
+        if(data.draftVersion!==undefined && data.draftVersion!==(record.draftVersion??0)){json(res,{error:"其他窗口已更改草稿，当前窗口的编辑已保留。"},409);return;}
+        const draft=text(data.draft??"",1024*1024);validateDraftFiles(data.draftFiles,draft);
+        json(res,runtime.editQueued(id,text(data.id,100),draft,data.images||[],data.draftFiles));return;
+      }
       if (data.operation === "send") {
         await runtime.sendQueued(id, text(data.id, 100)); json(res, { accepted: true }, 202); return;
       }

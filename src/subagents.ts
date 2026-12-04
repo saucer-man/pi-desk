@@ -8,12 +8,13 @@ import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { deskDir, safeError, serial } from "./storage.ts";
 import type { Runtime } from "./runtime.ts";
-import type { SessionRecord } from "./types.ts";
+import { agentModes, modeIncludes, type SessionRecord } from "./types.ts";
 
 const exec = promisify(execFile);
 export async function git(cwd: string, args: string[], signal?: AbortSignal) { return (await exec("git", ["-C", cwd, ...args], { windowsHide: true, signal, maxBuffer: 8 * 1024 * 1024 })).stdout.trim(); }
-interface Task { role?: string; roleId?: string; task: string; access?: "read" | "write"; mode?: "standard" | "minimal"; model?: string }
-interface Input { mode?: "single" | "parallel" | "chain"; tasks?: Task[]; task?: string; role?: string; roleId?: string; access?: "read" | "write"; action?: "run" | "integrate" | "list_roles"; id?: string }
+
+interface Task { role?: string; roleId?: string; task: string; access?: "read" | "write"; mode?: string; model?: string }
+interface Input { mode?: "single" | "parallel" | "chain"; tasks?: Task[]; task?: string; role?: string; roleId?: string; access?: "read" | "write"; action?: "run" | "integrate" | "list_roles" | "list_modes"; id?: string }
 
 function gitFor(runtime: Runtime, workspaceId: string) {
   const workspace = runtime.remote.workspaceFor(workspaceId);
@@ -61,7 +62,8 @@ async function integrate(runtime: Runtime, parent: SessionRecord, id: string) {
 async function applyWorktree(runtime: Runtime, parent: SessionRecord, id: string) {
   const child = runtime.store.record(id);
   if (child.parentId !== parent.id || !child.worktree) throw new Error("只能整合当前会话的直接写入子任务");
-  if (child.status !== "idle") throw new Error("子任务尚未成功完成");
+  if (child.status === "idle" && !child.outcome && child.sessionPath) await runtime.get(child.id);
+  if (child.status !== "idle" || child.outcome !== "completed") throw new Error("子任务尚未成功完成");
   const tree = child.worktree;
   const origin = parent.cwd;
   const runGit = gitFor(runtime, parent.workspaceId);
@@ -115,9 +117,28 @@ async function applyWorktree(runtime: Runtime, parent: SessionRecord, id: string
 }
 
 export async function delegate(runtime: Runtime, parent: SessionRecord, input: Input, signal?: AbortSignal, toolCallId?:string) {
-  if (parent.mode === "minimal") throw new Error("Minimal 仅允许 Pi 四工具，不提供主动委派");
-  const live=await runtime.get(parent.id);
-  if(runtime.store.state.preferences.pluginOverrides?.["builtin:subagent"]===false&&!live.session.getAllTools().some(tool=>tool.name==="subagent"))throw new Error("子 Agent 插件已禁用");
+  const controller = new AbortController();
+  const group = runtime.delegations.get(parent.id) ?? new Set<AbortController>();
+  runtime.delegations.set(parent.id, group);
+  group.add(controller);
+  try {
+    return await runDelegation(runtime, parent, input, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, toolCallId);
+  } finally {
+    group.delete(controller);
+    if (!group.size) runtime.delegations.delete(parent.id);
+  }
+}
+
+async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Input, signal: AbortSignal, toolCallId?: string) {
+  const live = await runtime.get(parent.id);
+  signal.throwIfAborted();
+  if (!live.session.getAllTools().some(tool => tool.name === "subagent")) {
+    const mode = runtime.resolveMode(parent.mode);
+    if (runtime.store.state.preferences.pluginOverrides?.["builtin:subagent"] === false) throw new Error("子 Agent 插件已禁用");
+    if (!modeIncludes(mode.plugins, "builtin:subagent")) throw new Error(
+      mode.id === "minimal" && mode.plugins?.length === 0 ? "Minimal 模式未启用子 Agent 插件" : "当前模式未启用子 Agent 插件");
+  }
+  if (input.action === "list_modes") return agentModes(runtime.store.state.preferences.modes).map(({id,name})=>({id,name}));
   if (input.action === "list_roles") {
     const roles = runtime.store.state.preferences.roles || [];
     return ["默认角色", ...roles.filter(role => role.id !== "default").map(role => role.name)];
@@ -138,7 +159,7 @@ export async function delegate(runtime: Runtime, parent: SessionRecord, input: I
   for (const task of tasks) {
     runtime.resolveRoleId(task.roleId);
     if (task.access !== undefined && task.access !== "read" && task.access !== "write") throw Error("无效子任务访问权限");
-    if (task.mode !== undefined && task.mode !== "standard" && task.mode !== "minimal") throw new Error("无效子任务模式");
+    if (task.mode !== undefined) runtime.resolveMode(task.mode);
   }
   const run = async (task: Task, id: string, previous = "") => {
     signal?.throwIfAborted();
@@ -186,17 +207,28 @@ export async function delegate(runtime: Runtime, parent: SessionRecord, input: I
         const message = [task.task, previous && "上一任务结果：\n" + previous].filter(Boolean).join("\n\n");
         signal?.throwIfAborted(); await runtime.prompt(id, message, undefined, "followUp", signal, false, roleId);
         signal?.throwIfAborted();
-        const live = await runtime.get(id);
-        const result = child.status === "idle" ? live.session.getLastAssistantText() || "" : child.error || "子任务未成功完成";
         const snapshot = await runtime.snapshot(id);
-        const value = { id, status: child.status, result, cwd, worktree, stats: snapshot.stats };
-        runtime.trace(parent.id, "subagent_end", "子任务结束", { id, status: child.status }); return value;
-      } catch (error) { child.status = signal?.aborted ? "paused" : "error"; child.error = safeError(error); runtime.changed(child); runtime.trace(parent.id,"subagent_error","子任务未完成",{id,status:child.status,error:child.error}); throw error; }
+        signal.throwIfAborted();
+        // The SDK can omit an interrupted reply from model context. Report the recorded turn.
+        const content=snapshot.messages.findLast(message=>message.role==="assistant")?.content;
+        const reply=typeof content==="string"?content:content?.filter(part=>part.type==="text").map(part=>part.text).join("")||"";
+        const result=child.status==="idle"?reply.trim():child.error||"子任务未成功完成";
+        const status = child.outcome === "truncated" ? "truncated" as const : child.status;
+        const value = { id, status, result, cwd, worktree, stats: snapshot.stats };
+        runtime.trace(parent.id, "subagent_end", "子任务结束", { id, status }); return value;
+      } catch (error) { child.status = signal?.aborted ? "paused" : "error"; child.outcome = signal.aborted ? "cancelled" : "failed"; child.error = safeError(error); runtime.changed(child); runtime.trace(parent.id,"subagent_error","子任务未完成",{id,status:child.status,error:child.error}); throw error; }
       finally { signal?.removeEventListener("abort", abort); }
     };
     if (!readOnly && !isGit) {
       // ponytail: non-Git writes serialize; nested non-Git writers must stay in the current writer instead of deadlocking a second lease.
-      return serial("write:" + parent.workspaceId + ":" + parent.cwd.toLowerCase(), execute);
+      try { return await serial("write:" + parent.workspaceId + ":" + parent.cwd.toLowerCase(), execute, signal); }
+      catch(error){
+        if(signal.aborted && !child.outcome){
+          child.status="paused";child.outcome="cancelled";runtime.changed(child);
+          runtime.trace(parent.id,"subagent_end","已取消排队的子任务",{id,status:child.status});
+        }
+        throw error;
+      }
     }
     return execute();
   };
@@ -226,11 +258,11 @@ export async function delegate(runtime: Runtime, parent: SessionRecord, input: I
 }
 
 const taskOptions = { role: Type.Optional(Type.String({ description: "Role name from settings" })), access: Type.Optional(Type.Union([Type.Literal("read"), Type.Literal("write")])) };
-const taskSchema = Type.Object({ task: Type.String({ minLength: 1 }), ...taskOptions, mode: Type.Optional(Type.Union([Type.Literal("standard"), Type.Literal("minimal")])), model: Type.Optional(Type.String()) });
-const delegateSchema = Type.Object({ action: Type.Optional(Type.Union([Type.Literal("run"), Type.Literal("integrate"), Type.Literal("list_roles")])), id: Type.Optional(Type.String()), mode: Type.Optional(Type.Union([Type.Literal("single"), Type.Literal("parallel"), Type.Literal("chain")])), tasks: Type.Optional(Type.Array(taskSchema, { minItems: 1 })), task: Type.Optional(Type.String()), ...taskOptions });
+const taskSchema = Type.Object({ task: Type.String({ minLength: 1 }), ...taskOptions, mode: Type.Optional(Type.String({description: "Mode ID from list_modes"})), model: Type.Optional(Type.String()) });
+const delegateSchema = Type.Object({ action: Type.Optional(Type.Union([Type.Literal("run"), Type.Literal("integrate"), Type.Literal("list_roles"), Type.Literal("list_modes")])), id: Type.Optional(Type.String()), mode: Type.Optional(Type.Union([Type.Literal("single"), Type.Literal("parallel"), Type.Literal("chain")])), tasks: Type.Optional(Type.Array(taskSchema, { minItems: 1 })), task: Type.Optional(Type.String()), ...taskOptions });
 export function subagentTool(runtime: Runtime, parent: SessionRecord) {
   return defineTool({ name: "subagent", label: "子 agent", executionMode: "sequential",
-    description: "Delegate SDK tasks. By default children inherit the parent's role and mode. Use list_roles for role names. Each tasks[] entry accepts role, mode (standard/minimal), model and access (read/write). Parallel waits for every result. Chain stops after an unsuccessful or empty result. Git writers use worktrees; integrate a successful direct child by id. Maximum nesting: two levels.",
+    description: "Delegate SDK tasks. By default children inherit the parent's role and mode. Use list_roles for role names and list_modes for mode IDs. Each tasks[] entry accepts role, mode, model and access (read/write). Parallel waits for every result. Chain stops after a truncated, cancelled, failed or empty result. Git writers use worktrees; integrate a successful direct child by id. Maximum nesting: two levels.",
     parameters: delegateSchema,
     execute: async (id, params, signal) => {
       const result = await delegate(runtime, parent, params, signal, id);

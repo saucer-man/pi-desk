@@ -10,10 +10,23 @@ export const deskDir = resolve(process.env.PI_DESK_DIR || join(homedir(), ".pi",
 export const sessionRoot = process.env.PI_CODING_AGENT_SESSION_DIR || join(agentDir, "sessions");
 export const subagentSessionPrefix = "pi-desk-subagent-";
 const pendingWrites = new Map<string, Promise<unknown>>();
-export async function serial<T>(key: string, operation: () => Promise<T>): Promise<T> {
-  const pending = (pendingWrites.get(key) || Promise.resolve()).catch(() => {}).then(operation);
+export function serial<T>(key: string, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  let cancelQueued: (() => void) | undefined;
+  const pending = (pendingWrites.get(key) || Promise.resolve()).catch(() => {}).then(() => {
+    if (cancelQueued) signal?.removeEventListener("abort", cancelQueued);
+    signal?.throwIfAborted();
+    return operation();
+  });
   pendingWrites.set(key, pending);
-  try { return await pending; } finally { if (pendingWrites.get(key) === pending) pendingWrites.delete(key); }
+  const settled = () => { if (pendingWrites.get(key) === pending) pendingWrites.delete(key); };
+  pending.then(settled, settled);
+  if (!signal) return pending;
+  return new Promise<T>((resolve, reject) => {
+    cancelQueued = () => reject(signal.reason);
+    if (signal.aborted) cancelQueued();
+    else signal.addEventListener("abort", cancelQueued, {once:true});
+    pending.then(resolve,reject);
+  });
 }
 export function inside(root: string, path: string) { const rel = relative(root, path); return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)); }
 export function safeError(error: unknown) { if (error && typeof error === "object" && "error" in error) error = error.error; return String(error instanceof Error ? error.message : error).replace(/(?:\bsk-[\w-]+|Bearer\s+\S+)/g, "[redacted]").slice(0, 2000); }

@@ -5,7 +5,22 @@
 @import "./dsh/scrollbar.css";
 @import "./dsh/focus.css";
 @import "./dsh/brand-font.css";
-html,body,#app{height:100%;margin:0;min-width:0}html,body{overflow-x:clip}body{font-family:var(--dsw-font-family);font-size:var(--dsh-content-font-size,14px);line-height:1.6;-webkit-font-smoothing:antialiased;color:var(--dsw-alias-label-primary);background:var(--dsw-specific-sidebar-fill);text-autospace:normal}*{box-sizing:border-box}button,input,textarea,select{font:inherit}button,a,input,textarea,select{-webkit-tap-highlight-color:transparent}button{color:inherit}button:not(:disabled){cursor:pointer}button:disabled{cursor:not-allowed}a{color:var(--dsw-alias-state-business-primary);text-decoration:none}button:focus-visible,a:focus-visible,select:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}select{max-width:100%;min-height:32px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2);color:inherit;padding:4px 8px}pre,code,kbd{font-family:var(--ds-font-family-code)}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}h1,h2,h3,p{margin-top:0}svg{flex-shrink:0;vertical-align:middle}[hidden]{display:none!important}body{--terminal-bg:var(--dsw-alias-bg-base);--font-mono:var(--ds-font-family-code);--border:var(--dsw-alias-border-l3);--radius:12px;--muted-foreground:var(--dsw-alias-label-tertiary)}@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+html,body,#app{height:100%;margin:0;min-width:0}html,body{overflow-x:clip}body{font-family:var(--dsw-font-family);font-size:var(--dsh-content-font-size,14px);line-height:1.6;-webkit-font-smoothing:antialiased;color:var(--dsw-alias-label-primary);background:var(--dsw-specific-sidebar-fill);text-autospace:normal}*{box-sizing:border-box}button,input,textarea,select{font:inherit}button,a,input,textarea,select{-webkit-tap-highlight-color:transparent}button{color:inherit}button:not(:disabled){cursor:pointer}button:disabled{cursor:not-allowed}a{color:var(--dsw-alias-state-business-primary);text-decoration:none}button:focus-visible,a:focus-visible,select:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}select{max-width:100%;min-height:32px;border:0;--dsw-elevation-stroke-color:var(--dsw-alias-border-l2);box-shadow:var(--dsw-elevation-stroke);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);color:inherit;padding:4px 8px}pre,code,kbd{font-family:var(--ds-font-family-code)}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}h1,h2,h3,p{margin-top:0}svg{flex-shrink:0;vertical-align:middle}[hidden]{display:none!important}body{--terminal-bg:var(--dsw-alias-bg-base);--font-mono:var(--ds-font-family-code);--border:var(--dsw-alias-border-l3);--radius:var(--dsw-radius-md);--muted-foreground:var(--dsw-alias-label-tertiary)}
+
+/* 外观字号缩放界面文字，辅助标签最小为 12px。 */
+body{
+  --content-width:820px;
+  --inline-pad:24px;
+  --fs-xs:max(12px,calc(12px * var(--ui-font-scale,1)));
+  --fs-sm:max(12px,calc(13px * var(--ui-font-scale,1)));
+  --fs-md:calc(14px * var(--ui-font-scale,1));
+  --fs-lg:calc(16px * var(--ui-font-scale,1));
+  --fs-xl:calc(20px * var(--ui-font-scale,1));
+  --fs-2xl:calc(24px * var(--ui-font-scale,1));
+}
+body:not([data-ds-dark-theme]){--dsw-alias-label-tertiary:color-mix(in srgb,var(--dsw-static-neutral-bluish-600) 25%,var(--dsw-static-neutral-bluish-700))}
+@media(max-width:600px){body{--inline-pad:16px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 
 /* Code palettes reused from the original Pi Desk. */
 body[data-code-theme="github-light"] {

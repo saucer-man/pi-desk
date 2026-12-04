@@ -3,6 +3,7 @@ import {readFile,mkdir,writeFile,rename,copyFile} from "node:fs/promises";
 import {existsSync} from "node:fs";
 import {join,posix} from "node:path";
 import type {Runtime} from "./runtime.ts";
+import {agentModes} from "./types.ts";
 import type {Workspace,SessionRecord} from "./types.ts";
 import type {HelperConnection} from "./remote.ts";
 import {deskDir,sessionRoot,subagentSessionPrefix} from "./storage.ts";
@@ -71,7 +72,7 @@ export async function importRemoteHistory(runtime:Runtime,w:Workspace,connection
     const source=item.source,existing=item.existing;
     const record=structuredClone({...source,...existing,id,workspaceId:w.id}) as SessionRecord;
     if(!record.cwd||!record.cwd.startsWith("/"))record.cwd=w.path;
-    if(!["standard","minimal"].includes(record.mode))record.mode="standard";
+    if(!agentModes(runtime.store.state.preferences.modes).some(mode=>mode.id===record.mode))record.mode="standard";
     record.status=record.status==="running"?"paused":record.status||"idle";
     if(source?.parentId&&!existing?.parentId)record.parentId=mapped(source.parentId);
     if(item.path&&!(existing?.sessionPath&&existsSync(existing.sessionPath))){

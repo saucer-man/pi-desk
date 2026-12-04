@@ -27,6 +27,11 @@ markdown.inline.ruler.before("text","native_path",(state,silent)=>{
   const target=resolveLink(match[0],String(state.env.base||"/"));if(target?.kind!=="file")return false;
   if(!silent){if(prefix)state.push("text","",0).content=prefix;const open=state.push("link_open","a",1);open.attrs=[["href",match[0]]];state.push("text","",0).content=match[0];state.push("link_close","a",-1);}state.pos+=match.index+match[0].length;return true;
 });
+const fence=markdown.renderer.rules.fence!;
+markdown.renderer.rules.fence=(tokens,i,options,env,self)=>{
+  const language=escape(tokens[i].info.trim().split(/\s+/)[0]||"代码");
+  return '<figure data-code-block><figcaption><span>'+language+'</span><button type="button" data-copy-code aria-label="复制代码" aria-live="polite">复制</button></figcaption>'+fence(tokens,i,options,env,self)+'</figure>';
+};
 const code=markdown.renderer.rules.code_inline!;
 markdown.renderer.rules.code_inline=(tokens,i,options,env,self)=>{const html=code(tokens,i,options,env,self),target=isFile(tokens[i].content)?resolveLink(tokens[i].content,String(env?.base||"/")):undefined;return !env?.inLink&&target?.kind==="file"?fileAnchor(target.path,html):html;};
 markdown.renderer.rules.link_open=(tokens,i,options,env,self)=>{const token=tokens[i],target=resolveLink(String(token.attrGet("href")||""),String(env?.base||"/"));if(env)env.inLink=true;if(target?.kind==="file"){token.attrSet("href","#");token.attrSet("role","button");token.attrSet("data-file-path",target.path);token.attrSet("title",target.path);}else if(target?.kind==="web"){token.attrSet("href",target.url);token.attrSet("title",target.url);token.attrSet("rel","noopener noreferrer");}return self.renderToken(tokens,i,options);};

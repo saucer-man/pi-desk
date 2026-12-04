@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, useMemo, useId, memo, lazy, Suspense, type ReactNode } from "react";
 import { Activity, Pin, Edit, ArrowLeft, ArrowRight, ArrowUp, Archive, Check, ChevronDown, ChevronRight, Copy, Download, File, FileCode2, Folder, FolderOpen,  GitFork, GripVertical, LayoutPanelLeft, LoaderCircle, MessageSquare, PanelRightClose, PanelRightOpen, Paperclip, Plus, Search, Settings2, ShieldCheck, Sparkles, Square, Trash2, MoreHorizontal, RotateCcw, TerminalSquare, Workflow, X, Zap, Sliders, List, ArchiveOff, Clock, Plugin, Database, Think, FolderAdd, Expand, type IconComponent } from "./icons";
 import { Button, Input, Textarea, Select, Badge, Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Menu, MenuItem, MenuLabel, MenuSeparator } from "./ui";
-import { Editor, fileReference, type CommandOption } from "./Editor";
+import { Editor, type CommandOption } from "./Editor";
 import css from "./App.module.css";
 import brandLogo from "./pi-desk-logo.png";
 import { version } from "../../../package.json";
 import { version as piVersion } from "../../../node_modules/@earendil-works/pi-coding-agent/package.json";
 import { renderMarkdown, resolveLink, markdownText, type LinkTarget } from "./lib/links";
 import { api, connect, useApp, CODE_THEMES, type Catalog } from "./store";
-import type { BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftImage, Mode, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
+import { agentModes, modeIncludes, maxRequestBytes } from "../../../src/types";
+import type { AgentMode, ModeCatalog, BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftFile, DraftImage, Mode, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
 
 type ComposerCapture = NonNullable<ReturnType<typeof useApp.getState>["browserCapture"]>;
 
@@ -28,7 +29,8 @@ async function copyText(text: string) {
 
 const LazyCode = lazy(()=>import("./Code"));
 function Code(props:{text:string;path?:string;diff?:boolean}) { return <Suspense fallback={<pre className={css["file-preview"]}>{props.text}</pre>}><LazyCode {...props}/></Suspense>; }
-const FONT_OPTIONS = [["","Pi Desk 默认"],["system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif","系统字体"],["Georgia, 'Times New Roman', 'Songti SC', SimSun, serif","衬线字体"],["var(--ds-font-family-code)","等宽字体"]] as const;
+const separatorWidth = 9;
+const FONT_OPTIONS = [["","无衬线（默认）"],["system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif","系统 UI 字体"],["Georgia, 'Times New Roman', 'Songti SC', SimSun, serif","衬线（长文阅读）"],["var(--ds-font-family-code)","等宽字体"]] as const;
 
 const format = (n?: number) => n === undefined ? "—" : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : Math.round(n).toLocaleString();
 const thinkingLabel=(value:string)=>value==="xhigh"?"XHigh":value.charAt(0).toUpperCase()+value.slice(1);
@@ -70,7 +72,7 @@ const textSelected=()=>window.getSelection()?.isCollapsed===false;
 function openResource(target:LinkTarget,fresh=false) {
   if(target.kind==="file"){window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:target.path}}));return;}
   if(useApp.getState().state?.preferences.pluginOverrides?.["builtin:browser"]===false){useApp.getState().fail(new Error("浏览器插件已禁用，请在插件管理中启用 desk_browser"));return;}
-  useApp.setState(s=>({browserRequest:{url:target.url,fresh,version:(s.browserRequest?.version||0)+1}}));
+  useApp.setState(s=>({followBrowser:s.agentTab?false:s.followBrowser,browserRequest:{url:target.url,fresh,version:(s.browserRequest?.version||0)+1}}));
 }
 function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};resolve:(event:MouseEvent)=>LinkTarget|undefined;workspace?:Workspace}) {
   const app=useApp(s=>({fail:s.fail,browserEnabled:s.state?.preferences.pluginOverrides?.["builtin:browser"]!==false})),[resource,setResource]=useState<LinkTarget>(),[file,setFile]=useState<FileData>();
@@ -80,11 +82,14 @@ function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};
     {resource.kind==="file"?<>{workspace&&!workspace.remote?<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>远端文件不支持用本机应用打开</MenuLabel>}<MenuSeparator/><MenuItem onClick={()=>void copyText(resource.path).catch(app.fail)}>复制完整路径</MenuItem>{file?.text!==undefined&&<MenuItem onClick={()=>void copyText(file.text!).catch(app.fail)}>复制文本内容</MenuItem>}{file?.unsupported&&<MenuLabel>{file.unsupported}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,true)}>在新标签中打开</MenuItem><MenuItem onClick={()=>void api("/open-url",{url:resource.url}).catch(app.fail)}>用系统默认浏览器打开</MenuItem><MenuSeparator/><MenuItem onClick={()=>void copyText(resource.url).catch(app.fail)}>复制链接</MenuItem></>}</>}
   </Menu>;
 }
-const Markdown=memo(function Markdown({text,base}:{text:string;base?:string}) {
-  const {workspace,folder}=useApp(state=>{const record=state.state?.sessions.find(r=>r.id===state.activeId),workspace=state.state?.workspaces.find(w=>w.id===(record?.workspaceId||state.workspaceId));return {workspace,folder:base||record?.cwd||workspace?.path||"/"};}),host=useRef<HTMLDivElement>(null);
+const Markdown=memo(function Markdown({text,base,sessionId}:{text:string;base?:string;sessionId?:string}) {
+  const {workspace,folder}=useApp(state=>{const record=state.state?.sessions.find(r=>r.id===(sessionId||state.activeId)),workspace=state.state?.workspaces.find(w=>w.id===(record?.workspaceId||state.workspaceId));return {workspace,folder:base||record?.cwd||workspace?.path||"/"};}),host=useRef<HTMLDivElement>(null);
   const html=useMemo(()=>renderMarkdown(text,folder),[text,folder]);
   const target=(element:Element)=>{const anchor=element.closest<HTMLAnchorElement>("a");if(!anchor||!host.current?.contains(anchor))return;return resolveLink(anchor.dataset.filePath||anchor.getAttribute("href")||"",folder);};
-  const click=(e:React.MouseEvent<HTMLDivElement>)=>{if(e.button>1)return;const resource=target(e.target as Element);if(!resource)return;e.preventDefault();if(!textSelected())openResource(resource);};
+  const click=(e:React.MouseEvent<HTMLDivElement>)=>{if(e.button>1)return;
+    const button=(e.target as Element).closest<HTMLButtonElement>("button[data-copy-code]");
+    if(button){const code=button.closest("figure")?.querySelector("pre code");if(code)void copyText(code.textContent||"").then(()=>{button.textContent="已复制";}).catch(useApp.getState().fail);return;}
+    const resource=target(e.target as Element);if(!resource)return;e.preventDefault();if(!textSelected())openResource(resource);};
   return <><div ref={host} className={classes("markdown")} onClick={click} onAuxClick={click} onKeyDown={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]"))e.preventDefault();}} onKeyUp={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]")){e.preventDefault();(e.target as HTMLElement).click();}}} dangerouslySetInnerHTML={{__html:html}}/><ResourceMenu host={host} resolve={event=>target(event.target as Element)} workspace={workspace}/></>;
 });
 
@@ -95,7 +100,7 @@ function mergeRepeatedErrors(messages:DisplayMessage[]):DisplayMessage[] {
   for(let i=messages.length-1;i>=0;i--){
     const message=messages[i];
     const empty=typeof message.content==="string"?!message.content.trim():(message.content||[]).every(part=>part.type==="text"&&!part.text?.trim());
-    const error=message.role==="assistant"&&empty?message.errorMessage:undefined,previous=merged.at(-1);
+    const error=message.role==="assistant"&&empty&&!message.manuallyExcluded?message.errorMessage:undefined,previous=merged.at(-1);
     if(message.role==="user")recovered=false;
     if(message.role==="assistant"&&message.entryId&&!message.errorMessage&&message.stopReason!=="error"&&message.stopReason!=="aborted")recovered=true;
     if(recovered&&error==="Connection error."){previousError=undefined;continue;}
@@ -107,8 +112,15 @@ function mergeRepeatedErrors(messages:DisplayMessage[]):DisplayMessage[] {
 }
 const relativeTime=(value:string)=>{const minutes=Math.max(0,Math.floor((Date.now()-Date.parse(value))/60000));return minutes<1?"刚刚":minutes<60?`${minutes}分钟`:minutes<1440?`${Math.floor(minutes/60)}小时`:new Date(value).toLocaleDateString("zh-CN",{month:"numeric",day:"numeric"});};
 const defaultRoleName = "默认角色";
-function AgentModeMenu({mode,onChange,disabled=false,label="Agent 模式"}:{mode:Mode;onChange:(value:Mode)=>void;disabled?:boolean;label?:string}) {
-  return <Menu label={label} buttonProps={{disabled,title:disabled?"等待当前运行结束后切换模式":undefined}} trigger={<>{mode==="minimal"?<Zap size={15}/>:<Sparkles size={15}/>}<span>{mode==="minimal"?"极简模式":"标准模式"}</span><ChevronDown size={12}/></>}><MenuItem selected={mode==="standard"} onClick={()=>{if(mode!=="standard")onChange("standard");}}>标准模式</MenuItem><MenuItem selected={mode==="minimal"} onClick={()=>{if(mode!=="minimal")onChange("minimal");}}>极简模式 · 仅四工具</MenuItem></Menu>;
+function AgentModeMenu({mode,onChange,disabled=false}:{mode:Mode;onChange:(value:Mode)=>void;disabled?:boolean}) {
+  const modes = agentModes(useApp(s=>s.state?.preferences.modes));
+  const name = modes.find(item=>item.id===mode)?.name ?? modes[0].name;
+  return <Menu label="运行模式" buttonProps={{disabled,title:disabled?"等待当前运行结束后切换模式":name}}
+    trigger={<>{mode==="minimal"?<Zap size={15}/>:<Sparkles size={15}/>}<span>{name}</span><ChevronDown size={12}/></>}>
+    {modes.map(item=><MenuItem key={item.id} title={item.name} selected={mode===item.id} onClick={()=>{if(mode!==item.id)onChange(item.id);}}>
+      <span className={css["workspace-option-name"]}>{item.name}</span>
+    </MenuItem>)}
+  </Menu>;
 }
 function questionSessions(request: UiRequest, sessions: readonly SessionRecord[] = []) {
   const chain: SessionRecord[] = [];
@@ -139,19 +151,18 @@ export default function App() {
   const listedWorkspaces=(app.state?.workspaces||[]).filter(w=>!w.hidden);const actionWorkspace=app.state?.workspaces.find(w=>w.id===workspaceAction?.id);
   useEffect(()=>{setSshInfo(undefined);setWorkspaceError("");if(workspaceAction?.kind!=="info")return;const controller=new AbortController();void api<NonNullable<typeof sshInfo>>(`/workspaces/${workspaceAction.id}/ssh-info`,undefined,"GET",controller.signal).then(setSshInfo).catch(e=>{if(!controller.signal.aborted)setWorkspaceError(e.message);});return()=>controller.abort();},[workspaceAction]);
   useEffect(connect,[]);
-  useEffect(()=>{if(app.workspaceId&&!app.activeId){void app.loadModels().catch(()=>{});}},[app.workspaceId,app.activeId]);
+  useEffect(()=>{if(app.state&&!app.activeId)void app.loadModels().catch(()=>{});},[Boolean(app.state),app.workspaceId,app.activeId]);
   useEffect(()=>{localStorage.setItem("pi-desk.nav-collapsed",String(collapsed));localStorage.setItem("pi-desk.pinned-collapsed",String(pinnedCollapsed));localStorage.setItem("pi-desk.workspaces-collapsed",String(workspacesCollapsed));},[collapsed,pinnedCollapsed,workspacesCollapsed]);
   useEffect(()=>{localStorage.setItem("pi-desk.expanded-workspaces",JSON.stringify(expandedWorkspaces));},[expandedWorkspaces]);
   useEffect(()=>{const read=()=>{if(active?.unread&&document.visibilityState==="visible")void api(`/sessions/${active.id}/read`,{}).catch(app.fail);};read();document.addEventListener("visibilitychange",read);return()=>document.removeEventListener("visibilitychange",read);},[active?.id,active?.unread]);
-  useEffect(()=>{const size=Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14));document.body.style.setProperty("--ui-font-scale",String(size/14));document.body.style.setProperty("--dsh-content-font-size",size+"px");document.body.style.setProperty("--dsh-content-font-delta",size-14+"px");for(const kind of ["text","code"]){const value=localStorage.getItem(`pi-desk.${kind}-font`);if(value)document.body.style.setProperty(`--dsh-font-family-${kind}`,value);}},[]);
+  useEffect(()=>{const size=Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14));document.body.style.setProperty("--ui-font-scale",String(size/14));document.body.style.setProperty("--dsh-content-font-size",size+"px");document.body.style.setProperty("--dsh-content-font-delta",size-14+"px");const textFont=localStorage.getItem("pi-desk.text-font");if(textFont)document.body.style.setProperty("--dsh-font-family-text",textFont);},[]);
   useEffect(()=>{const change=()=>{setWide(innerWidth>=1100);setViewport(innerWidth);};window.addEventListener("resize",change);return()=>window.removeEventListener("resize",change);},[]);
   useEffect(()=>{const q=matchMedia("(prefers-color-scheme: dark)");const apply=()=>{const dark=app.state?.preferences.theme==="dark"||app.state?.preferences.theme==="system"&&q.matches;document.documentElement.classList.toggle("dark",dark);document.body.toggleAttribute("data-ds-dark-theme",dark);document.body.dataset.codeTheme=dark?app.code.darkTheme:app.code.lightTheme;};apply();q.addEventListener("change",apply);return()=>q.removeEventListener("change",apply);},[app.state?.preferences.theme,app.code.lightTheme,app.code.darkTheme]);
-  useEffect(()=>{const key=(e:KeyboardEvent)=>{if(document.querySelector('[role="dialog"],[role="menu"],[role="listbox"]'))return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();setCollapsed(false);setShowSearch(true);setNavOpen(true);requestAnimationFrame(()=>document.querySelector<HTMLInputElement>('[data-session-search]')?.focus());}if((e.ctrlKey||e.metaKey)&&e.key===","){e.preventDefault();setSettingsTab("appearance");setSettings(true);}};window.addEventListener("keydown",key);return()=>window.removeEventListener("keydown",key);},[]);
-  useEffect(()=>{const files=(e:Event)=>{useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined});setFileRequest({workspaceId:workspace?.id||"",path:(e as CustomEvent<{path?:string}>).detail?.path||""});setInspector(true);};window.addEventListener("pi-request-files",files);window.addEventListener("pi-open-files",files);return()=>{window.removeEventListener("pi-request-files",files);window.removeEventListener("pi-open-files",files);};},[workspace?.id]);
+  useEffect(()=>{const files=(e:Event)=>{useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});setFileRequest({workspaceId:workspace?.id||"",path:(e as CustomEvent<{path?:string}>).detail?.path||""});setInspector(true);};window.addEventListener("pi-request-files",files);window.addEventListener("pi-open-files",files);return()=>{window.removeEventListener("pi-request-files",files);window.removeEventListener("pi-open-files",files);};},[workspace?.id]);
   useEffect(()=>{document.body.dataset.codeLines=String(app.code.lineNumbers);document.body.dataset.codeWrap=String(app.code.wrap);document.body.style.setProperty("--code-font-size",app.code.fontSize+"px");},[app.code]);
   useEffect(()=>{if(app.subagentId){setInspector(true);setPanelFull(false);}},[app.subagentId]);
   useEffect(()=>{if(app.browserRequest&&app.state?.preferences.pluginOverrides?.["builtin:browser"]!==false){setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined});setInspector(true);}},[app.browserRequest]);
-  const closeInspector=()=>{setInspector(false);setPanelFull(false);setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined});};
+  const closeInspector=()=>{setInspector(false);setPanelFull(false);setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});};
   const expandWorkspace=(id:string)=>setExpandedWorkspaces(ids=>ids.includes(id)?ids:[...ids,id]);
   const createSession=async(mode:Mode="standard",target=workspace)=>{try{if(!target||target.hidden){setAdding(true);return;}const r=await api<SessionRecord>("/sessions",{workspaceId:target.id,mode});expandWorkspace(target.id);app.setPage("workbench");await app.select(r.id);setNavOpen(false);return r;}catch(e){app.fail(e);}};
   const openSettings=(tab="appearance")=>{setSettingsTab(tab);setSettings(true);setNavOpen(false);};
@@ -198,7 +209,7 @@ export default function App() {
   const result=searchResult?.query===query?searchResult:undefined;
   const bodyIds=new Set(result?.ids),nameIds=new Set(nameMatches.map(r=>r.id));
   const bodyMatches=result?.ids?sessions.filter(r=>bodyIds.has(r.id)&&!nameIds.has(r.id)):[];
-  const openSearchWorkspace=(id:string)=>{setSearch("");setShowSearch(false);setWorkspacesCollapsed(false);expandWorkspace(id);setNavOpen(false);app.setPage("workbench");localStorage.removeItem("pi-desk.active");useApp.setState({workspaceId:id,activeId:"",subagentId:"",subagentSnapshot:undefined,snapshot:undefined,configuration:undefined,history:undefined,loading:false,error:""});};
+  const openSearchWorkspace=(id:string)=>{setSearch("");setShowSearch(false);setWorkspacesCollapsed(false);expandWorkspace(id);setNavOpen(false);openWorkspace(id);};
   const pinned=sessions.filter(r=>r.pinned);const unpinned=sessions.filter(r=>!r.pinned);
   const row=(r:SessionRecord):ReactNode=><div key={r.id} className={classes(`session-row ${r.id===app.activeId?"selected":""}`)}><button className={css["session-open"]} title={r.title} aria-current={r.id===app.activeId?"page":undefined} onClick={()=>void select(r.id)}>{r.status==="running"&&<LoaderCircle size={12} className={css.spin}/>}<span>{r.title}</span>{pendingQuestions.some(q=>q.root.id===r.id)&&<strong className={css["pending-label"]}>待回复</strong>}{r.unread&&<span className={css["unread-dot"]} role="img" aria-label="未读"/>}{r.pinned&&<Pin size={12} className={css["session-pin"]}/>}<small>{relativeTime(r.updatedAt)}</small></button><Menu contextMenu label={`更多操作：${r.title}`} className={css["session-more"]} trigger={<MoreHorizontal size={16}/>}>
     <MenuItem onClick={()=>patchSession(r,{pinned:!r.pinned})}><Pin size={16}/>{r.pinned?"取消置顶":"置顶会话"}</MenuItem>
@@ -215,14 +226,14 @@ export default function App() {
     <MenuSeparator/><MenuItem disabled={r.status==="running"} onClick={()=>patchSession(r,{archived:!r.archived})}>{r.archived?<ArchiveOff size={16}/>:<Archive size={16}/>} {r.archived?"恢复会话":"归档会话"}</MenuItem>
     <MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={r.status==="running"} title={r.status==="running"?"请先停止此会话中的任务":undefined} onClick={()=>{setRemoving(r);setRemoveError("");}}><Trash2 size={16}/>删除会话</MenuItem>
   </Menu></div>;
-  const sidebarMax=Math.max(200,Math.min(440,viewport-320-(inspector&&wide&&!panelFull?290:5)));
+  const sidebarMax=Math.max(200,Math.min(440,viewport-320-separatorWidth-(inspector&&wide&&!panelFull?280+separatorWidth:0)));
   const leftWidth=Math.max(200,Math.min(sidebarMax,sidebarWidth));
-  const panelMax=Math.max(280,viewport-(collapsed?0:leftWidth+5)-325);
+  const panelMax=Math.max(280,viewport-(collapsed?0:leftWidth+separatorWidth)-320-separatorWidth);
   const rightWidth=Math.max(280,Math.min(panelMax,panelWidth));
   useEffect(()=>localStorage.setItem("pi-desk.sidebar-width",String(sidebarWidth)),[sidebarWidth]);
   useEffect(()=>localStorage.setItem("pi-desk.inspector-width",String(panelWidth)),[panelWidth]);
   useEffect(()=>localStorage.setItem("pi-desk.inspector",String(inspector)),[inspector]);
-  return <div className={classes(`app-shell ${collapsed?"nav-collapsed":""} ${navOpen?"nav-open":""}`)} style={{"--sidebar-width":leftWidth+"px"} as React.CSSProperties}>
+  return <div className={classes(`app-shell ${collapsed?"nav-collapsed":""} ${navOpen?"nav-open":""}`)} style={{"--sidebar-width":leftWidth+"px","--separator-width":separatorWidth+"px"} as React.CSSProperties}>
     {navOpen&&<button className={css["sidebar-backdrop"]} aria-label="关闭导航" onClick={()=>setNavOpen(false)}/>}
     <aside className={css.sidebar} aria-label="会话导航"><div className={css.brand}><img src={brandLogo} alt="PI DESK" width={132} height={44}/><IconButton icon={LayoutPanelLeft} label="收起侧边栏" onClick={()=>{setCollapsed(true);setNavOpen(false);}}/></div>
     <nav className={css["global-nav"]} aria-label="应用"><button onClick={()=>void createSession()}><MessageSquare size={18}/>新建任务</button><button onClick={()=>setSchedules(true)}><Clock size={18}/>定时任务</button></nav>
@@ -247,14 +258,14 @@ export default function App() {
     <footer className={css["sidebar-footer"]}><Button variant="ghost" size="sm" onClick={()=>openSettings()}><Settings2 size={18}/>设置</Button><span className={css.version} aria-label={`版本 ${version}`}>v{version}</span></footer></aside>
     <ResizeHandle label="调整左侧栏宽度" value={leftWidth} min={200} max={sidebarMax} onChange={setSidebarWidth} className="sidebar-separator"/>
     <main className={css["main-shell"]}>
-    <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) 5px ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label="展开侧边栏" className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||"新会话"}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?"关闭右侧面板":"打开右侧面板"} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label="会话视图" onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>对话</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>轨迹</button></div></header>
+    <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) var(--separator-width) ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label="展开侧边栏" className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||"新会话"}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?"关闭右侧面板":"打开右侧面板"} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label="会话视图" onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>对话</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>轨迹</button></div></header>
     {app.error&&<div className={css["error-banner"]} role="alert"><span>{app.error}</span><IconButton icon={X} label="关闭提示" onClick={()=>useApp.setState({error:""})}/></div>}
 <Conversation questionTarget={questionTarget} workspace={workspace} mode={active?.mode||draftMode} onModeChange={changeMode} onAddWorkspace={()=>setAdding(true)} onSettings={()=>openSettings("models")} historyLimit={sessionLimits[workspace?.id||""]||10} onHistoryLimitChange={limit=>{if(workspace)changeSessionLimit(workspace.id,limit);}}/>{app.page==="trajectory"&&<Trajectory/>}</div>{inspector&&wide&&<><ResizeHandle label="调整右侧面板宽度" value={rightWidth} min={280} max={panelMax} direction={-1} onChange={setPanelWidth}/>{app.subagentId?<SubagentPanel onClose={closeInspector}/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector} full={panelFull} onExpand={()=>setPanelFull(!panelFull)}/>}</>}</div></main>
-    <Dialog open={inspector&&!wide} onOpenChange={open=>{if(!open)closeInspector();}}><DialogContent className={classes("mobile-inspector")}><DialogHeader><DialogTitle>{app.subagentId?"子 Agent 对话":"文件管理与预览"}</DialogTitle><DialogDescription>{app.subagentId?"查看子任务的对话与执行进度。":"浏览工作区文件与文件预览。"}</DialogDescription></DialogHeader>{app.subagentId?<SubagentPanel/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector}/>}</DialogContent></Dialog>
+    <Dialog open={inspector&&!wide} onOpenChange={open=>{if(!open)closeInspector();}}><DialogContent className={classes("mobile-inspector")}><DialogHeader><DialogTitle>{app.subagentId?"子 Agent 对话":"文件与浏览器"}</DialogTitle><DialogDescription>{app.subagentId?"查看子任务的对话与执行进度。":"查看工作区文件和浏览器标签。"}</DialogDescription></DialogHeader>{app.subagentId?<SubagentPanel/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector}/>}</DialogContent></Dialog>
     <Dialog open={Boolean(renaming)} onOpenChange={open=>{if(!open&&!renamePending)setRenaming(undefined);}}><DialogContent><form onSubmit={e=>{e.preventDefault();void saveName();}}><DialogHeader><DialogTitle>重命名会话</DialogTitle><DialogDescription>使用便于查找的任务名称。</DialogDescription></DialogHeader><Input aria-label="会话名称" data-modal-autofocus maxLength={200} value={renameTitle} disabled={renamePending} onChange={e=>setRenameTitle(e.target.value)}/>{renameError&&<p className={css["inline-error"]} role="alert">{renameError}</p>}<DialogFooter><Button variant="outline" disabled={renamePending} onClick={()=>setRenaming(undefined)}>取消</Button><Button type="submit" disabled={renamePending||!renameTitle.trim()}>保存名称</Button></DialogFooter></form></DialogContent></Dialog>
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!removePending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除会话</DialogTitle><DialogDescription>确认永久删除“{removing?.title}”{app.state?.sessions.some(r=>r.parentId===removing?.id)?"及其所有子任务":""}？会话记录将被删除，此操作无法撤销。</DialogDescription></DialogHeader>{removeError&&<p className={css["inline-error"]} role="alert">{removeError}</p>}<DialogFooter><Button variant="outline" disabled={removePending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={removePending} onClick={()=>void removeSession()}>{removePending&&<LoaderCircle size={14} className={css.spin}/>}确认删除</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(actionWorkspace&&workspaceAction)} onOpenChange={open=>{if(!open&&!workspacePending)setWorkspaceAction(undefined);}}><DialogContent><form onSubmit={e=>{e.preventDefault();if(workspaceAction?.kind!=="info")void saveWorkspace();}}><DialogHeader><DialogTitle>{workspaceAction?.kind==="rename"?"重命名工作区":workspaceAction?.kind==="delete"?"删除工作区":"SSH 连接信息"}</DialogTitle><DialogDescription>{workspaceAction?.kind==="rename"?"修改显示名称，目录路径保持不变。":workspaceAction?.kind==="delete"?`删除工作区“${actionWorkspace?.name}”及其全部会话和子任务，包含归档会话。会话记录将永久删除，无法撤销；项目文件保留，相关定时任务暂停。`:"连接信息来自本机 SSH 配置和当前状态，查看不会建立远端连接。"}</DialogDescription></DialogHeader>{workspaceAction?.kind==="rename"?<Input aria-label="工作区名称" data-modal-autofocus maxLength={100} value={workspaceName} disabled={Boolean(workspacePending)} onChange={e=>setWorkspaceName(e.target.value)}/>:workspaceAction?.kind==="info"?<dl className={css["ssh-info"]}><dt>连接别名</dt><dd>{actionWorkspace?.remote?.target}</dd><dt>状态</dt><dd>{actionWorkspace?.remote?.connected?"已连接":"已断开"}</dd><dt>远端目录</dt><dd>{actionWorkspace?.path}</dd>{sshInfo?<><dt>主机</dt><dd>{sshInfo.hostname}</dd><dt>用户名</dt><dd>{sshInfo.user}</dd><dt>端口</dt><dd>{sshInfo.port}</dd><dt>已知主机指纹</dt><dd>{sshInfo.hostFingerprints.join("\n")||"本机没有匹配的 known_hosts 记录"}</dd></>:!workspaceError&&<><dt>配置</dt><dd role="status">正在读取…</dd></>}{actionWorkspace?.remote?.error&&<><dt>最近连接提示</dt><dd>{actionWorkspace.remote.error}</dd></>}</dl>:<p className={css["settings-path"]}>{actionWorkspace?.path}</p>}{workspaceError&&<p className={css["inline-error"]} role="alert">{workspaceError}</p>}<DialogFooter><Button variant="outline" disabled={Boolean(workspacePending)} onClick={()=>setWorkspaceAction(undefined)}>{workspaceAction?.kind==="info"?"关闭":"取消"}</Button>{workspaceAction?.kind!=="info"&&<Button type="submit" variant={workspaceAction?.kind==="delete"?"destructive":"default"} disabled={Boolean(workspacePending)||workspaceAction?.kind==="rename"&&!workspaceName.trim()}>{workspacePending&&<LoaderCircle size={14} className={css.spin}/>} {workspaceAction?.kind==="delete"?"删除工作区":"保存名称"}</Button>}</DialogFooter></form></DialogContent></Dialog>
-    <SchedulesDialog open={schedules} onOpenChange={setSchedules}/><WorkspaceDialog open={adding} onOpenChange={setAdding}/><SettingsDialog open={settings} onOpenChange={setSettings} initialTab={settingsTab}/><InteractionDialog request={app.requests.find(r=>!r.oauth&&r.type!=="question")}/>
+    <SchedulesDialog open={schedules} onOpenChange={setSchedules}/>{adding&&<WorkspaceDialog onOpenChange={setAdding}/>}<SettingsDialog open={settings} onOpenChange={setSettings} tab={settingsTab} setTab={setSettingsTab}/><InteractionDialog request={app.requests.find(r=>!r.oauth&&r.type!=="question")}/>
     <OAuthLoginDialog/>
   </div>;
 }
@@ -381,21 +392,60 @@ function TodoList({lines}:{lines:string[]}) {
   </details>;
 }
 
+function checkImageBudget(text:string, images:DraftImage[], incomingBytes=0) {
+  if (images.length>20) throw Error("每条消息最多添加 20 张图片");
+  const metadata=images.map(image=>({...image,data:""}));
+  const bytes=new Blob([JSON.stringify({draft:text,draftImages:metadata,behavior:"followUp"})]).size;
+  if (images.reduce((n,image)=>n+(image.data?.length||0),bytes+incomingBytes)>maxRequestBytes)
+    throw Error("文字和图片编码后超过 32 MiB，请减少图片或分次发送。");
+}
+
+type ComposerDraft = {text:string; images:DraftImage[]; files?:DraftFile[]};
+type DraftBuffer = {value:ComposerDraft; saved:string; version:number; cached?:DraftImage[]; writing?:Promise<void>; conflict?:boolean};
+const draftBuffers = new Map<string,DraftBuffer>();
+const draftKey = (draft:ComposerDraft) => JSON.stringify([draft.text,draft.files,draft.images.map(image=>image.id)]);
+
+async function saveDraft(id:string, buffer:DraftBuffer):Promise<void> {
+  if(buffer.writing) return buffer.writing;
+  if(buffer.conflict || draftKey(buffer.value)===buffer.saved) return;
+  buffer.writing=(async()=>{
+    while(draftKey(buffer.value)!==buffer.saved) {
+      const value=buffer.value;
+      const record=await api<SessionRecord>(`/sessions/${id}`,{draft:value.text,draftFiles:value.files,draftImages:value.images.map(i=>{const cacheKey=i.cacheKey||buffer.cached?.find(image=>image.id===i.id)?.cacheKey;return {...i,cacheKey,data:cacheKey?undefined:i.data};}),draftVersion:buffer.version},"PATCH");
+      buffer.cached=record.draftImages;
+      buffer.version=record.draftVersion ?? 0;
+      buffer.saved=draftKey(value);
+    }
+  })();
+  try {await buffer.writing;}
+  catch(error){if((error as {status?:number}).status===409)buffer.conflict=true;throw error;}
+  finally {buffer.writing=undefined;if(useApp.getState().activeId!==id && buffer.saved===draftKey(buffer.value) && draftBuffers.get(id)===buffer)draftBuffers.delete(id);}
+}
+
 function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { questionTarget?: { id: string }; workspace?: Workspace; mode:Mode; onModeChange:(value:Mode)=>void; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
   const app = useApp(({traces,subagentSnapshot,...conversation})=>conversation); const snapshot = app.snapshot; const record = app.state?.sessions.find(s => s.id === app.activeId);
   const resources = snapshot?.resources, pluginOverrides = app.state?.preferences.pluginOverrides;
+  const modePlugins = agentModes(app.state?.preferences.modes).find(item=>item.id===mode)?.plugins;
   const commands = useMemo<CommandOption[]>(()=>{
+    const isCommandPlugin = (path:string,name:string) => path.replaceAll("\\","/").split("/").at(-1) === "pi-desk-"+name+".ts";
     const registered = new Set(resources?.commands?.map(command=>command.name));
     const builtins = sessionCommands.filter(command=>resources?.commands ? registered.has(command.name)
-      : mode==="standard" && !Object.entries(pluginOverrides ?? {}).some(([path,enabled])=>!enabled && path.split(/[/\\]/).at(-1)===`pi-desk-${command.name}.ts`));
+      : modePlugins !== undefined && (modePlugins === null || modePlugins.some(path=>isCommandPlugin(path,command.name))) &&
+        !Object.entries(pluginOverrides ?? {}).some(([path,enabled])=>!enabled && isCommandPlugin(path,command.name)));
     return [
       ...builtins,
       ...(resources?.prompts ?? []).filter(prompt=>!registered.has(prompt.name)).map(prompt=>({...prompt,type:"提示词模板"})),
       ...(resources?.skills ?? []).map(skill=>({...skill,name:"skill:"+skill.name,type:"技能"})).filter(skill=>!registered.has(skill.name)),
       ...(resources?.commands ?? []).filter(command=>!builtins.some(builtin=>builtin.name===command.name)).map(command=>({...command,type:"扩展指令"})),
     ];
-  },[resources,mode,pluginOverrides]);
+  },[resources,modePlugins,pluginOverrides]);
   const [draft, setDraft] = useState(""); const [images, setImages] = useState<DraftImage[]>([]); const [sending, setSending] = useState(false);
+  const currentImages=useRef(images);currentImages.current=images;
+  const appendImages=(added:DraftImage[],text:string)=>{
+    const next=[...currentImages.current,...added];
+    checkImageBudget(text,next);
+    currentImages.current=next;setImages(next);
+  };
   const [draftRoleId, setDraftRoleId] = useState<string>();
   const [changingRole, setChangingRole] = useState(false);
   const roles = app.state?.preferences.roles?.filter(role => role.id !== "default") || [];
@@ -412,29 +462,61 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   };
   const [queueDrag, setQueueDrag] = useState<{id: string; targetId: string}>();
   const [composerReady, setComposerReady] = useState(""); const [fileRequest,setFileRequest]=useState(0);
-  const composerRef = useRef<{ id: string; text: string; images: DraftImage[] } | undefined>(undefined);
+  const [draftFiles,setDraftFiles]=useState<DraftFile[]>();
+  const [conflict,setConflict]=useState(false);
   const [model, setModel] = useState("");const [thinking,setThinking]=useState<string>();const [changing,setChanging]=useState(false);
   const composerArea = useRef<HTMLDivElement>(null);
-  const scroll = useRef<HTMLDivElement>(null); const follow = useRef(true); const navigatingUntil=useRef(0); const attach = useRef<HTMLInputElement>(null); const draftRef = useRef(""); const pendingNew = useRef<string | undefined>(undefined);
+  const scroll = useRef<HTMLDivElement>(null); const follow = useRef(true); const navigatingUntil=useRef(0); const attach = useRef<HTMLInputElement>(null); const insertFiles=useRef<((files:File[])=>void)|null>(null); const draftRef = useRef(""); const pendingNew = useRef<string | undefined>(undefined);
   const [atBottom,setAtBottom]=useState(true);
   useEffect(() => {
     setQueueDrag(undefined);
-    const id = record?.id; if (!id) { setDraft(""); draftRef.current = ""; setImages([]); setComposerReady(""); return; }
-    const flush = () => { const value = composerRef.current; if (value?.id === id && useApp.getState().state?.sessions.some(r => r.id === id)) void api(`/sessions/${id}`, { draft: value.text, draftImages: value.images }, "PATCH").catch(app.fail); };
-    if (pendingNew.current === id) { setComposerReady(id); return flush; }
-    const controller = new AbortController(); setComposerReady(""); setDraft(record.draft || ""); draftRef.current = record.draft || ""; setImages([]); follow.current = true;
-    void api<{ text: string; images: DraftImage[] }>(`/sessions/${id}/composer`,undefined,"GET",controller.signal).then(composer => { if (!controller.signal.aborted) { setDraft(composer.text); draftRef.current = composer.text; setImages(composer.images); setComposerReady(id); } }).catch(error=>{if(!controller.signal.aborted)app.fail(error);});
-    return () => { controller.abort(); flush(); };
-  }, [record?.id]);
+    const id = record?.id;
+    setConflict(false);
+    if (!id) { setDraft(""); draftRef.current=""; setDraftFiles([]); setImages([]); setComposerReady(""); return; }
+    const flush = () => {
+      const buffer=draftBuffers.get(id);
+      if(buffer && useApp.getState().state?.sessions.some(r=>r.id===id))void saveDraft(id,buffer).catch(app.fail);
+      if(buffer && !buffer.writing && buffer.saved===draftKey(buffer.value))draftBuffers.delete(id);
+    };
+    if (pendingNew.current===id) {
+      const empty={text:"",images:[],files:[]}; draftBuffers.set(id,{value:empty,saved:draftKey(empty),version:0}); setComposerReady(id); return flush;
+    }
+    const controller=new AbortController();
+    setComposerReady(""); follow.current=true;
+    void api<ComposerDraft & {version:number}>(`/sessions/${id}/composer`,undefined,"GET",controller.signal).then(remote=>{
+      if(controller.signal.aborted)return;
+      const local=draftBuffers.get(id);
+      const buffer=local && (local.writing || local.saved!==draftKey(local.value)) ? local : {value:remote,saved:draftKey(remote),version:remote.version??0};
+      draftBuffers.set(id,buffer);
+      const value=buffer.value; setDraft(value.text);draftRef.current=value.text;setDraftFiles(value.files);setImages(value.images);setConflict(Boolean(buffer.conflict));setComposerReady(id);
+    }).catch(error=>{if(!controller.signal.aborted)app.fail(error);});
+    return ()=>{controller.abort();flush();};
+  },[record?.id]);
   const configuration=app.configuration?.sessionId===record?.id?app.configuration:undefined;
   useEffect(() => { if (record&&!changing) { setModel(configuration?.model||snapshot?.model||record.model||"");setThinking(configuration?.thinking||snapshot?.thinking||record.thinking); } }, [record?.id, record?.mode, snapshot?.model, snapshot?.thinking, record?.model, record?.thinking, configuration, changing]);
   useEffect(()=>{if(!record){setModel("");setThinking(undefined);}},[record?.id,workspace?.id]);
   useEffect(() => {
     if (!record || composerReady !== record.id || sending) return;
-    composerRef.current = { id: record.id, text: draft, images };
-    const timer = setTimeout(() => { void api<SessionRecord>(`/sessions/${record.id}`, { draft, draftImages: images.map(i => ({ ...i, data: i.cacheKey ? undefined : i.data })) }, "PATCH").then(saved => { if (useApp.getState().activeId === record.id) setImages(current => current.some(i => !i.cacheKey && saved.draftImages?.some(j => j.id === i.id)) ? current.map(i => ({ ...i, cacheKey: saved.draftImages?.find(j => j.id === i.id)?.cacheKey || i.cacheKey })) : current); }).catch(app.fail); }, 600);
-    return () => clearTimeout(timer);
-  }, [draft, images, record?.id, composerReady, sending]);
+    const buffer=draftBuffers.get(record.id); if(!buffer)return;
+    buffer.value={text:draft,images,files:draftFiles};
+    if(buffer.conflict || draftKey(buffer.value)===buffer.saved)return;
+    const timer=setTimeout(()=>void saveDraft(record.id,buffer).catch(error=>{
+      if(buffer.conflict && useApp.getState().activeId===record.id)setConflict(true);else app.fail(error);
+    }),600);
+    return ()=>clearTimeout(timer);
+  }, [draft, draftFiles, images, record?.id, composerReady, sending]);
+  const resolveDraft=async(keepLocal:boolean)=>{
+    if(!record)return;
+    const id=record.id,buffer=draftBuffers.get(id);if(!buffer)return;
+    try{
+      const remote=await api<ComposerDraft & {version:number}>(`/sessions/${id}/composer`);
+      if(useApp.getState().activeId!==id)return;
+      buffer.version=remote.version;buffer.saved=draftKey(remote);buffer.conflict=false;
+      if(keepLocal)await saveDraft(id,buffer);
+      else {buffer.value=remote;setDraft(remote.text);draftRef.current=remote.text;setDraftFiles(remote.files);setImages(remote.images);}
+      setConflict(false);
+    }catch(error){app.fail(error);}
+  };
   useEffect(()=>{
     const el=scroll.current,content=el?.firstElementChild;if(!el||!content)return;
     const observer=new ResizeObserver(()=>{if(follow.current)el.scrollTop=el.scrollHeight;setAtBottom(el.scrollHeight-el.scrollTop-el.clientHeight<100);});
@@ -453,53 +535,79 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
     if (sending || capture.sessionId && composerReady !== capture.sessionId) return;
     const context = `网页元素\n页面：${capture.url}\n选择器：${capture.selector}`;
     const text = draftRef.current ? `${draftRef.current}\n\n${context}` : context;
-    draftRef.current = text;
-    setDraft(text);
     const image: DraftImage = { type: "image", id: localId(), name: "网页元素截图", mimeType: "image/jpeg", data: capture.image };
-    setImages(current => [...current, image]);
     useApp.setState({ browserCapture: undefined });
+    try { appendImages([image],text); } catch(error){app.fail(error);return;}
+    draftRef.current = text;setDraft(text);
     requestAnimationFrame(() => {
       if (useApp.getState().activeId === capture.sessionId) composerArea.current?.querySelector<HTMLElement>('[role="textbox"][aria-label="任务输入"]')?.focus();
     });
   }, [app.browserCapture, app.activeId, app.page, workspace?.id, composerReady, sending]);
   const history = !record && workspace ? (app.state?.sessions || []).filter(s=>s.workspaceId===workspace.id&&!s.parentId&&!s.archived).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)) : [];
-  const setText = (text: string) => { setDraft(text); draftRef.current = text; };
+  const setText = (text: string, files:DraftFile[] = []) => { setDraft(text); draftRef.current = text; setDraftFiles(files); };
   const addFiles = async (files: File[]):Promise<string[]> => {
+    const staged=files.map(file=>({
+      file, image:["image/png","image/jpeg","image/webp","image/gif"].includes(file.type)
+        ? {type:"image",id:localId(),mimeType:file.type,name:file.name} as DraftImage : undefined,
+    }));
+    if(!workspace && staged.some(item=>!item.image))throw Error("请先选择工作区，再添加文件。");
+    if(files.some(file=>file.size>10*1024*1024))throw Error("单个文件不能超过 10 MiB");
+    const pictures=staged.flatMap(({image})=>image?[image]:[]);
+    checkImageBudget(draftRef.current,[...currentImages.current,...pictures],staged.reduce((n,{file,image})=>n+(image?4*Math.ceil(file.size/3):0),0));
     const paths:string[]=[];
-    for (const file of files) {
-      if (file.size > 10 * 1024 * 1024) { app.fail("单个文件不能超过 10 MiB"); continue; }
-      const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = reject; reader.readAsDataURL(file); });
-      if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type)) {
-        if(!workspace)throw Error("请先选择工作区");
-        const result=await api<{paths:string[]}>(`/files/${workspace.id}/attach`,{files:[{name:file.name,data}]});paths.push(...result.paths);continue;
-      }
-      setImages(current => [...current, { type: "image", id: localId(), data, mimeType: file.type, name: file.name }]);
+    const sameDraft=()=>useApp.getState().activeId===app.activeId && useApp.getState().workspaceId===app.workspaceId;
+    for(const {file,image} of staged){
+      if(!sameDraft())return [];
+      try {
+        const data=await new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(",")[1]);reader.onerror=()=>reject(Error(`无法读取 ${file.name}`));reader.readAsDataURL(file);});
+        if(image)image.data=data;
+        else if(workspace && sameDraft()){
+          const result=await api<{paths:string[]}>(`/files/${workspace.id}/attach`,{files:[{name:file.name,data}]});paths.push(...result.paths);
+        }
+      } catch(error){if(sameDraft())app.fail(error);}
     }
+    if(!sameDraft())return [];
+    try { if(pictures.length)appendImages(pictures.filter(image=>image.data),draftRef.current); }
+    catch(error){app.fail(error);}
     return paths;
   };
-  const waitingModel=!app.catalog?.models.length&&!snapshot?.model&&(app.loading||app.modelsLoading);
+  const modelUnavailable = Boolean(workspace && !snapshot?.model && (app.modelsError || !app.catalog?.models.length || app.loading || app.modelsLoading));
+  const unauthenticatedModels = useMemo(()=>{
+    if (!app.catalog) return [];
+    const {providers, allModels, selection} = app.catalog;
+    const providersWithoutAuth = new Set(providers.filter(p=>!p.configured).map(p=>p.id));
+    return (allModels || []).filter(m=>providersWithoutAuth.has(m.provider) && selection?.[m.provider]?.includes(m.id));
+  },[app.catalog]);
   const send = async () => {
-    if (!workspace) { onAddWorkspace(); return; } if (waitingModel) return; if (!app.catalog?.models.length && !snapshot?.model) { onSettings(); return; } if (!draft.trim() && !images.length || sending || changingRole) return;
+    if (!workspace) { onAddWorkspace(); return; } if (modelUnavailable || conflict || record && composerReady!==record.id) return; if (!draft.trim() && !images.length || sending || changingRole) return;
     if (images.some(i => i.missing || !i.data)) { app.fail("图片附件已丢失，请移除缺失图片后再发送。草稿文本已保留。"); return; }
     const text = draft; const attachments = images; let targetId = record?.id; setSending(true);
     try {
+      if(attachments.length)checkImageBudget(text,attachments);
       let id = record?.id;
       if (!id) { const created = await api<SessionRecord>("/sessions", { workspaceId: workspace.id, mode, model:selectedModelId, thinking:thinkingLevel, roleId:role?.id }); id = created.id; targetId = id; pendingNew.current = id; await app.select(id); setDraftRoleId(undefined); }
-      await api(`/sessions/${id}/prompt`, { text, images: attachments.map(({ type, data, mimeType }) => ({ type, data, mimeType })), behavior: "followUp" });
+      const buffer=draftBuffers.get(id);
+      if(buffer){buffer.value={text,images:attachments,files:draftFiles};await saveDraft(id,buffer);if(buffer.conflict){setConflict(true);return;}}
+      await api(`/sessions/${id}/prompt`, { text, preserveDraft:true, images: attachments.map(({ type, data, mimeType }) => ({ type, data, mimeType })), behavior: "followUp" });
       if (useApp.getState().activeId === targetId) { if (draftRef.current === text) setText(""); setImages([]); }
-    } catch (error) { app.fail(error); } finally { pendingNew.current = undefined; setSending(false); }
+    } catch (error) { if(targetId && draftBuffers.get(targetId)?.conflict)setConflict(true);app.fail(error); } finally { pendingNew.current = undefined; setSending(false); }
   };
   const queueAction = async (id: string, operation: "edit" | "send" | "delete" | "move", targetId?: string) => {
     if (!record || sending || changingRole || composerReady !== record.id) return;
     const sessionId = record.id; setSending(true);
     try {
-      const composer = await api<{ text: string; images: DraftImage[] }>(`/sessions/${sessionId}/queue`, { operation, id, targetId, ...(operation === "edit" ? { draft, images } : {}) });
+      const buffer=draftBuffers.get(sessionId);
+      if(operation==="edit" && buffer){await saveDraft(sessionId,buffer);if(buffer.conflict){setConflict(true);return;}}
+      const composer = await api<ComposerDraft & {version:number}>(`/sessions/${sessionId}/queue`, { operation, id, targetId, ...(operation === "edit" ? { draft, images, draftFiles, draftVersion:buffer?.version } : {}) });
       if (operation === "edit" && useApp.getState().activeId === sessionId) {
-        setText(composer.text); setImages(composer.images);
-        composerRef.current = { id: sessionId, text: composer.text, images: composer.images };
+        setText(composer.text,composer.files); setImages(composer.images);
+        draftBuffers.set(sessionId,{value:composer,saved:draftKey(composer),version:composer.version});
         requestAnimationFrame(()=>document.querySelector<HTMLElement>('[role="textbox"][aria-label="任务输入"]')?.focus());
       }
-    } catch (error) { app.fail(error); } finally { setSending(false); }
+    } catch (error) {
+      const buffer=draftBuffers.get(sessionId);
+      if(buffer && (error as {status?:number}).status===409){buffer.conflict=true;setConflict(true);}else app.fail(error);
+    } finally { setSending(false); }
   };
   const change = async (data:{model?:string;thinking?:string}) => {
     if(!record||changing)return;const before={model:selectedModelId,thinking:thinkingLevel};setChanging(true);
@@ -521,7 +629,7 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   const loadingHistory=app.loading&&!app.history&&!snapshot;
   const lastUserId=messages.findLast(m=>m.role==="user")?.entryId;
   const {rounds,calls,results}=useMemo(()=>{
-  const rounds:ChatMessage[][]=[];
+  const rounds:DisplayMessage[][]=[];
   for(const message of messages) { if(!rounds.length || message.role==="user" || message.role==="compactionSummary" || rounds.at(-1)![0].role==="compactionSummary") rounds.push([]); rounds.at(-1)!.push(message); }
   const calls=new Map(messages.flatMap(m=>Array.isArray(m.content)?m.content.filter(p=>p.type==="toolCall"&&p.id).map(p=>[p.id!,p] as const):[]));
   const results=new Map(messages.filter(m=>m.role==="toolResult"&&m.toolCallId).map(m=>[m.toolCallId!,m]));
@@ -534,33 +642,47 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
       {loadingHistory ? <Empty icon={LoaderCircle} title="正在加载会话…" /> : !messages.length ? <div className={classes("welcome")}><h1>从想法，到实现</h1>{!record&&workspace&&<section className={css["workspace-history"]} aria-label={`${workspace.name} 的历史会话`}><header><h2>历史会话</h2><span>{history.length} 个</span></header>{history.length?<><div className={css["workspace-history-list"]} role="radiogroup" aria-label="选择历史会话">{history.slice(0,historyLimit).map(session=><label key={session.id} title={session.title}><input type="radio" name="workspace-history" aria-label={`打开会话：${session.title}`} checked={app.activeId===session.id} onChange={()=>void app.select(session.id)}/><span>{session.title}</span><small>{relativeTime(session.updatedAt)}</small></label>)}</div>{history.length>historyLimit&&<Button variant="ghost" size="sm" aria-label={`展开 ${workspace.name} 的更多历史会话`} onClick={()=>onHistoryLimitChange(historyLimit+10)}><ChevronDown size={12}/>展开更多（剩余 {history.length-historyLimit} 条）</Button>}{historyLimit>10&&<Button variant="ghost" size="sm" aria-label={`收起 ${workspace.name} 的历史会话`} onClick={()=>onHistoryLimitChange(10)}><ArrowUp size={12}/>收起</Button>}</>:<p>这个工作区还没有历史会话。</p>}</section>}</div> : <div className={classes("message-column")}>{rounds.map((round,index)=>{
         if(round[0].role==="compactionSummary")return <Message key={round[0].entryId||round[0].timestamp} message={round[0]} calls={calls} results={results}/>;
         const last=round.findLast(m=>m.role==="assistant"),finished=index<rounds.length-1||!busy;
-        const lastParts=last?(typeof last.content==="string"?[{type:"text",text:last.content}]:last.content):[];
-        const final=finished&&last&&!lastParts.some(p=>p.type==="toolCall")&&(last.errorMessage||lastParts.some(p=>p.type==="image"||p.type==="text"&&p.text?.trim()))?last:undefined;
-        const finalParts=final?lastParts:[];
-        const process=round.filter(m=>m.role!=="user").flatMap(m=>m===final?finalParts.some(p=>p.type==="thinking")?[{...m,content:finalParts.filter(p=>p.type==="thinking"),errorMessage:undefined}]:[]:[m]);
-        const status=!finished?"正在处理":final?.errorMessage?"需要处理":record?.status==="paused"&&index===rounds.length-1?"已暂停":"已完成";
+        const replies:DisplayMessage[]=[],process:DisplayMessage[]=[];
+        for(const message of round){
+          if(message.role==="user")continue;
+          if(message.role!=="assistant"){process.push(message);continue;}
+          const parts=typeof message.content==="string"?[{type:"text",text:message.content}]:message.content;
+          if(message!==last && message.errorMessage && parts.every(p=>p.type==="text"&&!p.text?.trim())){process.push(message);continue;}
+          const body=parts.filter(p=>p.type==="image"||p.type==="text"&&p.text?.trim());
+          const activity=parts.filter(p=>p.type!=="text"&&p.type!=="image");
+          if(body.length||message.errorMessage)replies.push({...message,content:body});
+          if(activity.length)process.push({...message,content:activity,errorMessage:undefined,manuallyExcluded:body.length||message.errorMessage?undefined:message.manuallyExcluded});
+        }
+        const status=!finished?"正在处理":last?.stopReason==="aborted"||record?.status==="paused"&&index===rounds.length-1?"已暂停":(last?.stopReason==="length"||index===rounds.length-1&&record?.outcome==="truncated")?"达到输出上限":last?.errorMessage||record?.status==="error"&&index===rounds.length-1?"需要处理":"已完成";
         const start=(round[0].role==="user"?round[0]:messages.slice(0,messages.indexOf(round[0])).findLast(m=>m.role==="user"))?.timestamp,end=last?.completedAt??(last?.timestamp!==undefined&&last.durationMs!==undefined?last.timestamp+last.durationMs:undefined);
         const elapsed=index===rounds.length-1&&snapshot?.metrics.durationMs!==undefined&&end!==undefined&&Date.parse(snapshot.metrics.endedAt||"")>=end?snapshot.metrics.durationMs:start!==undefined&&end!==undefined&&end>=start?end-start:undefined;
         const duration=elapsed===undefined?"":elapsed<60000?`${Math.max(1,Math.round(elapsed/1000))} 秒`:`${Math.floor(elapsed/60000)} 分 ${Math.floor(elapsed%60000/1000)} 秒`;
         const label=`${status}${finished&&duration?`，用时 ${duration}`:""}`;
         const render=(message:ChatMessage,i:number,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} footer={footer} busy={busy} calls={calls} results={results}/>;
-        return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>{round.filter(m=>m.role==="user").map((m,i)=>render(m,i))}{process.length>0?<details className={css["turn-process"]} open={!finished}><summary className={css["turn-status"]} aria-label={`${label}，展开或收起执行过程`}>{label}<ChevronDown size={12}/></summary><div className={css["turn-process-body"]}>{process.map((m,i)=>render(m,i))}</div></details>:finished&&final&&<div className={css["turn-status"]}>{label}</div>}{final&&render({...final,content:finalParts.filter(p=>p.type!=="thinking")},round.length,round)}</div>;
-      })}{busy && <RunningIndicator retry={snapshot?.execution?.retry}/>}</div>}
+        return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>{round.filter(m=>m.role==="user").map((m,i)=>render(m,i))}{process.length>0?<details className={css["turn-process"]} open={!finished}><summary className={css["turn-status"]} aria-label={`${label}，展开或收起执行过程`}>{label}<ChevronDown size={12}/></summary><div className={css["turn-process-body"]}>{process.map((m,i)=>render(m,i))}</div></details>:replies.length>0&&<div className={css["turn-status"]}>{label}</div>}{replies.map((reply,i)=>render(reply,i,finished&&i===replies.length-1&&last?.timestamp===reply.timestamp?round:undefined))}</div>;
+      })}{busy && (snapshot?.execution?.retry || !rounds.at(-1)?.some(m=>m.role==="assistant" && (m.errorMessage || m.content?.length))) && <RunningIndicator retry={snapshot?.execution?.retry}/>}</div>}
     </div>{!atBottom&&messages.length>0&&<Button className={css["jump-latest"]} variant="outline" size="sm" onClick={()=>{follow.current=true;navigatingUntil.current=0;scroll.current!.scrollTop=scroll.current!.scrollHeight;setAtBottom(true);}}><ChevronDown size={14}/>回到最新</Button>}</div>
     {childRecords.length > 0 && <div className={classes("child-strip")}><GitFork size={14} /><span>子任务</span>{childRecords.map(child => <SubagentEntry key={child.id} child={child} compact/>)}</div>}
-    <div ref={composerArea} className={classes("composer-area")}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label="任务项目、运行模式与角色"><Menu label="选择工作区" buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||"选择工作区"}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>切换项目以新建任务</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>添加工作区</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)useApp.setState({workspaceId:w.id,activeId:"",snapshot:undefined,history:undefined,loading:false});}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu label="运行模式" mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label="选择角色" buttonProps={{disabled:busy||sending||changingRole,title:busy?"等待当前运行结束后切换角色":role?.name}} trigger={<><span>{role ? `角色：${role.name}` : defaultRoleName}</span><ChevronDown size={12}/></>}>
+    <div ref={composerArea} className={classes("composer-area")}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label="任务项目、运行模式与角色"><Menu label="选择工作区" buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||"选择工作区"}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>切换项目以新建任务</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>添加工作区</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)openWorkspace(w.id);}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label="选择角色" buttonProps={{disabled:busy||sending||changingRole,title:busy?"等待当前运行结束后切换角色":role?.name}} trigger={<><span>{role ? `角色：${role.name}` : defaultRoleName}</span><ChevronDown size={12}/></>}>
       <MenuItem selected={!role} onClick={()=>void changeRole()}>{defaultRoleName}</MenuItem>
       {roles.map(item=><MenuItem key={item.id} title={item.name} selected={role?.id===item.id} onClick={()=>void changeRole(item.id)}><span className={css["workspace-option-name"]}>{item.name}</span></MenuItem>)}
     </Menu></div>
-    {record&&<GoalCard key={record.id} sessionId={record.id} archived={record.archived} lines={snapshot?.widgets["pi-desk-goal"] ?? []}/>}
-    <TodoList key={record?.id} lines={snapshot?.widgets["pi-desk-todo"] ?? []}/>
+    {workspace && (app.modelsError || !app.modelsLoading && !snapshot?.model && !app.catalog?.models.length) &&
+      <div className={css["composer-model-status"]} role={app.modelsError?"alert":"status"}>
+        <span>{app.modelsError || "尚无可用模型。请接入供应商并启用模型。"}</span>
+        {app.modelsError ? <Button size="sm" variant="outline" onClick={()=>void app.loadModels().catch(()=>{})}>重新加载模型</Button>
+          : <Button size="sm" variant="outline" onClick={onSettings}>模型设置</Button>}
+      </div>}
+    {record&&<GoalCard key={`goal-${record.id}`} sessionId={record.id} archived={record.archived} lines={snapshot?.widgets["pi-desk-goal"] ?? []}/>}
+    <TodoList key={`todo-${record?.id}`} lines={snapshot?.widgets["pi-desk-todo"] ?? []}/>
     {Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label="待发送队列"><div className={css["queue-heading"]}><Workflow size={12}/><span>待发送 · {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
         onDragOver={e=>{if(!queueDrag||sending)return;e.preventDefault();e.dataTransfer.dropEffect="move";if(queueDrag.targetId!==item.id)setQueueDrag({...queueDrag,targetId:item.id});}}
         onDrop={e=>{if(!queueDrag)return;e.preventDefault();const id=queueDrag.id;setQueueDrag(undefined);if(id!==item.id)void queueAction(id,"move",item.id);}}>
-        <Menu label={`调整第 ${index+1} 条待发送消息顺序`} className={css["queue-sort-handle"]} trigger={<GripVertical size={14}/>} buttonProps={{title:"拖动排序，或点击上移 / 下移",draggable:!sending,disabled:sending||record!.pending!.length<2,onDragStart:e=>{e.dataTransfer.setData("application/x-pi-desk-queue",item.id);e.dataTransfer.effectAllowed="move";setQueueDrag({id:item.id,targetId:item.id});},onDragEnd:()=>setQueueDrag(undefined)}}><MenuItem disabled={sending||index===0} onClick={()=>void queueAction(item.id,"move",record!.pending![index-1].id)}>上移</MenuItem><MenuItem disabled={sending||index===record!.pending!.length-1} onClick={()=>void queueAction(item.id,"move",record!.pending![index+1].id)}>下移</MenuItem></Menu><span className={css["queue-text"]} title={item.text}><small>{index+1}.</small><span>{item.text||"图片任务"}</span>{item.images.length>0&&<small>{item.images.length} 张图片</small>}{item.paused&&<small>已暂停</small>}</span><div className={css["queue-actions"]}><IconButton icon={Edit} label={`重新编辑第 ${index+1} 条待发送消息`} disabled={sending||composerReady!==record!.id} onClick={()=>void queueAction(item.id,"edit")}/><IconButton icon={ArrowUp} label={`立即发送第 ${index+1} 条待发送消息`} title="立即发送，在当前工具调用结束后处理" disabled={sending} onClick={()=>void queueAction(item.id,"send")}/><IconButton icon={Trash2} label={`删除第 ${index+1} 条待发送消息`} disabled={sending} onClick={()=>void queueAction(item.id,"delete")}/></div></div>)}</div></section>}<div className={classes("composer")} onDragOver={e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); void addFiles(Array.from(e.dataTransfer.files)).then(paths=>{if(paths.length)setText(draftRef.current+" "+paths.map(fileReference).join(" ")+" ");}).catch(app.fail); } }}>
+        <Menu label={`调整第 ${index+1} 条待发送消息顺序`} className={css["queue-sort-handle"]} trigger={<GripVertical size={14}/>} buttonProps={{title:"拖动排序，或点击上移 / 下移",draggable:!sending,disabled:sending||record!.pending!.length<2,onDragStart:e=>{e.dataTransfer.setData("application/x-pi-desk-queue",item.id);e.dataTransfer.effectAllowed="move";setQueueDrag({id:item.id,targetId:item.id});},onDragEnd:()=>setQueueDrag(undefined)}}><MenuItem disabled={sending||index===0} onClick={()=>void queueAction(item.id,"move",record!.pending![index-1].id)}>上移</MenuItem><MenuItem disabled={sending||index===record!.pending!.length-1} onClick={()=>void queueAction(item.id,"move",record!.pending![index+1].id)}>下移</MenuItem></Menu><span className={css["queue-text"]} title={item.text}><small>{index+1}.</small><span>{item.text||"图片任务"}</span>{item.images.length>0&&<small>{item.images.length} 张图片</small>}{item.paused&&<small>已暂停</small>}</span><div className={css["queue-actions"]}><IconButton icon={Edit} label={`重新编辑第 ${index+1} 条待发送消息`} disabled={sending||composerReady!==record!.id} onClick={()=>void queueAction(item.id,"edit")}/><IconButton icon={ArrowUp} label={`立即发送第 ${index+1} 条待发送消息`} title="立即发送，在当前工具调用结束后处理" disabled={sending} onClick={()=>void queueAction(item.id,"send")}/><IconButton icon={Trash2} label={`删除第 ${index+1} 条待发送消息`} disabled={sending} onClick={()=>void queueAction(item.id,"delete")}/></div></div>)}</div></section>}<div className={classes("composer")} onDragOver={e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); insertFiles.current?.(Array.from(e.dataTransfer.files)); } }}>
       {images.length > 0 && <div className={classes("attachment-list")}>{images.map((image,i) => <div key={image.id}>{image.missing ? <span className={classes("inline-error")}>图片丢失：{image.name}</span> : <ImagePreview src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} />}<IconButton icon={X} label={`移除 ${image.name}`} onClick={() => setImages(images.filter((_,j) => i !== j))} /></div>)}</div>}
-      <Editor key={record?.id||workspace?.id} workspaceId={workspace?.id} fileRequest={fileRequest} value={draft} disabled={sending} commands={commands} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?"补充说明或创建下一条任务，@ 引用文件…":"发消息或创建任务，@ 引用文件，/ 调用指令"}/>
-      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label="添加文件或调用指令" trigger={<Plus size={18}/>}><MenuItem onClick={()=>attach.current?.click()}><Paperclip size={16}/>添加图片</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>引用项目文件</MenuItem><MenuSeparator/><MenuLabel>调用指令</MenuLabel>{(snapshot?.resources.prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{mode==="standard"&&<><MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>设置目标 /goal</MenuItem><MenuItem onClick={()=>setText("/todo")}><List size={16}/>待办 /todo</MenuItem></>}</Menu><button className={classes("permission-label")} title={workspace?.remote?"命令在 SSH 远端执行，本机插件与 MCP 在本机运行。目录不构成系统沙箱。":"Agent 可以在本机执行命令。目录不构成系统沙箱。"}><ShieldCheck size={14}/><span>完全权限</span></button></div><div className={classes("composer-options")}><Menu label="选择模型" buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||"选择模型"}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">保存中</small>}<ChevronDown size={12}/></>}><Menu label="模型" buttonProps={{disabled:changing||sending}} trigger={<><span>模型</span><span className={css["model-menu-value"]}>{selectedModel?.name||"未选择"}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>尚无可用模型</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>模型设置</MenuItem></Menu><Menu label="推理等级" buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length&&!app.modelsError,"aria-busy":thinkingLoading||changing}} trigger={<><span>推理等级</span><span className={css["model-menu-value"]}>{thinkingLoading?"加载中":thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?"加载失败":"不可用"}</span>{changing&&<small role="status">保存中</small>}<ChevronRight size={14}/></>}>{app.modelsError&&<><MenuLabel>{app.modelsError}</MenuLabel><MenuItem onClick={()=>void app.loadModels().catch(()=>{})}>重新加载模型</MenuItem><MenuSeparator/></>}{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==thinkingLevel){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e=>{void addFiles(Array.from(e.target.files||[])).catch(app.fail);e.target.value="";}}/>{busy&&<button className={classes("send-button stop-button")} aria-label="停止运行及所有子任务" onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?"加入发送队列":"发送任务"} disabled={sending||changingRole||waitingModel||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
+      {conflict&&<div className={css["draft-conflict"]} role="alert"><span>其他窗口已更改草稿，本窗口的编辑已保留。</span><div><Button size="sm" onClick={()=>void resolveDraft(true)}>保存此窗口草稿</Button><Button size="sm" variant="outline" onClick={()=>void resolveDraft(false)}>使用最新草稿</Button></div></div>}
+      <Editor key={record?.id||workspace?.id} workspaceId={workspace?.id} fileRequest={fileRequest} insertFiles={insertFiles} value={draft} files={draftFiles} disabled={sending||Boolean(record&&composerReady!==record.id)} commands={commands} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?"补充说明或创建下一条任务，@ 引用文件…":"发消息或创建任务，@ 引用文件，/ 调用指令"}/>
+      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label="添加文件或调用指令" trigger={<Plus size={18}/>}><MenuItem disabled={sending} onClick={()=>attach.current?.click()}><Paperclip size={16}/>添加文件或图片</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>引用项目文件</MenuItem><MenuSeparator/><MenuLabel>调用指令</MenuLabel>{(snapshot?.resources.prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{commands.some(command=>command.name==="goal")&&<MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>设置目标 /goal</MenuItem>}{commands.some(command=>command.name==="todo")&&<MenuItem onClick={()=>setText("/todo")}><List size={16}/>待办 /todo</MenuItem>}</Menu></div><div className={classes("composer-options")}><Menu label="选择模型" buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||"选择模型"}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">保存中</small>}<ChevronDown size={12}/></>}><Menu label="模型" buttonProps={{disabled:changing||sending}} trigger={<><span>模型</span><span className={css["model-menu-value"]}>{selectedModel?.name||"未选择"}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{unauthenticatedModels.map(m=><MenuItem key={`${m.provider}/${m.id}`} disabled>{m.name}<small>{m.provider} · 未认证</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>{app.modelsLoading?"正在加载模型…":app.modelsError?"模型加载失败":"尚无可用模型"}</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>模型设置</MenuItem></Menu><Menu label="推理等级" buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length,"aria-busy":thinkingLoading||changing}} trigger={<><span>推理等级</span><span className={css["model-menu-value"]}>{thinkingLoading?"加载中":thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?"加载失败":"不可用"}</span>{changing&&<small role="status">保存中</small>}<ChevronRight size={14}/></>}>{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==thinkingLevel){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden multiple onChange={e=>{insertFiles.current?.(Array.from(e.target.files||[]));e.target.value="";}}/>{(busy||childRecords.length>0)&&<button className={classes("send-button stop-button")} aria-label="停止运行及所有子任务" onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?"加入发送队列":"发送任务"} disabled={sending||changingRole||conflict||modelUnavailable||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
     </div>
       {record && (snapshot||app.loading) && <Stats key={record.id} snapshot={snapshot} tasks={tasks} />}
     </div>
@@ -586,9 +708,9 @@ function FileChanges({messages}:{messages:ChatMessage[]}) {
   if(!files.size)return null;
   return <section className={css["changed-files"]} aria-label="本轮修改文件"><header><FileCode2 size={15}/><strong>本轮修改 {files.size} 个文件</strong></header>{[...files.values()].map(file=><details key={file.path}><summary><File size={14}/><code>{file.path}</code><span>{[file.edit?`编辑 ${file.edit} 次`:"",file.write?`写入 ${file.write} 次`:""].filter(Boolean).join(" · ")}</span><ChevronDown size={12}/></summary>{file.diffs.length?<Code text={file.diffs.join("\n\n")} diff/>:<p>此工具记录未保存可展示的修改内容。</p>}</details>)}<p>依据本轮成功的 edit / write 调用汇总。</p></section>;
 }
-function openSubagent(id:string) {if(useApp.getState().subagentId!==id)useApp.setState({subagentId:id,subagentSnapshot:undefined});}
+function openSubagent(id:string) {if(useApp.getState().subagentId!==id)useApp.setState({subagentId:id,subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});}
 function SubagentEntry({ child, compact = false }: { child: SessionRecord; compact?: boolean }) {
-  const status = { running: "执行中", idle: "已完成", paused: "已暂停", error: "失败" }[child.status];
+  const status = child.outcome==="truncated"?"达到输出上限":child.status==="idle"&&!child.outcome&&!child.sessionPath?"等待执行":{ running: "执行中", idle: "已完成", paused: "已暂停", error: "失败" }[child.status];
   const waiting = useApp(s => s.requests.some(request => questionSessions(request, s.state?.sessions).some(r => r.id === child.id)));
   const progress = useApp(s => s.subagentProgress[child.id]);
   const summary = waiting ? "待回复" : child.status === "running" ? progress : undefined;
@@ -618,13 +740,13 @@ function RunningIndicator({retry,children="正在处理任务…"}:{retry?:Trace
 function SubagentPanel({onClose}:{onClose?:()=>void}) {
   const app=useApp(({snapshot,traces,...subagent})=>subagent),id=app.subagentId,snapshot=app.subagentSnapshot,record=app.state?.sessions.find(record=>record.id===id);
   const [error,setError]=useState("");const scroll=useRef<HTMLDivElement>(null),follow=useRef(true);
-  useEffect(()=>{const controller=new AbortController();setError("");follow.current=true;const load=()=>api<NonNullable<typeof snapshot>>(`/sessions/${id}`,undefined,"GET",controller.signal).then(value=>{if(!controller.signal.aborted&&useApp.getState().subagentId===id)useApp.setState({subagentSnapshot:value});}).catch(error=>{if(!controller.signal.aborted)setError(error.message);});void load();const reconnect=()=>{if(document.visibilityState==="visible")void load();};window.addEventListener("focus",reconnect);return()=>{controller.abort();window.removeEventListener("focus",reconnect);};},[id,app.connected]);
+  useEffect(()=>{const controller=new AbortController();setError("");follow.current=true;let request=0;const load=()=>{const token=++request,before=useApp.getState().subagentSnapshot;return api<NonNullable<typeof snapshot>>(`/sessions/${id}`,undefined,"GET",controller.signal).then(value=>{const current=useApp.getState();if(!controller.signal.aborted&&request===token&&current.subagentId===id&&current.subagentSnapshot===before){setError("");useApp.setState({subagentSnapshot:value});}}).catch(error=>{if(!controller.signal.aborted&&request===token)setError(error.message);});};void load();const reconnect=()=>{if(document.visibilityState==="visible")void load();};window.addEventListener("focus",reconnect);return()=>{controller.abort();window.removeEventListener("focus",reconnect);};},[id,app.connected]);
   useEffect(()=>{if(follow.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;},[snapshot]);
   useEffect(()=>{if(record?.unread&&document.visibilityState==="visible")void api(`/sessions/${id}/read`,{}).catch(app.fail);},[id,record?.unread]);
   const messages=mergeRepeatedErrors(snapshot?.messages||[]).filter(message=>message.role!=="system"),calls=new Map<string,Content>(),results=new Map<string,ChatMessage>();
   for(const message of messages){if(message.role==="toolResult"&&message.toolCallId)results.set(message.toolCallId,message);if(Array.isArray(message.content))for(const part of message.content)if(part.type==="toolCall"&&part.id)calls.set(part.id,part);}
   const status:Record<string,string>={running:"执行中",idle:"已完成",paused:"已暂停",error:"失败"};
-  return <aside className={classes("inspector subagent-panel")} aria-label="子 Agent 对话"><header><div><strong>{record?.title||"子 Agent"}</strong><small>{record&&status[record.status]}{snapshot?.model?` · ${snapshot.model}`:""}</small></div>{onClose&&<IconButton icon={X} label="关闭子 Agent 对话" onClick={onClose}/>}</header>{record?.parentId!==app.activeId&&record?.parentId&&<Button variant="ghost" size="sm" onClick={()=>openSubagent(record.parentId!)}><ArrowLeft size={14}/>返回上一级子任务</Button>}<div ref={scroll} className={css["subagent-messages"]} onScroll={event=>{const element=event.currentTarget;follow.current=element.scrollHeight-element.scrollTop-element.clientHeight<100;}}>{error?<p role="alert" className={css["inline-error"]}>{error}</p>:!snapshot?<p role="status" className={css.muted}>正在加载子任务…</p>:<>{messages.map((message,index)=><Message key={`${message.entryId||message.timestamp}/${index}`} message={message} sessionId={id} readOnly execution={snapshot.execution} busy={record?.status==="running"} calls={calls} results={results}/>)}{record?.status==="running"&&<RunningIndicator retry={snapshot.execution?.retry}>正在执行子任务…</RunningIndicator>}{!messages.length&&<p className={css.muted}>子任务尚无消息。</p>}</>}</div></aside>;
+  return <aside className={classes("inspector subagent-panel")} aria-label="子 Agent 对话"><header><div><strong>{record?.title||"子 Agent"}</strong><small>{record&&(record.outcome==="truncated"?"达到输出上限":status[record.status])}{snapshot?.model?` · ${snapshot.model}`:""}</small></div>{onClose&&<IconButton icon={X} label="关闭子 Agent 对话" onClick={onClose}/>}</header>{record?.parentId!==app.activeId&&record?.parentId&&<Button variant="ghost" size="sm" onClick={()=>openSubagent(record.parentId!)}><ArrowLeft size={14}/>返回上一级子任务</Button>}<div ref={scroll} className={css["subagent-messages"]} onScroll={event=>{const element=event.currentTarget;follow.current=element.scrollHeight-element.scrollTop-element.clientHeight<100;}}>{error&&!snapshot?<p role="alert" className={css["inline-error"]}>{error}</p>:!snapshot?<p role="status" className={css.muted}>正在加载子任务…</p>:<>{messages.map((message,index)=><Message key={`${message.entryId||message.timestamp}/${index}`} message={message} sessionId={id} readOnly execution={snapshot.execution} busy={record?.status==="running"} calls={calls} results={results}/>)}{record?.status==="running"&&<RunningIndicator retry={snapshot.execution?.retry}>正在执行子任务…</RunningIndicator>}{!messages.length&&<p className={css.muted}>{record?.status==="paused"&&!record.userTurns?"任务已暂停，尚无执行记录。":"子任务尚无消息。"}</p>}</>}</div></aside>;
 }
 function ToolCall({call,result,running}:{call?:Content;result?:ChatMessage;running?:boolean}) {
   const args=call?.arguments as Record<string,unknown>|undefined;
@@ -643,8 +765,8 @@ function Message({message,execution,footer,busy,calls,results,sessionId,readOnly
   const mutate=async(resend=false)=>{const app=useApp.getState();if(!action||!message.entryId||pending)return;setPending(true);setError("");try{await api(`/sessions/${app.activeId}/message`,{operation:resend?"resend":action,entryId:message.entryId,text:action==="edit"?text:undefined});setAction(undefined);await app.refresh();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   if(message.role==="compactionSummary")return <details className={css["compaction-divider"]} data-message-role={message.role} data-message-id={message.entryId}><summary aria-label="上下文已压缩，展开或收起压缩摘要"><span className={css["compaction-label"]}><ChevronRight size={14}/><strong>上下文已压缩</strong>{message.tokensBefore!==undefined&&<span>· 压缩前 {message.tokensBefore.toLocaleString("zh-CN")}</span>}{message.estimatedTokensAfter!==undefined&&<span>· 压缩后约 {message.estimatedTokensAfter.toLocaleString("zh-CN")}</span>}{message.timestamp!==undefined&&<time dateTime={new Date(message.timestamp).toISOString()}>· {new Date(message.timestamp).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})}</time>}</span></summary><div className={css["compaction-summary"]}><Markdown text={message.summary||""}/></div></details>;
   if(message.role==="toolResult")return calls.has(message.toolCallId||"")?null:<ToolCall result={message}/>;
-  return <article className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>思考过程<ChevronDown size={12}/></summary><Markdown text={part.thinking||""}/></details>:part.type==="toolCall"&&part.name==="subagent"&&(part.arguments as {action?:string} | undefined)?.action!=="list_roles"?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt="消息附件"/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> · 连续出现 {message.errorCount} 次</small>}</p>}</div>
-    {message.contextExcluded&&!message.errorMessage?.startsWith("Connection error.")&&<p className={css["excluded-note"]}>已从上下文排除</p>}
+  return <article className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>思考过程<ChevronDown size={12}/></summary><Markdown text={part.thinking||""} sessionId={sessionId}/></details>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt="消息附件"/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> · 连续出现 {message.errorCount} 次</small>}</p>}</div>
+    {message.manuallyExcluded&&<p className={css["excluded-note"]}>已从上下文排除</p>}
     {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?"用户消息操作":"回复操作"}><IconButton icon={copied?Check:Copy} label={copied?"已复制":"复制"} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label="编辑" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label="删除" disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label="从上下文中排除" disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={`从此${noun}创建分支`} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{new Date(message.timestamp).toLocaleString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false})}</time>}</span></div>}
     <Dialog open={Boolean(action)} onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?`编辑${noun}`:action==="delete"?`删除${noun}`:"从上下文中排除"}</DialogTitle><DialogDescription>{action==="edit"?canResend?"保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。":"保存后，后续轮次将使用修改后的内容，不会自动重新执行。":action==="delete"?`从当前对话及后续上下文移除这条${noun}。Pi 原始历史记录仍会保留。`:`保留这条${noun}在页面中的显示，后续模型请求不再使用它。`}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={`${noun}内容`} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>取消</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?"正在保存…":action==="edit"?"保存修改":action==="delete"?"确认删除":"确认排除"}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>保存并重发</Button>}</DialogFooter></DialogContent></Dialog>
   </article>;
@@ -722,7 +844,7 @@ function Trajectory() {
   const close=()=>{setSelectedId(undefined);requestAnimationFrame(()=>{if(anchor.current?.isConnected)anchor.current.focus({preventScroll:true});});};
   return <section id="panel-trajectory" role="tabpanel" aria-labelledby="tab-trajectory" className={classes("trajectory")} aria-label="轨迹"><div className={css["trace-controls"]}><span>{search?`${filtered.length} / ${rows.length}`:rows.length} 条记录</span><div className={css["trace-search"]}><Search size={14}/><Input aria-label="搜索轨迹" placeholder="搜索" value={search} onChange={e=>setSearch(e.target.value)}/></div></div><div className={css["trace-body"]} ref={bodyRef}><div className={css["trace-rows"]} role="list" aria-label="轨迹记录">{!filtered.length&&<Empty icon={Workflow} title={search?"没有匹配的记录":"当前会话暂无轨迹"}><p>发送任务后，可在这里检查模型消息与工具调用。</p></Empty>}{filtered.slice(0,visible).map(row=><div className={css["trace-row"]} role="listitem" key={row.id}><button type="button" data-trace-id={row.id} className={selected?.id===row.id?css["trace-selected"]:undefined} aria-expanded={selected?.id===row.id} title={row.label.slice(0,1000)} onClick={e=>{anchor.current=e.currentTarget;if(selected?.id===row.id)close();else setSelectedId(row.id);}}><small className={css["trace-round"]}>{row.round?`第 ${row.round} 轮`:""}</small><span className={classes(`trace-kind kind-${row.kind}`)}>{row.kind}</span><span className={css["trace-label"]}>{row.label}</span>{measured(row.duration)&&<small className={css["trace-duration"]}>{time(row.duration)}</small>}</button></div>)}{filtered.length>visible&&<Button variant="ghost" onClick={()=>setVisible(n=>n+200)}>加载更多（剩余 {filtered.length-visible} 条）</Button>}</div>{selected&&wide&&<><ResizeHandle label="调整轨迹详情宽度" value={detailWidth} min={280} max={640} direction={-1} onChange={setDetailWidth}/><aside className={css["trace-detail"]} style={{width:detailWidth}} ref={detailRef} tabIndex={-1} aria-label="轨迹详情" onKeyDown={e=>{if(e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();close();}}}><TraceDetail key={selected.id} row={selected} onClose={close}/></aside></>}</div><Dialog open={Boolean(selected&&!wide)} onOpenChange={open=>{if(!open)close();}}><DialogContent className={css["trace-detail-dialog"]}><DialogHeader><DialogTitle>轨迹详情</DialogTitle><DialogDescription>已保存的 Pi 消息与运行事件</DialogDescription></DialogHeader>{selected&&<TraceDetail key={selected.id} row={selected}/>}</DialogContent></Dialog></section>;
 }
-type FileData={path:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdf?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
+type FileData={path:string;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdf?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
 function inspectorLayout(id?:string){try{const saved=JSON.parse(localStorage.getItem("pi-desk.layout."+id)||"{}");return {paths:Array.isArray(saved.paths)?saved.paths.filter((p:unknown)=>typeof p==="string").slice(0,20) as string[]:[],active:typeof saved.active==="string"&&(!saved.tab||saved.tab==="files")?saved.active:"",view:saved.view==="source"?"source":"preview",expanded:Array.isArray(saved.expanded)?saved.expanded.filter((p:unknown)=>typeof p==="string").slice(0,100) as string[]:[]};}catch{return {paths:[] as string[],active:"",view:"preview",expanded:[] as string[]};}}
 const normalizeFile=(file:FileData)=>({...file,path:file.path.replace(/\\/g,"/"),entries:file.entries?.map(entry=>({...entry,path:entry.path.replace(/\\/g,"/")}))});
 function PdfPreview({base64}:{base64:string}){
@@ -781,11 +903,11 @@ function BrowserPanel({tab,onTabs,onCapture}:{tab:BrowserTab;onTabs:(tabs:Browse
     }
   };
   return <section className={css["browser-panel"]} role="tabpanel" aria-label="浏览器">
-    <form className={css["browser-toolbar"]} onSubmit={e=>{e.preventDefault();if(address.trim())command("navigate",{url:/^https?:\/\//i.test(address.trim())?address.trim():"https://"+address.trim()});}}><IconButton icon={ArrowLeft} label="浏览器后退" disabled={!selected||pending} onClick={()=>command("back")}/><IconButton icon={ArrowRight} label="浏览器前进" disabled={!selected||pending} onClick={()=>command("forward")}/><IconButton icon={RotateCcw} label="刷新浏览器页面" disabled={!selected||pending} onClick={()=>command("reload")}/><IconButton icon={Search} label="点选网页元素" aria-pressed={picking} disabled={!canPick||pending||!frame||frame.url==="about:blank"} onClick={()=>{setPicking(!picking);setError("");if(!picking)screen.current?.focus();}}/><Input aria-label="浏览器地址" placeholder="输入网址" value={address} onChange={e=>setAddress(e.target.value)} disabled={!available}/><IconButton icon={ArrowRight} label="打开网址" type="submit" disabled={!available||!address.trim()||pending}/></form>
+    <form className={css["browser-toolbar"]} onSubmit={e=>{e.preventDefault();const value=address.trim();if(value)command("navigate",{url:/^https?:\/\//i.test(value)?value:(/^(?:localhost|127(?:\.\d+){3}|\[::1\])(?=[:/]|$)/i.test(value)?"http://":"https://")+value});}}><IconButton icon={ArrowLeft} label="浏览器后退" disabled={!selected||pending} onClick={()=>command("back")}/><IconButton icon={ArrowRight} label="浏览器前进" disabled={!selected||pending} onClick={()=>command("forward")}/><IconButton icon={RotateCcw} label="刷新浏览器页面" disabled={!selected||pending} onClick={()=>command("reload")}/><IconButton icon={Search} label="点选网页元素" aria-pressed={picking} disabled={!canPick||pending||!frame||frame.url==="about:blank"} onClick={()=>{setPicking(!picking);setError("");if(!picking)screen.current?.focus();}}/><Input aria-label="浏览器地址" placeholder="输入网址" value={address} onChange={e=>setAddress(e.target.value)} disabled={!available}/><IconButton icon={ArrowRight} label="打开网址" type="submit" disabled={!available||!address.trim()||pending}/></form>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
     <div ref={viewport} className={css["browser-viewport"]}>
       {picking&&<p className={css["browser-pick-hint"]} role="status">{pending?"正在截取元素…":"点击网页元素以添加到草稿。Enter 选中画面中心，Esc 退出。"}</p>}
-      {frame?.id===selected?<textarea ref={screen} className={css["browser-screen"]} data-picking={picking||undefined} aria-label={picking?"点选元素，或按 Enter 选中画面中心":"浏览器页面，点击后可输入或滚动"} defaultValue="" spellCheck={false} style={{backgroundImage:`url("${frame.image}")`}}
+      {frame?.id===selected&&frame.url==="about:blank"?<div className={css["browser-blank"]}><Search size={22}/><span>在地址栏输入网址</span></div>:frame?.id===selected?<textarea ref={screen} className={css["browser-screen"]} data-picking={picking||undefined} aria-label={picking?"点选元素，或按 Enter 选中画面中心":"浏览器页面，点击后可输入或滚动"} defaultValue="" spellCheck={false} style={{backgroundImage:`url("${frame.image}")`}}
         onPointerDown={e=>{if(e.button!==0)return;const rect=e.currentTarget.getBoundingClientRect();const x=(e.clientX-rect.left)*frame.width/rect.width,y=(e.clientY-rect.top)*frame.height/rect.height;if(picking){e.preventDefault();void pick(x,y);}else command("pointer",{x,y});}}
         onChange={e=>{if((e.nativeEvent as InputEvent).isComposing)return;if(e.target.value&&!picking)command("keyboard",{text:e.target.value});e.target.value="";}}
         onKeyDown={e=>{if(picking){if(e.key==="Tab")return;e.stopPropagation();e.preventDefault();if(e.key==="Escape"&&!pending){setPicking(false);setError("");}else if(e.key==="Enter")void pick(frame.width/2,frame.height/2);return;}if(e.nativeEvent.isComposing||["Shift","Control","Alt","Meta","Dead","Process"].includes(e.key))return;if(e.key==="Tab"||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="v")return;e.stopPropagation();if(e.key.length===1&&!e.ctrlKey&&!e.metaKey&&!e.altKey)return;e.preventDefault();command("keyboard",{key:[e.ctrlKey?"Control":"",e.metaKey?"Meta":"",e.altKey?"Alt":"",e.shiftKey?"Shift":"",e.key===" "?"Space":e.key].filter(Boolean).join("+")});}}
@@ -802,10 +924,16 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   const defaultPanel=openingFile||files.length?"file":filesOpen?"files":lastBrowser?`browser:${lastBrowser.id}`:"start";
   const panel=selectedPanel==="start"?defaultPanel:selectedPanel;
   const browser=browserEnabled?browsers.find(tab=>panel===`browser:${tab.id}`):undefined;
-  const showBrowser=(tab:BrowserTab)=>{selection.current++;setPending(false);setBrowsers(tabs=>tabs.some(t=>t.id===tab.id)?tabs.map(t=>t.id===tab.id?tab:t):[...tabs,tab]);setPanel(`browser:${tab.id}`);};
+  const showBrowser=(tab:BrowserTab)=>{selection.current++;setPending(false);setBrowsers(tabs=>tabs.some(t=>t.id===tab.id)?tabs:[...tabs,tab]);setPanel(`browser:${tab.id}`);};
   useEffect(()=>{
-    const request=app.browserRequest;if(!request||!browserEnabled)return;const controller=new AbortController();
-    const opening=api<{tabs:(BrowserTab&{owned:boolean})[]}>("/browser",undefined,"GET",controller.signal).then(status=>request.url?(!request.fresh&&status.tabs.find(t=>t.url===request.url||t.requestedUrl===request.url))||api<BrowserTab>("/browser",{action:"open",url:request.url},"POST",controller.signal):request.id?status.tabs.find(t=>t.id===request.id):status.tabs.filter(t=>t.owned).at(-1)||status.tabs.at(-1));
+    const request=app.browserRequest;if(!request||!browserEnabled)return;
+    if(request.id){
+      showBrowser({id:request.id,url:"",title:""});
+      useApp.setState({browserRequest:undefined});
+      return;
+    }
+    const controller=new AbortController();
+    const opening=api<{tabs:(BrowserTab&{owned:boolean})[]}>("/browser",undefined,"GET",controller.signal).then(status=>request.url?(!request.fresh&&status.tabs.find(t=>t.url===request.url||t.requestedUrl===request.url))||api<BrowserTab>("/browser",{action:"open",url:request.url},"POST",controller.signal):undefined);
     void opening.then(tab=>{if(!controller.signal.aborted&&tab)showBrowser(tab);}).catch(e=>{if(!controller.signal.aborted)app.fail(e);}).finally(()=>{if(!controller.signal.aborted&&useApp.getState().browserRequest===request)useApp.setState({browserRequest:undefined});});return()=>controller.abort();
   },[app.browserRequest,browserEnabled]);
   useEffect(()=>{if(!browserEnabled&&panel.startsWith("browser:"))setPanel("start");},[browserEnabled,panel]);
@@ -814,96 +942,201 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   const [showTree,setShowTree]=useState(false);const treeId=useId(),previewTree=useRef<HTMLElement>(null);
   const epoch=useRef(0),selection=useRef(0),lastPath=useRef("");const tabList=useRef<HTMLDivElement>(null);
   useEffect(()=>{tabList.current?.querySelector('[role="tab"][aria-selected="true"]')?.parentElement?.scrollIntoView({block:"nearest",inline:"nearest"});},[active,files.length,panel,browsers.length]);
-  const newBrowser=async()=>{setPending(true);try{const tab=await api<{id:string;url:string}>("/browser",{action:"open"});showBrowser({...tab,title:""});}catch(e){app.fail(e);}finally{setPending(false);}};
+  const newBrowser=async()=>{if(app.agentTab)useApp.setState({followBrowser:false});setPending(true);try{const tab=await api<{id:string;url:string}>("/browser",{action:"open"});showBrowser({...tab,title:""});}catch(e){app.fail(e);}finally{setPending(false);}};
   const closeBrowser=async(id:string)=>{try{await api("/browser",{action:"close",id});setBrowsers(tabs=>tabs.filter(t=>t.id!==id));if(panel===`browser:${id}`)setPanel("start");}catch(e){app.fail(e);}};
   const syncBrowsers=(tabs:BrowserTab[])=>{setBrowsers(current=>current.flatMap(tab=>{const next=tabs.find(t=>t.id===tab.id);return next?[next]:[];}));if(panel.startsWith("browser:")&&!tabs.some(tab=>panel===`browser:${tab.id}`))setPanel("start");};
   const read=async(path:string)=>normalizeFile(await api<FileData>(`/files/${workspace!.id}/preview`,{path}));
   const list=async(path:string)=>normalizeFile(await api<FileData>(`/files/${workspace!.id}?path=${encodeURIComponent(path)}`));
   const loadDirectory=async(path:string)=>{if(!workspace)return;const generation=epoch.current;setLoadingDirs(value=>[...value,path]);try{const result=await list(path);if(generation===epoch.current)setDirectories(value=>({...value,[result.path]:result}));}catch(e){if(generation===epoch.current){lastPath.current=path;setError((e as Error).message);}}finally{if(generation===epoch.current)setLoadingDirs(value=>value.filter(p=>p!==path));}};
-  useEffect(()=>{if(!showTree||!path||!workspace||/^(?:[A-Za-z]:|\/)/.test(path))return;const parts=path.split("/").slice(0,-1),parents=parts.map((_,i)=>parts.slice(0,i+1).join("/"));setExpanded(value=>[...new Set([...value,...parents])]);for(const path of ["",...parents])if(!directories[path])void loadDirectory(path);},[showTree,path,workspace?.id]);
+  useEffect(()=>{if(!showTree||!path||!workspace||/^(?:[A-Za-z]:|\/)/.test(path))return;const parts=path.split("/").slice(0,-1),parents=parts.map((_,i)=>parts.slice(0,i+1).join("/"));setExpanded(value=>[...new Set([...value,...parents])]);},[showTree,path,workspace?.id]);
   useEffect(()=>{if(showTree)previewTree.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({block:"nearest"});},[showTree,active,directories]);
-  const open=async(path:string)=>{if(!workspace)return;const generation=epoch.current,token=++selection.current;lastPath.current=path;setPanel(path?"file":"files");setError("");setPending(true);try{const file=await read(path);if(generation!==epoch.current||token!==selection.current)return;if(file.entries){setFilesOpen(true);setPanel("files");setDirectories(value=>({...value,[file.path]:file}));setExpanded(value=>[...new Set([...value,...file.path.split("/").map((_,i)=>file.path.split("/").slice(0,i+1).join("/"))])]);}else{const existing=files.find(f=>f.id===active&&f.path===file.path)||files.find(f=>f.path===file.path),item={...file,id:existing?existing.id:localId(),version:Date.now()};setFiles(value=>value.some(f=>f.id===item.id)?value.map(f=>f.id===item.id?item:f):[...value,item]);setActive(item.id);if(!existing&&/\.html?$/i.test(file.path))setFileView("preview");setPanel("file");}}catch(e){if(generation===epoch.current&&token===selection.current)setError((e as Error).message);}finally{if(generation===epoch.current&&token===selection.current)setPending(false);}};
-  useEffect(()=>{
-    const generation=++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);setDirectories({});setError("");setLoadingDirs([]);setPending(Boolean(workspace));
+  const open=async(target:string)=>{
     if(!workspace)return;
-    if(workspace.remote&&!workspace.remote.connected){setPending(false);setError("SSH 未连接，连接后可浏览远端文件。");return;}
-    const saved=inspectorLayout(workspace.id);setFileView(saved.view);setExpanded(saved.expanded);
-    void Promise.all([Promise.allSettled(["",...saved.expanded].map(list)),Promise.allSettled(saved.paths.map(read))]).then(([dirs,previews])=>{if(generation!==epoch.current)return;const loaded=previews.flatMap(r=>r.status==="fulfilled"&&!r.value.entries?[r.value]:[]).map(file=>({...file,id:localId(),version:Date.now()}));setFiles(loaded);setDirectories(Object.fromEntries(dirs.flatMap(r=>r.status==="fulfilled"?[[r.value.path,r.value]]:[])));setActive((loaded.find(f=>f.path===saved.active.replace(/\\/g,"/"))||loaded.at(-1))?.id||"");if(dirs[0].status==="rejected")setError(String(dirs[0].reason.message));setPending(false);setReady(workspace.id);});
+    const generation=epoch.current,token=++selection.current;
+    lastPath.current=target;setError("");setPending(true);setPanel(target?"file":"files");
+    const current=files.find(f=>f.path===target);
+    if(current)setActive(current.id);
+    try{
+      const data=await read(target);
+      if(generation!==epoch.current||token!==selection.current)return;
+      if(data.entries){
+        setFilesOpen(true);setPanel("files");setDirectories(value=>({...value,[data.path]:data}));
+        setExpanded(value=>[...new Set([...value,...data.path.split("/").map((_,i)=>data.path.split("/").slice(0,i+1).join("/"))])]);
+      }else{
+        const existing=current||files.find(f=>f.path===data.path);
+        const item={...data,id:existing?.id||localId(),version:Date.now()};
+        setFiles(value=>existing?value.map(f=>f.id===existing.id?item:f):[...value,item]);setActive(item.id);
+        if(!existing&&/\.html?$/i.test(data.path))setFileView("preview");
+      }
+    }catch(e){
+      if(generation!==epoch.current||token!==selection.current)return;
+      const message=(e as Error).message;
+      if(!target)setError(message);
+      else{
+        const item={path:target,id:current?.id||localId(),version:-1,error:message};
+        setFiles(value=>current?value.map(f=>f.id===current.id?item:f):[...value,item]);setActive(item.id);
+      }
+    }finally{if(generation===epoch.current&&token===selection.current)setPending(false);}
+  };
+  useEffect(()=>{
+    ++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);setDirectories({});setError("");setLoadingDirs([]);setPending(false);
+    if(!workspace)return;
+    if(workspace.remote&&!workspace.remote.connected){setError("SSH 未连接，连接后可浏览远端文件。");return;}
+    const saved=inspectorLayout(workspace.id),tabs=saved.paths.map(p=>({path:p.replace(/\\/g,"/"),id:localId(),version:0}));
+    setFiles(tabs);setActive((tabs.find(f=>f.path===saved.active.replace(/\\/g,"/"))||tabs.at(-1))?.id||"");
+    setFileView(saved.view);setExpanded(saved.expanded);setReady(workspace.id);
     return()=>{epoch.current++;};
   },[workspace?.id,workspace?.remote?.connected]);
+  useEffect(()=>{
+    if(ready!==workspace?.id||request)return;
+    if(!pending && panel==="file"&&file?.version===0)void open(file.path);
+  },[panel,active,ready,request,file?.version,pending]);
+  useEffect(()=>{
+    if(ready && ready===workspace?.id && (panel==="files" || panel==="file"&&showTree)){
+      for(const dir of ["",...expanded.filter(Boolean)])if(!directories[dir]&&!loadingDirs.includes(dir))void loadDirectory(dir);
+    }
+  },[panel,showTree,ready,expanded]);
   useEffect(()=>{if(workspace&&ready===workspace.id)localStorage.setItem("pi-desk.layout."+workspace.id,JSON.stringify({tab:"files",paths:files.map(f=>f.path).slice(-20),active:path,view:fileView,expanded}));},[workspace?.id,ready,files,active,fileView,expanded]);
   useEffect(()=>{if(request&&request.workspaceId===workspace?.id&&ready===workspace.id){if(!request.path){setFilesOpen(true);setPanel("files");}void open(request.path);onRequestHandled?.();}},[request,ready,workspace?.id]);
   const absolute=path&&workspace?(resolveLink(path,workspace.path) as {path?:string})?.path||path:workspace?.path||"";
   const shownPath=workspace?.path.includes("\\")?absolute.replace(/\//g,"\\"):absolute;
   const closeFile=(id:string)=>{selection.current++;setPending(false);setError("");setFiles(value=>value.filter(f=>f.id!==id));if(id===active){const index=files.findIndex(f=>f.id===id);const next=files[index-1]?.id||files[index+1]?.id||"";setActive(next);if(!next&&panel==="file")setPanel("start");}};
-  const select=(id:string)=>{if(id)setActive(id);else setFilesOpen(true);setPanel(id?"file":"files");selection.current++;setPending(false);setError("");};
-  const tree=(path:string):ReactNode=><ul className={css["file-tree"]}>{directories[path]?.entries?.map(entry=><li key={entry.path}><button className={classes(`file-row ${entry.path===path?"file-row-active":""}`)} title={entry.path} data-resource-path={entry.directory?undefined:entry.path} aria-current={entry.path===path?"true":undefined} aria-expanded={entry.directory?expanded.includes(entry.path):undefined} aria-busy={loadingDirs.includes(entry.path)} onClick={()=>{setError("");if(entry.directory){setExpanded(value=>value.includes(entry.path)?value.filter(p=>p!==entry.path):[...value,entry.path]);if(!directories[entry.path]&&!loadingDirs.includes(entry.path))void loadDirectory(entry.path);}else void open(entry.path);}}>{loadingDirs.includes(entry.path)?<LoaderCircle size={16} className={css.spin}/>:entry.directory?(expanded.includes(entry.path)?<FolderOpen size={16}/>:<Folder size={16}/>):<File size={16}/>}<span>{entry.name}</span></button>{entry.directory&&expanded.includes(entry.path)&&(directories[entry.path]?tree(entry.path):!loadingDirs.includes(entry.path)&&<p className={css["file-tree-note"]}>无法读取目录，请刷新后重试。</p>)}</li>)}{directories[path]?.entries?.length===0&&<li className={css["file-tree-note"]}>空文件夹</li>}</ul>;
+  const select=(id:string)=>{if(app.agentTab)useApp.setState({followBrowser:false});if(id)setActive(id);else setFilesOpen(true);setPanel(id?"file":"files");selection.current++;setPending(false);setError("");};
+  const tree=(directory:string):ReactNode=><ul className={css["file-tree"]}>{directories[directory]?.entries?.map(entry=><li key={entry.path}><button className={classes(`file-row ${entry.path===path?"file-row-active":""}`)} title={entry.path} data-resource-path={entry.directory?undefined:entry.path} aria-current={entry.path===path?"true":undefined} aria-expanded={entry.directory?expanded.includes(entry.path):undefined} aria-busy={loadingDirs.includes(entry.path)} onClick={()=>{setError("");if(entry.directory){setExpanded(value=>value.includes(entry.path)?value.filter(p=>p!==entry.path):[...value,entry.path]);}else void open(entry.path);}}>{entry.directory&&<ChevronRight size={12} className={css["folder-chevron"]}/>} {loadingDirs.includes(entry.path)?<LoaderCircle size={16} className={css.spin}/>:entry.directory?(expanded.includes(entry.path)?<FolderOpen size={16}/>:<Folder size={16}/>):<File size={16}/>}<span>{entry.name}</span></button>{entry.directory&&expanded.includes(entry.path)&&(directories[entry.path]?tree(entry.path):!loadingDirs.includes(entry.path)&&<p className={css["file-tree-note"]}>无法读取目录，请刷新后重试。</p>)}</li>)}{directories[directory]?.entries?.length===0&&<li className={css["file-tree-note"]}>空文件夹</li>}</ul>;
   return <aside ref={inspectorRef} className={css.inspector} aria-label="右侧文件与浏览器面板" onKeyDown={e=>{if(e.key==="Escape"&&panel==="file"&&showTree){e.preventDefault();e.stopPropagation();setShowTree(false);document.getElementById(treeId+"-toggle")?.focus();}}}><div className={css["document-header"]}><div className={css["document-tabs"]} ref={tabList} role="tablist" aria-label="工具标签" onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const tabs=[...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')],index=tabs.indexOf(e.target as HTMLButtonElement),next=e.key==="Home"?0:e.key==="End"?tabs.length-1:(index+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].click();tabs[next].focus();}}>
     {panel==="start"&&<div className={css.active}><button role="tab" aria-selected="true"><Activity size={16}/><span>开始</span></button><IconButton icon={X} label="关闭开始页" onClick={onClose}/></div>}
     {filesOpen&&<div className={panel==="files"?css.active:""}><button role="tab" aria-selected={panel==="files"} tabIndex={panel==="files"?0:-1} onClick={()=>select("")}><Folder size={16}/><span>工作区文件</span></button><IconButton icon={X} label="关闭工作区文件" onClick={()=>{setFilesOpen(false);if(panel==="files")setPanel("start");}}/></div>}
     {files.map(f=><div key={f.id} className={panel==="file"&&f.id===active?css.active:""}><button role="tab" aria-selected={panel==="file"&&f.id===active} tabIndex={panel==="file"&&f.id===active?0:-1} title={f.path} onClick={()=>select(f.id)}>{/\.(?:md|markdown)$/i.test(f.path)?<span aria-hidden="true" className={css["file-type-icon"]}>MD</span>:<File size={15}/>}<span>{f.name||f.path.split("/").at(-1)}</span></button><IconButton icon={X} label={`关闭 ${f.name||f.path}`} onClick={()=>closeFile(f.id)}/></div>)}
-    {browserEnabled&&browsers.map(tab=><div key={tab.id} className={browser?.id===tab.id?css.active:""}><button role="tab" aria-selected={browser?.id===tab.id} tabIndex={browser?.id===tab.id?0:-1} title={tab.url} onClick={()=>setPanel(`browser:${tab.id}`)}><LayoutPanelLeft size={15}/><span>{tab.title||"新建浏览器"}</span></button><IconButton icon={X} label={`关闭浏览器：${tab.title||"新建浏览器"}`} onClick={()=>void closeBrowser(tab.id)}/></div>)}
-    </div><Menu label="打开工具" className={css["document-add"]} trigger={<Plus size={16}/>}><MenuItem disabled={!workspace} onClick={()=>select("")}><FolderOpen size={16}/>工作区文件</MenuItem>{browserEnabled&&<MenuItem disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={16}/>新建浏览器</MenuItem>}</Menu><div className={css["document-actions"]}>{onExpand&&<IconButton icon={Expand} label={full?"还原右侧面板":"最大化右侧面板"} onClick={onExpand}/>} {onClose&&<IconButton icon={PanelRightClose} label="收起右侧面板" onClick={onClose}/>}</div></div>
-    {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label="开始"><div className={css["inspector-start-actions"]}><Activity size={56}/><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>工作区文件</strong><small>浏览会话工作区的文件</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>新建浏览器</strong><small>打开网页，与 Agent 协同操作</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers} onCapture={onBrowserCapture}/>:!workspace?<Empty icon={FolderOpen} title="尚未选择工作区"/>:<>
-    <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.path:shownPath}</span>{panel==="file"&&path&&<small>{file?.pdf?"PDF":file?.image?"图片":isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||"文本"}</small>}<IconButton icon={RotateCcw} label={panel==="file"?"刷新文件":"刷新文件列表"} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&(isMarkdown||isHtml)&&<Menu label="文件显示方式" className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?"远端 HTML 暂不支持网页效果":file.unsupported||"当前文件不支持网页效果":undefined} onClick={()=>setFileView("preview")}>{isHtml?"网页效果":"Markdown 预览"}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>源代码</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?"隐藏目录树":"显示目录树"} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>setShowTree(!showTree)}/></>}</div>
-    <div className={css["file-preview-body"]}>{error?<div className={css["file-error"]} role="alert"><p>无法预览文件：{error}</p><Button variant="outline" size="sm" onClick={()=>void open(lastPath.current)}>重试</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>正在读取…</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):"工作区文件"}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title="HTML 网页预览" sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
+    {browserEnabled&&browsers.map(tab=><div key={tab.id} className={browser?.id===tab.id?css.active:""}><button role="tab" aria-selected={browser?.id===tab.id} tabIndex={browser?.id===tab.id?0:-1} title={tab.url} onClick={()=>{useApp.setState({followBrowser:tab.id===app.agentTab});setPanel(`browser:${tab.id}`);}}><LayoutPanelLeft size={15}/><span>{tab.title||"新建浏览器"}</span></button><IconButton icon={X} label={`关闭浏览器：${tab.title||"新建浏览器"}`} onClick={()=>void closeBrowser(tab.id)}/></div>)}
+    </div><Menu label="打开工具" className={css["document-add"]} trigger={<Plus size={16}/>}>{app.agentTab&&browserEnabled&&<MenuItem selected={app.followBrowser!==false} onClick={()=>useApp.setState({followBrowser:true,browserRequest:{id:app.agentTab,version:Date.now()}})}>跟随 Agent 浏览器</MenuItem>}<MenuItem disabled={!workspace} onClick={()=>select("")}><FolderOpen size={16}/>工作区文件</MenuItem>{browserEnabled&&<MenuItem disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={16}/>新建浏览器</MenuItem>}</Menu><div className={css["document-actions"]}>{onExpand&&<IconButton icon={Expand} label={full?"还原右侧面板":"最大化右侧面板"} onClick={onExpand}/>} {onClose&&<IconButton icon={PanelRightClose} label="收起右侧面板" onClick={onClose}/>}</div></div>
+    {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label="开始"><div className={css["inspector-start-actions"]}><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>工作区文件</strong><small>浏览会话工作区的文件</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>新建浏览器</strong><small>打开网页，与 Agent 协同操作</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers} onCapture={onBrowserCapture}/>:!workspace?<Empty icon={FolderOpen} title="尚未选择工作区"/>:<>
+    <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.name:path}</span>{panel==="file"&&path&&<small>{file?.pdf?"PDF":file?.image?"图片":isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||"文本"}</small>}<IconButton icon={RotateCcw} label={panel==="file"?"刷新文件":"刷新文件列表"} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&(isMarkdown||isHtml)&&<Menu label="文件显示方式" className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?"远端 HTML 暂不支持网页效果":file.unsupported||"当前文件不支持网页效果":undefined} onClick={()=>setFileView("preview")}>{isHtml?"网页效果":"Markdown 预览"}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>源代码</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?"隐藏目录树":"显示目录树"} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>setShowTree(!showTree)}/></>}</div>
+    <div className={css["file-preview-body"]}>{(error||panel==="file"&&file?.error)?<div className={css["file-error"]} role="alert"><p>无法预览文件：{error||file?.error}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current)}>重试</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>正在读取…</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):"工作区文件"}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title="HTML 网页预览" sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
     {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label="目录树">{tree("")}</aside>}</div>
     </>}<ResourceMenu host={inspectorRef} workspace={workspace} resolve={event=>{const row=(event.target as Element).closest<HTMLElement>("[data-resource-path]");return row&&workspace?resolveLink(row.dataset.resourcePath!,workspace.path):undefined;}}/></aside>;
 }
 
 function SchedulesDialog({open,onOpenChange}:{open:boolean;onOpenChange:(open:boolean)=>void}) {
   const app=useApp();const [editing,setEditing]=useState<Partial<ScheduledTask>>();const [removing,setRemoving]=useState<ScheduledTask>();const [pending,setPending]=useState(false);const [error,setError]=useState("");const [timezone,setTimezone]=useState("");
-  useEffect(()=>{let alive=true;if(open){setError("");void Promise.all([app.loadModels(),api<{timezone:string}>("/schedules").then(r=>{if(alive)setTimezone(r.timezone);})]).catch(e=>{if(alive)setError(e.message);});}return()=>{alive=false;};},[open]);
-  const tasks=app.state?.schedules||[];const [modelOptions,setModelOptions]=useState<Catalog["models"]>(app.catalog?.models||[]);
-  useEffect(()=>{let alive=true;setModelOptions([]);if(editing?.workspaceId)void api<Catalog>(`/models?workspaceId=${encodeURIComponent(editing.workspaceId)}`).then(c=>{if(alive)setModelOptions(c.models);}).catch(e=>{if(alive)setError(e.message);});return()=>{alive=false;};},[editing?.workspaceId]);
-  const edit=(task?:ScheduledTask)=>{setError("");setEditing(task?{...task}:{name:"",prompt:"",workspaceId:app.state?.workspaces.find(w=>w.id===app.workspaceId&&!w.hidden)?.id||app.state?.workspaces.find(w=>!w.hidden)?.id,model:app.snapshot?.model||modelOptions[0]&&`${modelOptions[0].provider}/${modelOptions[0].id}`||"",mode:"standard",thinking:"off",frequency:"daily",time:"09:00",weekday:1,enabled:true});};
+  useEffect(()=>{let alive=true;if(open){setError("");void api<{timezone:string}>("/schedules").then(r=>{if(alive)setTimezone(r.timezone);}).catch(e=>{if(alive)setError(e.message);});}return()=>{alive=false;};},[open]);
+  const tasks=app.state?.schedules||[];
+  const [modelOptions,setModelOptions]=useState<Catalog["models"]>();
+  const workspaceId=editing?.workspaceId;
+  useEffect(()=>{
+    setModelOptions(undefined);
+    if(!workspaceId)return;
+    const controller=new AbortController();
+    void api<Catalog>(`/models?workspaceId=${encodeURIComponent(workspaceId)}`,undefined,"GET",controller.signal).then(c=>{
+      if(controller.signal.aborted)return;
+      setModelOptions(c.models);
+      const model=c.models.find(m=>m.provider===c.defaultProvider&&m.id===c.defaultModel) || c.models[0];
+      if(model)setEditing(current=>current?.workspaceId===workspaceId&&!current.model?{...current,model:`${model.provider}/${model.id}`,thinking:model.thinking}:current);
+    }).catch(e=>{if(!controller.signal.aborted){setError(e.message);setModelOptions([]);}});
+    return ()=>controller.abort();
+  },[workspaceId]);
+  const edit=(task?:ScheduledTask)=>{setError("");setEditing(task?{...task}:{name:"",prompt:"",workspaceId:app.state?.workspaces.find(w=>w.id===app.workspaceId&&!w.hidden)?.id||app.state?.workspaces.find(w=>!w.hidden)?.id,mode:"standard",frequency:"daily",time:"09:00",weekday:1,enabled:true});};
   const update=(data:Partial<ScheduledTask>)=>setEditing(current=>({...current,...data}));
+  const taskModel=modelOptions?.find(m=>`${m.provider}/${m.id}`===editing?.model);
+  const taskThinking=editing?.thinking??"off";
+  const validModel=taskModel?.thinkingLevels.includes(taskThinking);
   const mutate=async(action:()=>Promise<unknown>)=>{setPending(true);setError("");try{await action();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
-  const save=()=>mutate(async()=>{await api(editing?.id?`/schedules/${editing.id}`:"/schedules",editing,editing?.id?"PATCH":"POST");setEditing(undefined);});
-  const status:Record<string,string>={running:"运行中",idle:"已完成",paused:"已中断",error:"失败",skipped:"已跳过"};
+  const save=()=>mutate(async()=>{if(!validModel)throw Error("请选择可用的模型和推理等级");await api(editing?.id?`/schedules/${editing.id}`:"/schedules",editing,editing?.id?"PATCH":"POST");setEditing(undefined);});
+  const status:Record<string,string>={running:"运行中",idle:"已完成",paused:"已中断",error:"失败",skipped:"已跳过",truncated:"达到输出上限"};
   return <><Dialog open={open} onOpenChange={value=>{if(!pending){onOpenChange(value);if(!value){setEditing(undefined);setError("");}}}}><DialogContent className={css["schedules-dialog"]}><DialogHeader><DialogTitle>定时任务</DialogTitle><DialogDescription>按 {timezone||"服务主机时区"} 运行；页面关闭后继续，服务退出后停止。停机期间的计划不会补跑。</DialogDescription></DialogHeader>{error&&<p role="alert" className={css["inline-error"]}>{error}</p>}
     {editing?<form onSubmit={e=>{e.preventDefault();void save();}} className={css["schedule-form"]}>
       <label className={css["field-label"]}>任务名称<Input aria-label="任务名称" required maxLength={200} value={editing.name||""} onChange={e=>update({name:e.target.value})}/></label>
-      <label className={css["field-label"]}>工作区<Select aria-label="任务工作区" value={editing.workspaceId||""} onValueChange={value=>update({workspaceId:value})}><option value="">选择工作区</option>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</Select></label>
+      <label className={css["field-label"]}>工作区<Select aria-label="任务工作区" value={editing.workspaceId||""} onValueChange={value=>{setModelOptions(undefined);setError("");update({workspaceId:value,model:"",thinking:undefined});}}><option value="">选择工作区</option>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</Select></label>
       <label className={css["field-label"]}>任务内容<Textarea aria-label="任务内容" required rows={4} value={editing.prompt||""} onChange={e=>update({prompt:e.target.value})}/></label>
-      <label className={css["field-label"]}>模型<Select aria-label="任务模型" value={editing.model||""} onValueChange={value=>update({model:value,thinking:"off"})}><option value="">选择可用模型</option>{modelOptions.map(m=><option key={`${m.provider}/${m.id}`} value={`${m.provider}/${m.id}`}>{m.name} · {m.provider}</option>)}</Select></label>
-      <label className={css["field-label"]}>运行模式<Select aria-label="任务模式" value={editing.mode||"standard"} onValueChange={value=>update({mode:value as Mode})}><option value="standard">标准模式</option><option value="minimal">极简模式</option></Select></label>
-      <label className={css["field-label"]}>推理等级<Select aria-label="任务推理等级" value={editing.thinking||"off"} onValueChange={value=>update({thinking:value})}>{["off","minimal","low","medium","high","xhigh","max"].map(value=><option value={value} key={value}>{thinkingLabel(value)}</option>)}</Select></label>
+      <label className={css["field-label"]}>模型<Select aria-label="任务模型" value={editing.model||""} disabled={!modelOptions?.length} onValueChange={value=>update({model:value,thinking:modelOptions?.find(m=>`${m.provider}/${m.id}`===value)?.thinking})}><option value="">{workspaceId&&!modelOptions?"正在加载模型…":modelOptions?.length?"选择可用模型":"没有可用模型"}</option>{modelOptions&&editing.model&&!taskModel&&<option disabled value={editing.model}>{editing.model} · 不可用</option>}{modelOptions?.map(m=><option key={`${m.provider}/${m.id}`} value={`${m.provider}/${m.id}`}>{m.name} · {m.provider}</option>)}</Select></label>
+      <label className={css["field-label"]}>运行模式<Select aria-label="任务模式" value={editing.mode||"standard"} onValueChange={value=>update({mode:value as Mode})}>{agentModes(app.state?.preferences.modes).map(mode=><option key={mode.id} value={mode.id}>{mode.name}</option>)}</Select></label>
+      <label className={css["field-label"]}>推理等级<Select aria-label="任务推理等级" value={taskThinking} disabled={!taskModel} onValueChange={value=>update({thinking:value})}>{!validModel&&<option disabled value={taskThinking}>{taskModel?"请选择支持的等级":"请先选择模型"}</option>}{taskModel?.thinkingLevels.map(value=><option value={value} key={value}>{thinkingLabel(value)}</option>)}</Select></label>
       <label className={css["field-label"]}>频率<Select aria-label="任务频率" value={editing.frequency||"daily"} onValueChange={value=>update({frequency:value as ScheduledTask["frequency"]})}><option value="once">单次</option><option value="daily">每天</option><option value="weekly">每周</option></Select></label>
       {editing.frequency==="once"?<label className={css["field-label"]}>运行日期<Input aria-label="运行日期" required type="datetime-local" value={editing.runAt?new Date(Date.parse(editing.runAt)-new Date(editing.runAt).getTimezoneOffset()*60000).toISOString().slice(0,16):""} onChange={e=>update({runAt:e.target.value?new Date(e.target.value).toISOString():undefined})}/></label>:<label className={css["field-label"]}>运行时间<Input aria-label="运行时间" required type="time" value={editing.time||"09:00"} onChange={e=>update({time:e.target.value})}/></label>}
       {editing.frequency==="weekly"&&<label className={css["field-label"]}>星期<Select aria-label="运行星期" value={editing.weekday??1} onValueChange={value=>update({weekday:Number(value)})}>{["日","一","二","三","四","五","六"].map((name,i)=><option key={i} value={i}>星期{name}</option>)}</Select></label>}
-      <DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setEditing(undefined)}>返回列表</Button><Button type="submit" disabled={pending}>保存任务</Button></DialogFooter>
+      <DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setEditing(undefined)}>返回列表</Button><Button type="submit" disabled={pending||!validModel}>保存任务</Button></DialogFooter>
     </form>:<><div className={css["schedule-list"]}>{!tasks.length&&<p className={css.muted}>还没有定时任务。</p>}{tasks.map(task=><section key={task.id} className={css["schedule-card"]}><header><strong>{task.name}</strong><span>{task.lastStatus==="running"?status.running:task.enabled?"已启用":"已暂停"}</span></header><p>{app.state?.workspaces.find(w=>w.id===task.workspaceId)?.name||"工作区已移除"} · {task.frequency==="once"?"单次":task.frequency==="daily"?"每天":`每周${["日","一","二","三","四","五","六"][task.weekday??1]}`} {task.frequency==="once"?new Date(task.runAt||0).toLocaleString("zh-CN"):task.time}</p><p>{task.model} · {thinkingLabel(task.thinking||"off")}</p>{task.nextRunAt&&<p>下次：{new Date(task.nextRunAt).toLocaleString("zh-CN")}</p>}{task.lastStatus&&<p>上次：{status[task.lastStatus]} {task.lastRunAt&&new Date(task.lastRunAt).toLocaleString("zh-CN")}</p>}{task.lastError&&<p className={css["inline-error"]}>{task.lastError}</p>}<div className={css["settings-actions"]}><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>edit(task)}>编辑</Button><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>void mutate(()=>api(`/schedules/${task.id}`,{enabled:!task.enabled},"PATCH"))}>{task.enabled?"暂停":"启用"}</Button><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>void mutate(()=>api(`/schedules/${task.id}/run`,{}))}>立即运行</Button>{task.lastStatus==="running"&&<Button size="sm" variant="outline" onClick={()=>void mutate(()=>api(`/schedules/${task.id}/stop`,{}))}>停止</Button>}{task.lastSessionId&&app.state?.sessions.some(s=>s.id===task.lastSessionId)&&<Button size="sm" variant="ghost" onClick={()=>{onOpenChange(false);void app.select(task.lastSessionId!);}}>查看会话</Button>}<Button size="sm" variant="ghost" disabled={pending||task.lastStatus==="running"} onClick={()=>setRemoving(task)}>删除</Button></div></section>)}</div><DialogFooter><Button onClick={()=>edit()}>新建定时任务</Button></DialogFooter></>}
     </DialogContent></Dialog><Dialog open={Boolean(removing)} onOpenChange={value=>{if(!value&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除定时任务？</DialogTitle><DialogDescription>删除“{removing?.name}”的计划，已生成的会话会保留。</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={pending} onClick={()=>void mutate(async()=>{await api(`/schedules/${removing!.id}`,undefined,"DELETE");setRemoving(undefined);})}>确认删除</Button></DialogFooter></DialogContent></Dialog></>;
 }
-function WorkspaceDialog({open,onOpenChange}:{open:boolean;onOpenChange:(value:boolean)=>void}){
-  const [path,setPath]=useState("");const [remote,setRemote]=useState(false);const [target,setTarget]=useState("");const [port,setPort]=useState("");const [listing,setListing]=useState<{path:string;parent:string;entries:{name:string;path:string}[]}>();const [error,setError]=useState("");const [pending,setPending]=useState(false);const opened=useRef(open);opened.current=open;
-  const browse=async(value:string)=>{setError("");try{const data=await api<NonNullable<typeof listing>>(`/browse?path=${encodeURIComponent(value)}`);setListing(data);setPath(data.path);}catch(e){setError((e as Error).message);}};
-  useEffect(()=>{if(open){setError("");if(!remote)void browse(path);}},[open]);
-  const add=async()=>{setPending(true);setError("");try{const w=await api<Workspace>("/workspaces",{path,remote,target,port:port?Number(port):undefined});if(opened.current){useApp.setState({workspaceId:w.id,activeId:"",snapshot:undefined,history:undefined,loading:false});onOpenChange(false);}}catch(e){setError((e as Error).message);}finally{setPending(false);}};
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={css["workspace-dialog"]}><DialogHeader><DialogTitle>添加工作区</DialogTitle><DialogDescription>{remote?"使用已有 SSH 配置、密钥和 known_hosts 校验连接；首次连接会上传独立 Go helper；Pi、模型认证与会话历史在本机运行，远端无需 Node。":"选择 Node 服务所在机器的项目目录。"}</DialogDescription></DialogHeader><label className={css["field-label"]}>工作区类型<Select aria-label="工作区类型" value={remote?"ssh":"local"} disabled={pending} onValueChange={value=>{setRemote(value==="ssh");setPath("");setListing(undefined);if(value==="local")void browse("");}}><option value="local">本地</option><option value="ssh">SSH</option></Select></label>{remote&&<><label className={css["field-label"]}>SSH 主机别名<Input aria-label="SSH 主机别名" value={target} onChange={e=>setTarget(e.target.value)} disabled={pending} placeholder="~/.ssh/config 中的 Host"/></label><label className={css["field-label"]}>端口（留空使用 SSH 配置）<Input aria-label="SSH 端口" type="number" min={1} max={65535} value={port} onChange={e=>setPort(e.target.value)} disabled={pending}/></label></>}<label className={css["field-label"]} htmlFor="workspace-path">{remote?"远端项目绝对路径":"项目路径"}</label><div className={css["input-action"]}><Input id="workspace-path" value={path} disabled={pending} placeholder={remote?"/home/user/project":undefined} onChange={e=>setPath(e.target.value)} onKeyDown={e=>{if(!remote&&e.key==="Enter")void browse(path);}}/>{!remote&&<Button variant="outline" onClick={()=>void browse(path)}>浏览</Button>}</div>{!remote&&<div className={css["directory-browser"]}><button onClick={()=>listing&&void browse(listing.parent)}><ArrowLeft size={14}/>上级目录</button>{listing?.entries.map(entry=><button key={entry.path} onClick={()=>void browse(entry.path)}><Folder size={15}/><span>{entry.name}</span><ChevronRight size={12}/></button>)}</div>}{error&&<p role="alert" className={css["inline-error"]}>{error}</p>}{pending&&remote&&<p role="status">正在连接并准备远端环境，请稍候；可关闭此窗口，连接完成后工作区会加入列表。</p>}<DialogFooter><Button variant="outline" onClick={()=>onOpenChange(false)}>取消</Button><Button disabled={!path||pending||remote&&!target} onClick={()=>void add()}>{pending&&<LoaderCircle size={14} className={css.spin}/>}添加工作区</Button></DialogFooter></DialogContent></Dialog>;
+function openWorkspace(workspaceId:string) {
+  localStorage.removeItem("pi-desk.active");
+  useApp.getState().setPage("workbench");
+  useApp.setState({workspaceId,activeId:"",snapshot:undefined,configuration:undefined,history:undefined,loading:false,error:""});
 }
 
-function SettingsDialog({open,onOpenChange,initialTab="appearance"}:{open:boolean;onOpenChange:(value:boolean)=>void;initialTab?:string}) {
-  const app=useApp();const [tab,setTab]=useState(initialTab);const [pending,setPending]=useState(false);
+function WorkspaceDialog({onOpenChange}:{onOpenChange:(value:boolean)=>void}) {
+  const [path,setPath]=useState(""), [remote,setRemote]=useState(false), [target,setTarget]=useState(""), [port,setPort]=useState("");
+  const [listing,setListing]=useState<{path:string;parent:string;drives?:string[];entries:{name:string;path:string}[]}>();
+  const [error,setError]=useState(""), [pending,setPending]=useState(false), [loading,setLoading]=useState(false);
+  const browsing=useRef<AbortController>(), opened=useRef(true);
+  const changePath=(value:string)=>{
+    browsing.current?.abort();setPath(value);setListing(undefined);setError("");setLoading(false);
+  };
+  const browse=async(value:string)=>{
+    changePath(value);setLoading(true);
+    const controller=browsing.current=new AbortController();
+    try {
+      const data=await api<NonNullable<typeof listing>>(`/browse?path=${encodeURIComponent(value)}`,undefined,"GET",controller.signal);
+      if(!controller.signal.aborted){setListing(data);setPath(data.path);}
+    } catch(e){if(!controller.signal.aborted)setError((e as Error).message);}
+    finally{if(!controller.signal.aborted)setLoading(false);}
+  };
+  useEffect(()=>{
+    opened.current=true;void browse("");
+    return ()=>{opened.current=false;browsing.current?.abort();};
+  },[]);
+  const add=async(selected:string)=>{
+    if(pending||!selected.trim()||remote&&!target.trim())return;
+    browsing.current?.abort();setLoading(false);setPending(true);setError("");
+    try {
+      const w=await api<Workspace>("/workspaces",{path:selected,remote,target,port:port?Number(port):undefined});
+      if(opened.current){openWorkspace(w.id);onOpenChange(false);}
+    } catch(e){if(opened.current)setError((e as Error).message);}
+    finally{if(opened.current)setPending(false);}
+  };
+  return <Dialog open onOpenChange={onOpenChange}><DialogContent className={css["workspace-dialog"]}>
+    <DialogHeader><DialogTitle>添加工作区</DialogTitle><DialogDescription>{remote?"使用已有 SSH 配置、密钥和 known_hosts 校验连接；首次连接会上传独立 Go helper；Pi、模型认证与会话历史在本机运行，远端无需 Node。":"输入服务主机上的项目路径，或从下方选择目录。"}</DialogDescription></DialogHeader>
+    <form onSubmit={e=>{e.preventDefault();void add(path);}}>
+      <label className={css["field-label"]}>工作区类型<Select aria-label="工作区类型" value={remote?"ssh":"local"} disabled={pending} onValueChange={value=>{setRemote(value==="ssh");if(value==="local")void browse("");else changePath("");}}><option value="local">本地</option><option value="ssh">SSH</option></Select></label>
+      {remote&&<><label className={css["field-label"]}>SSH 主机别名<Input aria-label="SSH 主机别名" value={target} onChange={e=>setTarget(e.target.value)} disabled={pending} placeholder="~/.ssh/config 中的 Host"/></label><label className={css["field-label"]}>端口（留空使用 SSH 配置）<Input aria-label="SSH 端口" type="number" min={1} max={65535} value={port} onChange={e=>setPort(e.target.value)} disabled={pending}/></label></>}
+      <label className={css["field-label"]} htmlFor="workspace-path">{remote?"远端项目绝对路径":"项目路径"}</label>
+      <div className={css["input-action"]}><Input id="workspace-path" value={path} disabled={pending} placeholder={remote?"/home/user/project":undefined} onChange={e=>changePath(e.target.value)}/>{!remote&&<Button variant="outline" disabled={pending} onClick={()=>void browse(path)}>浏览</Button>}</div>
+      {loading&&<p role="status" className={css.muted}>正在读取目录…</p>}
+      {!remote&&listing&&<div className={css["directory-browser"]}>
+        <button type="button" disabled={pending||listing.parent===listing.path} onClick={()=>void browse(listing.parent)}><ArrowLeft size={14}/>上级目录</button>
+        {listing.drives?.map(drive=><button type="button" key={drive} disabled={pending} onClick={()=>void browse(drive)}><Folder size={15}/>{drive}</button>)}
+        {listing.entries.map(entry=><div key={entry.path}>
+          <button type="button" disabled={pending} aria-label={`进入 ${entry.name}`} onClick={()=>void browse(entry.path)}><Folder size={15}/><span>{entry.name}</span><ChevronRight size={14}/></button>
+          <IconButton icon={Plus} label={`添加 ${entry.name} 为工作区`} disabled={pending} onClick={()=>void add(entry.path)}/>
+        </div>)}
+        {!listing.entries.length&&<p>此目录没有子目录，可直接添加为工作区。</p>}
+      </div>}
+      {error&&<p role="alert" className={css["inline-error"]}>{error}</p>}
+      {pending&&remote&&<p role="status">正在连接并准备远端环境。关闭窗口后，连接仍会继续。</p>}
+      <DialogFooter><Button variant="outline" onClick={()=>onOpenChange(false)}>取消</Button><Button type="submit" disabled={!path.trim()||pending||remote&&!target.trim()}>{pending&&<LoaderCircle size={14} className={css.spin}/>}添加工作区</Button></DialogFooter>
+    </form></DialogContent></Dialog>;
+}
+
+function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChange:(value:boolean)=>void;tab:string;setTab:(tab:string)=>void}) {
+  const app=useApp();const [pending,setPending]=useState(false);
   const [error,setError]=useState("");const fail=(error:unknown)=>setError(error instanceof Error?error.message:String(error));
   useEffect(()=>setError(""),[open,tab]);
   const [maxRetries,setMaxRetries]=useState(String(app.state?.preferences.maxRetries??3));
   useEffect(()=>setMaxRetries(String(app.state?.preferences.maxRetries??3)),[open,app.state?.preferences.maxRetries]);
   const [notifications,setNotifications]=useState(()=>localStorage.getItem("pi-desk.notifications")==="true");const [release,setRelease]=useState<{tag:string;url:string}>();const [updateStatus,setUpdateStatus]=useState("");
   const enableNotifications=async()=>{setError("");if(notifications){setNotifications(false);localStorage.setItem("pi-desk.notifications","false");return;}try{if(!("Notification" in window))throw Error("当前浏览器不支持通知");const permission=await Notification.requestPermission();if(permission!=="granted")throw Error("未获得通知权限，请在浏览器站点设置中允许通知");setNotifications(true);localStorage.setItem("pi-desk.notifications","true");}catch(error){fail(error);}};
-  const [fontSize,setFontSize]=useState(()=>Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14)));const [textFont,setTextFont]=useState(()=>localStorage.getItem("pi-desk.text-font")||"");const [codeFont,setCodeFont]=useState(()=>localStorage.getItem("pi-desk.code-font")||"");const [enter,setEnter]=useState(()=>localStorage.getItem("pi-desk.enter")||"enter");
-  useEffect(()=>{let alive=true;if(open){setTab(initialTab);const id=app.activeId;void (id?api<NonNullable<typeof app.snapshot>>(`/sessions/${id}/reload`,{}).then(snapshot=>{if(useApp.getState().activeId===id)useApp.setState({snapshot});}):Promise.resolve()).then(()=>app.loadModels()).catch(error=>{if(alive)fail(error);});}return()=>{alive=false;};},[open,initialTab]);
-  const titles:Record<string,string>={appearance:"外观",agent:"agent设置",roles:"角色",models:"模型管理",prompts:"prompt管理",skills:"skills管理",mcp:"mcp管理",plugins:"插件管理",about:"关于软件"};
+  const [fontSize,setFontSize]=useState(()=>Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14)));const [textFont,setTextFont]=useState(()=>localStorage.getItem("pi-desk.text-font")||"");const [enter,setEnter]=useState(()=>localStorage.getItem("pi-desk.enter")||"enter");
+  useEffect(()=>{if(open && tab==="models")void app.loadModels().catch(fail);},[open,tab]);
+  const titles:Record<string,string>={appearance:"外观",agent:"Agent 设置",modes:"模式管理",roles:"角色",models:"模型管理",prompts:"提示词管理",skills:"技能管理",mcp:"MCP 管理",plugins:"插件管理",about:"关于软件"};
   const size=(value:number)=>{const n=Math.max(12,Math.min(18,value));setFontSize(n);document.body.style.setProperty("--ui-font-scale",String(n/14));localStorage.setItem("pi-desk.font-size",String(n));document.body.style.setProperty("--dsh-content-font-size",n+"px");document.body.style.setProperty("--dsh-content-font-delta",n-14+"px");};
-  const font=(kind:"text"|"code",value:string)=>{localStorage.setItem(`pi-desk.${kind}-font`,value);document.body.style.setProperty(`--dsh-font-family-${kind}`,value||`var(--dsh-font-family-${kind}-default)`);};
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>设置</DialogTitle><DialogDescription className={classes("sr-only")}>Pi Desk 的外观、agent、角色、模型、prompt、skills、MCP、插件与软件信息。</DialogDescription><nav className={classes("settings-nav")} aria-label="设置">{[["appearance",Sliders],["agent",Sparkles],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
+  const font=(value:string)=>{localStorage.setItem("pi-desk.text-font",value);document.body.style.setProperty("--dsh-font-family-text",value||"var(--dsh-font-family-text-default)");};
+  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>设置</DialogTitle><DialogDescription className={classes("sr-only")}>Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。</DialogDescription><nav className={classes("settings-nav")} aria-label="设置">{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
+    {tab==="agent"&&app.activeId&&<Button size="sm" variant="outline" onClick={()=>void api(`/sessions/${app.activeId}/reload`,{}).then(()=>app.refresh()).catch(fail)}>重新加载会话资源</Button>}
     {tab==="appearance"&&<>
       <section className={css["agent-settings-section"]}><h3>界面设置</h3>
         <div className={css["setting-row"]}><div><strong>主题</strong><p>选择浅色、深色或跟随系统的工作界面</p></div><Select aria-label="主题" value={app.state?.preferences.theme||"light"} onValueChange={value=>void api("/preferences",{theme:value}).catch(fail)}><option value="light">浅色</option><option value="dark">深色</option><option value="system">跟随系统</option></Select></div>
         <div className={css["setting-row"]}><div><strong>语言</strong><p>选择 Pi Desk 的界面语言</p></div><Select aria-label="语言" value="zh-CN" disabled title="当前 Web 版仅提供简体中文"><option value="zh-CN">简体中文</option></Select></div>
-        <div className={css["setting-row"]}><div><strong>字体</strong><p>选择 Pi Desk 全局使用的界面字体</p></div><Select aria-label="字体" value={textFont} onValueChange={value=>{setTextFont(value);font("text",value);}}>{FONT_OPTIONS.map(([value,label])=><option value={value} key={value}>{label}</option>)}{textFont&&!FONT_OPTIONS.some(([value])=>value===textFont)&&<option value={textFont}>自定义字体</option>}</Select></div>
+        <div className={css["setting-row"]}><div><strong>字体</strong><p>用于界面和对话正文，代码使用独立字体</p></div><Select aria-label="字体" value={textFont} onValueChange={value=>{setTextFont(value);font(value);}}>{FONT_OPTIONS.map(([value,label])=><option value={value} key={value}>{label}</option>)}{textFont&&!FONT_OPTIONS.some(([value])=>value===textFont)&&<option value={textFont}>自定义字体</option>}</Select></div>
         <div className={css["setting-row"]}><div><strong>字号</strong><p>调整界面文字的整体大小</p></div><Select aria-label="字号" value={fontSize} onValueChange={value=>size(Number(value))}>{[12,13,14,15,16,17,18].map(n=><option value={n} key={n}>{n} px</option>)}</Select></div>
       </section>
       <section className={css["agent-settings-section"]}><h3>代码设置</h3><p className={css.muted}>设置文件与差异视图使用的主题、字号和显示方式。</p>
@@ -914,13 +1147,14 @@ function SettingsDialog({open,onOpenChange,initialTab="appearance"}:{open:boolea
         <div className={css["setting-row"]}><div><strong>代码字号</strong><p>调整文件预览和差异视图的默认字号。</p></div><Select aria-label="代码字号" value={app.code.fontSize} onValueChange={value=>app.setCode({fontSize:Number(value)})}>{[10,11,12,13,14,15,16,17,18].map(n=><option value={n} key={n}>{n} px</option>)}</Select></div>
       </section>
     </>}
+    {tab==="modes"&&<ModeSettings/>}
     {tab==="roles"&&<RoleSettings/>}
     {tab==="models"&&<ModelSettings/>}
     {tab==="skills"&&<SkillList key={app.workspaceId}/>}
     {tab==="mcp"&&<McpManager key={app.workspaceId}/>}
     {tab==="prompts"&&<ResourceManager/>}
     {tab==="plugins"&&<PluginManager/>}
-    {tab==="agent"&&<><section className={css["agent-settings-section"]}><h3>模型请求</h3><div className={css["setting-row"]}><div><label htmlFor="max-retries"><strong>最大重试次数</strong></label><p>网络失败、限流或服务暂时不可用时自动重试，耗尽后停止。默认 3 次，设为 0 不重试。</p></div><Input id="max-retries" style={{width:88,flexShrink:0}} type="number" min={0} max={100} step={1} required value={maxRetries} disabled={pending} onChange={e=>setMaxRetries(e.target.value)} onBlur={e=>{if(!e.currentTarget.reportValidity()){setMaxRetries(String(app.state?.preferences.maxRetries??3));return;}const value=e.currentTarget.valueAsNumber;if(value===app.state?.preferences.maxRetries)return;setPending(true);setError("");void api("/preferences",{maxRetries:value}).catch(error=>{setMaxRetries(String(app.state?.preferences.maxRetries??3));fail(error);}).finally(()=>setPending(false));}}/></div></section><section className={css["agent-settings-section"]}><h3>任务通知</h3><div className={css["setting-row"]}><div><strong>浏览器通知</strong><p>页面保持打开时，其他会话完成后发送通知；关闭浏览器后可通过未读标记查看结果。</p></div><Button variant="outline" onClick={()=>void enableNotifications()}>{notifications?"关闭通知":"启用通知"}</Button></div></section><section className={css["agent-settings-section"]}><h3>输入与会话设置</h3><div className={classes("setting-row")}><div><strong>权限</strong><p>工作区允许读写文件和执行命令</p></div><span className={classes("setting-value")}><ShieldCheck size={14}/>完全权限</span></div><section className={classes("settings-section")}><div className={classes("setting-row")}><div><strong>发送消息</strong><p>换行不会发送；中文输入法组合期间不触发发送</p></div><Select aria-label="发送消息按键" value={enter} onValueChange={value=>{setEnter(value);localStorage.setItem("pi-desk.enter",value);}}><option value="enter">Enter 发送</option><option value="ctrl-enter">Ctrl / ⌘ + Enter 发送</option></Select></div></section><div className={classes("font-settings")}><label className={classes("field-label")} htmlFor="code-font">代码字体</label><Input id="code-font" placeholder="使用系统等宽字体" value={codeFont} onChange={e=>setCodeFont(e.target.value)} onBlur={()=>font("code",codeFont)}/></div><section className={classes("settings-section")}><div className={classes("setting-row")}><div><strong>快捷键</strong><p>搜索会话 Ctrl / ⌘ + K · 打开设置 Ctrl / ⌘ + ,</p></div></div></section></section><section className={css["agent-settings-section"]}><h3>Agent 模式</h3><div className={classes("setting-row")}><div><strong>标准模式</strong><p>加载技能、插件、MCP 和子 Agent 委派工具。</p></div><Sparkles size={18}/></div><div className={classes("setting-row")}><div><strong>极简模式</strong><p>仅保留 read、bash、edit、write，不加载扩展资源。</p></div><Zap size={18}/></div></section></>}
+    {tab==="agent"&&<><section className={css["agent-settings-section"]}><h3>模型请求</h3><div className={css["setting-row"]}><div><label htmlFor="max-retries"><strong>最大重试次数</strong></label><p>网络失败、限流或服务暂时不可用时自动重试，耗尽后停止。默认 3 次，设为 0 不重试。</p></div><Input id="max-retries" style={{width:88,flexShrink:0}} type="number" min={0} max={100} step={1} required value={maxRetries} disabled={pending} onChange={e=>setMaxRetries(e.target.value)} onBlur={e=>{if(!e.currentTarget.reportValidity()){setMaxRetries(String(app.state?.preferences.maxRetries??3));return;}const value=e.currentTarget.valueAsNumber;if(value===app.state?.preferences.maxRetries)return;setPending(true);setError("");void api("/preferences",{maxRetries:value}).catch(error=>{setMaxRetries(String(app.state?.preferences.maxRetries??3));fail(error);}).finally(()=>setPending(false));}}/></div></section><section className={css["agent-settings-section"]}><h3>任务通知</h3><div className={css["setting-row"]}><div><strong>浏览器通知</strong><p>页面保持打开时，其他会话完成后发送通知；关闭浏览器后可通过未读标记查看结果。</p></div><Button variant="outline" onClick={()=>void enableNotifications()}>{notifications?"关闭通知":"启用通知"}</Button></div></section><section className={css["agent-settings-section"]}><h3>输入与会话设置</h3><div className={classes("setting-row")}><div><strong>发送消息</strong><p>换行不会发送；中文输入法组合期间不触发发送</p></div><Select aria-label="发送消息按键" value={enter} onValueChange={value=>{setEnter(value);localStorage.setItem("pi-desk.enter",value);}}><option value="enter">Enter 发送</option><option value="ctrl-enter">Ctrl / ⌘ + Enter 发送</option></Select></div></section></>}
     {tab==="about"&&<><div className={css["about-brand"]}><span>π</span><div><h3>Pi Desk</h3><p>Node.js + Web · Pi SDK 本地工作台</p></div></div><dl className={css["about-versions"]}><div><dt>软件版本</dt><dd aria-label="软件版本">v{version}</dd></div><div><dt>Pi SDK 版本</dt><dd aria-label="Pi SDK 版本">v{piVersion}</dd></div></dl><div className={css["settings-actions"]}><a className={css["download-link"]} href="/api/diagnostics" download>下载诊断信息</a><Button variant="outline" disabled={pending} onClick={()=>{setPending(true);setUpdateStatus("正在检查…");void api<{latest:{tag:string;url:string}}>("/version?check=1").then(r=>{setRelease(r.latest);setUpdateStatus(r.latest.tag?`最新发布：${r.latest.tag}`:"当前没有公开发布版本");}).catch(e=>setUpdateStatus(e.message)).finally(()=>setPending(false));}}>检查更新</Button></div>{updateStatus&&<p role="status">{updateStatus}</p>}{release&&<a href={release.url} target="_blank" rel="noreferrer">查看发布与升级说明</a>}<p className={classes("settings-about")}>诊断导出不包含认证、对话正文、工具输出和工作区路径。</p></>}
     </div></DialogContent></Dialog>;
 }
@@ -968,14 +1202,14 @@ function ModelTestDialog({target,onClose}:{target?:{provider:string;model:string
 function ModelSettings() {
   const app=useApp();const [config,setConfig]=useState<ModelConfig>(),[query,setQuery]=useState(""),[pending,setPending]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
   const [access,setAccess]=useState<"api"|"api_key"|"oauth">("api"),[oauthProvider,setOauthProvider]=useState("");
-  const [keyAuth,setKeyAuth]=useState({provider:"",key:""});
+  const [keyAuth,setKeyAuth]=useState<{provider:string;key:string;saved?:string}>({provider:"",key:""});
   const [editor,setEditor]=useState<{providerOnly:boolean;newProvider:boolean;originalProvider:string;originalModel:string;provider:ManagedProvider;model:ManagedModel;key:string;providerJSON:string;modelJSON:string;reserve:string;recent:string;discovered:ManagedModel[];picks:string[]}>();
-  const [selecting,setSelecting]=useState<{provider:string;picks:string[]}>(),[removing,setRemoving]=useState<{provider:string;model?:string}>(),[test,setTest]=useState<Parameters<typeof ModelTestDialog>[0]["target"]>(),[proxyProvider,setProxyProvider]=useState<string>();
+  const [selecting,setSelecting]=useState<{provider:string;picks:string[]}>(),[removing,setRemoving]=useState<{provider:string;model?:string}>(),[test,setTest]=useState<Parameters<typeof ModelTestDialog>[0]["target"]>(),[settingsProvider,setSettingsProvider]=useState<Catalog["providers"][number]>();
   const errorRef=useRef<HTMLParagraphElement>(null);const endpoint="/model-config";
   const load=async()=>{setConfig(await api<ModelConfig>(endpoint));};
   useEffect(()=>{void load().catch(e=>setError(e.message));},[]);
   useEffect(()=>{if(error)errorRef.current?.focus();},[error]);
-  const run=async(operation:()=>Promise<void>)=>{setPending(true);setError("");setNotice("");try{await operation();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
+  const run=async(operation:()=>Promise<void>)=>{setPending(true);setError("");setNotice("");try{await operation();if(!useApp.getState().connected)await app.loadModels();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   const begin=(provider?:ManagedProvider,model?:ManagedModel,providerOnly=false)=>{
     const p=provider||{id:"",baseUrl:"",api:"openai-completions",models:[]},m=model||{id:"",contextWindow:128000,maxTokens:16384,reasoning:false,input:["text"]};
     const {id:_id,baseUrl:_url,api:_api,apiKey:_key,hasApiKey:_has,models:_models,...pExtra}=p;
@@ -990,52 +1224,78 @@ function ModelSettings() {
     const object=(text:string,label:string)=>{const value=JSON.parse(text||"{}");if(!value||typeof value!=="object"||Array.isArray(value))throw Error(`${label}必须是 JSON 对象`);return value;};
     const p=editor.provider,m=editor.model;
     const provider={...object(editor.providerJSON,"提供商高级配置"),id:p.id.trim(),...(p.baseUrl?.trim()?{baseUrl:p.baseUrl.trim()}:{}),...(p.api?{api:p.api}:{}),...(editor.key.trim()?{apiKey:editor.key.trim()}:{}),models:[]} as ManagedProvider;
-    const model={...object(editor.modelJSON,"模型高级配置"),id:m.id.trim()||"connection-test",contextWindow:Number(m.contextWindow),maxTokens:Number(m.maxTokens),reasoning:Boolean(m.reasoning),input:m.input||["text"]} as ManagedModel;
+    const model={...object(editor.modelJSON,"模型高级配置"),id:m.id.trim()||"connection-test",...(m.name?{name:m.name}:{}),contextWindow:Number(m.contextWindow??128000),maxTokens:Number(m.maxTokens??16384),reasoning:Boolean(m.reasoning),input:m.input||["text"]} as ManagedModel;
     return {provider,model,originalProvider:editor.originalProvider};
   };
-  const mutate=async(data:Record<string,unknown>)=>{const result=await api<ModelConfig&{catalog:Catalog}>(endpoint,data);setConfig(result);useApp.setState({catalog:result.catalog});setEditor(undefined);setRemoving(undefined);setNotice(data.operation==="delete_model"||data.operation==="delete_provider"?"配置已删除，已有会话记录保留":"模型配置已保存");};
+  const mutate=async(data:Record<string,unknown>)=>{const result=await api<ModelConfig&{catalog:Catalog}>(endpoint,data);setConfig(result);setEditor(undefined);setRemoving(undefined);setNotice(data.operation==="delete_model"||data.operation==="delete_provider"?"配置已删除，已有会话记录保留":"模型配置已保存");};
+  const saveKey=()=>api<Catalog>("/models",{operation:"api_key",provider:keyAuth.provider,key:keyAuth.key.trim()});
   const save=()=>void run(async()=>{
     if(!editor)return;
     if(access==="api_key") {
-      const {provider,key}=keyAuth;
-      const catalog=await api<Catalog>("/models",{operation:"api_key",provider,key:key.trim()});
-      useApp.setState({catalog});
+      const {provider}=keyAuth;
+      const catalog=await saveKey();
       setKeyAuth({provider:"",key:""});setEditor(undefined);
       setSelecting({provider,picks:catalog.selection?.[provider]??catalog.models.filter(model=>model.provider===provider).map(model=>model.id)});
       setNotice("API Key 已保存");
       return;
     }
-    if(access==="oauth") {if(!oauthProvider)throw Error("请选择 OAuth 供应商");const catalog=await api<Catalog>("/models/selection",{provider:oauthProvider,models:editor.picks});useApp.setState({catalog});setEditor(undefined);return;}
+    if(access==="oauth") {if(!oauthProvider)throw Error("请选择 OAuth 供应商");await api("/models/selection",{provider:oauthProvider,models:editor.picks});setEditor(undefined);return;}
     const {provider,model}=draft();
     if(editor.providerOnly){await mutate({operation:"save_provider",originalProvider:editor.originalProvider,provider});return;}
-    if(editor.originalModel){await mutate({operation:"save",originalProvider:editor.originalProvider,originalModel:editor.originalModel,provider,model,compaction:{...(editor.reserve!==""?{reserveTokens:Number(editor.reserve)}:{}),...(editor.recent!==""?{keepRecentTokens:Number(editor.recent)}:{})}});return;}
+    if(editor.originalModel){if(!editor.model.id.trim())throw Error("请填写模型 ID");await mutate({operation:"save",originalProvider:editor.originalProvider,originalModel:editor.originalModel,provider,model,compaction:{...(editor.reserve!==""?{reserveTokens:Number(editor.reserve)}:{}),...(editor.recent!==""?{keepRecentTokens:Number(editor.recent)}:{})}});return;}
     const models=new Map(editor.discovered.filter(m=>editor.picks.includes(m.id)).map(m=>[m.id,m]));if(editor.model.id.trim())models.set(model.id,model);
     await mutate({operation:"import",createProvider:editor.newProvider,provider,models:[...models.values()]});
   });
   const discover=()=>void run(async()=>{const models=await api<ManagedModel[]>("/models/discover",draft());setEditor(e=>e&&({...e,discovered:[...new Map([...e.discovered,...models].map(m=>[m.id,m])).values()]}));setNotice(`已拉取 ${models.length} 个模型，请勾选后保存。`);});
   const preview=()=>{try{const value=draft();if(!editor?.model.id.trim())throw Error("请先填写要测试的模型 ID，或点击拉取结果中的测试");setTest({provider:value.provider.id,model:value.model.id,draft:value});}catch(e){setError((e as Error).message);}};
-  const candidates=(id:string):ManagedModel[]=>[...new Map([...(app.catalog?.allModels||[]).filter(m=>m.provider===id),...(config?.providers.find(p=>p.id===id)?.models||[])].map(m=>[m.id,m])).values()];
-  const isDefault=(provider:string,model:string)=>app.catalog?.defaultProvider===provider&&app.catalog.defaultModel===model;
+  const candidates=(id:string):ManagedModel[]=>{
+    const models=new Map<string,ManagedModel>((app.catalog?.allModels||[]).filter(m=>m.provider===id).map(m=>[m.id,m]));
+    for(const m of config?.providers.find(p=>p.id===id)?.models||[])models.set(m.id,{...models.get(m.id),...m});
+    return [...models.values()];
+  };
+  const isDefault=(provider:string,model:string)=>app.catalog?.globalDefault===`${provider}/${model}`;
   const toggle=(picks:string[],id:string,checked:boolean,provider:string)=>{if(!checked&&isDefault(provider,id)){setError("请先更换默认模型，再移除");return picks;}return checked?[...new Set([...picks,id])]:picks.filter(value=>value!==id);};
   const selectedIds=(id:string)=>app.catalog?.selection?.[id]||candidates(id).map(m=>m.id);
   const providers=(app.catalog?.providers||[]).filter(p=>p.configured||config?.providers.some(c=>c.id===p.id)||app.catalog?.selection?.[p.id]!==undefined);
+  const search=query.trim().toLowerCase();
+  const visibleProviders=providers.flatMap(provider=>{
+    const enabled=new Set(selectedIds(provider.id)),models=candidates(provider.id).filter(m=>enabled.has(m.id));
+    const filtered=search?models.filter(m=>[provider.id,provider.name,m.name,m.id].join(" ").toLowerCase().includes(search)):models;
+    return search&&!filtered.length?[]:[{provider,models,filtered}];
+  });
   const oauthModels=(app.catalog?.allModels||[]).filter(m=>m.provider===oauthProvider);
-  const setDefault=(provider:string,model:string)=>void run(async()=>{const result=await api<{catalog:Catalog}>(endpoint,{operation:"default",provider,model});useApp.setState({catalog:result.catalog});});
+  const setDefault=(provider:string,model:string)=>void run(async()=>{await api(endpoint,{operation:"default",provider,model});});
   const refresh=()=>void run(async()=>{await app.loadModels(true);await load();});
   const oauth=()=>void run(async()=>{await api("/models",{operation:"oauth",provider:oauthProvider,selectModels:true});setNotice("请在浏览器中完成登录，完成后可拉取并勾选模型。");});
   const choices=(models:ManagedModel[],picks:string[],provider:string,onChange:(ids:string[])=>void,asDraft=false)=><div className={css["model-import-list"]}>{models.map(model=><div key={model.id} className={css["model-import-row"]}><label><input type="checkbox" checked={picks.includes(model.id)} disabled={pending} onChange={event=>onChange(toggle(picks,model.id,event.target.checked,provider))}/><span><strong>{model.name||model.id}</strong><small>{model.id}</small></span></label><Button variant="ghost" size="sm" disabled={pending} aria-label={`测试 ${provider}/${model.id}`} onClick={()=>{if(asDraft){try{const value=draft();setTest({provider:value.provider.id,model:model.id,draft:{...value,model:{...model,contextWindow:model.contextWindow||128000,maxTokens:model.maxTokens||16384}}});}catch(e){setError((e as Error).message);}}else setTest({provider,model:model.id});}}>测试</Button></div>)}</div>;
+  const openProvider=(provider:Catalog["providers"][number])=>{
+    setSettingsProvider(provider);setKeyAuth({provider:provider.id,key:""});setError("");setNotice("");
+  };
+  const fallbackKey=editor?.providerOnly&&app.catalog?.providers.some(p=>p.id===editor.originalProvider&&p.builtinKeyStored);
+  const canEditKey=settingsProvider?.builtinApiKey&&settingsProvider.authType!=="oauth";
+  const keyProvider=canEditKey?settingsProvider.id:editor&&access==="api_key"?keyAuth.provider:"";
+  useEffect(()=>{
+    if(!keyProvider)return;
+    const controller=new AbortController();
+    setKeyAuth({provider:keyProvider,key:""});
+    void api<{key:string}>(`/models/api-key?provider=${encodeURIComponent(keyProvider)}`,undefined,"GET",controller.signal)
+      .then(({key})=>{if(!controller.signal.aborted)setKeyAuth({provider:keyProvider,key,saved:key});})
+      .catch(e=>{if(!controller.signal.aborted){setError(e.message);setKeyAuth({provider:keyProvider,key:"",saved:""});}});
+    return ()=>controller.abort();
+  },[keyProvider]);
+  const keyField=<label className={css["model-test-prompt"]}>API Key<Input type="text" required maxLength={20000} autoComplete="off" spellCheck={false} disabled={!keyProvider||keyAuth.saved===undefined} placeholder={keyProvider&&keyAuth.saved===undefined?"正在读取 API Key…":undefined} value={keyAuth.key} onChange={event=>{setKeyAuth({...keyAuth,key:event.target.value});setError("");setNotice("");}}/></label>;
   const feedback=<>{error&&<p ref={errorRef} tabIndex={-1} className={css["inline-error"]} role="alert">{error}</p>}{notice&&<p className={css["model-help"]} role="status">{notice}</p>}</>;
   return <section className={css["model-settings"]} aria-label="模型管理">
-    <div className={css["section-heading"]}><div><h3>当前模型</h3><p className={css["model-help"]}>连接信息在供应商菜单中设置，模型参数在对应模型行编辑。</p></div><Button variant="outline" disabled={pending} onClick={refresh}>{pending?<LoaderCircle size={14} className={css.spin}/>:<RotateCcw size={14}/>}刷新</Button></div>
+    <div className={css["section-heading"]}><div><h3>当前模型</h3><p className={css["model-help"]}>已启用且已认证的模型可用于会话和定时任务。全局默认模型用于新任务，工作区可指定自己的默认模型。</p></div><Button variant="outline" disabled={pending} onClick={refresh}>{pending?<LoaderCircle size={14} className={css.spin}/>:<RotateCcw size={14}/>}刷新</Button></div>
     <Input aria-label="搜索模型" placeholder="搜索供应商、模型名称或 ID" value={query} onChange={event=>setQuery(event.target.value)}/>
-    {!editor&&!selecting&&!removing&&feedback}{app.catalog?.warning&&<p className={css["inline-error"]}>{app.catalog.warning}</p>}
-    <div className={css["model-provider-list"]}>{providers.map(provider=>{
-      const configured=config?.providers.find(p=>p.id===provider.id),models=candidates(provider.id).filter(m=>selectedIds(provider.id).includes(m.id)),filtered=models.filter(m=>`${provider.id} ${provider.name} ${m.name||""} ${m.id}`.toLowerCase().includes(query.toLowerCase()));if(query&&!filtered.length)return null;
-      return <section key={provider.id} className={css["model-provider"]} aria-label={`${provider.name} 模型`}><header><div><strong>{provider.name}</strong><small>{provider.id} · {models.length} 个模型</small></div><Badge>{provider.authType==="oauth"?"OAuth":provider.configured?"API":"未认证"}</Badge><Menu label={`管理供应商 ${provider.id}`} className={css["model-provider-menu"]} panelClassName={css["model-menu"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:pending}}><MenuItem onClick={()=>configured?begin(configured,undefined,true):setProxyProvider(provider.id)}>供应商设置</MenuItem><MenuItem onClick={()=>{setError("");setSelecting({provider:provider.id,picks:selectedIds(provider.id)});}}>选择启用模型</MenuItem>{configured&&<MenuItem onClick={()=>begin(configured)}>添加 / 导入模型</MenuItem>}{provider.oauth&&<MenuItem onClick={()=>{begin();setAccess("oauth");setOauthProvider(provider.id);setEditor(e=>e&&({...e,picks:selectedIds(provider.id)}));}}>OAuth 登录 / 重新登录</MenuItem>}{provider.configured&&(provider.authType==="oauth"||!configured?.hasApiKey)&&<><MenuSeparator/><MenuItem onClick={()=>void run(async()=>{const catalog=await api<Catalog>("/models",{operation:"logout",provider:provider.id});useApp.setState({catalog});})}>退出认证</MenuItem></>}{configured&&<><MenuSeparator/><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} onClick={()=>setRemoving({provider:provider.id})}>删除供应商</MenuItem></>}</Menu></header>
-        <div className={css["provider-models"]}>{filtered.map(model=><div className={css["provider-model-row"]} key={model.id}><div><strong>{model.name||model.id}</strong><small>{model.id} · {format(model.contextWindow)} context</small></div><div className={css["provider-model-actions"]}>{isDefault(provider.id,model.id)?<Badge>默认模型</Badge>:<Button variant="outline" disabled={pending||!app.catalog?.models.some(m=>m.provider===provider.id&&m.id===model.id)} onClick={()=>setDefault(provider.id,model.id)}>设为默认</Button>}<Button variant="outline" aria-label={`测试 ${provider.id}/${model.id}`} onClick={()=>setTest({provider:provider.id,model:model.id})}>测试</Button>{configured?.models.some(m=>m.id===model.id)&&<Button variant="outline" disabled={pending} aria-label={`编辑 ${provider.id}/${model.id}`} onClick={()=>begin(configured,configured.models.find(m=>m.id===model.id))}>编辑</Button>}</div></div>)}{!models.length&&<p className={css["model-help"]}>尚未导入模型，请在供应商菜单中选择。</p>}</div>
+    {!editor&&!selecting&&!removing&&!settingsProvider&&feedback}{app.catalog?.warning&&<p className={css["inline-error"]}>{app.catalog.warning}</p>}
+    <div className={css["model-provider-list"]}>{visibleProviders.map(({provider,models,filtered})=>{
+      const configured=config?.providers.find(p=>p.id===provider.id);
+      return <section key={provider.id} className={css["model-provider"]} aria-label={`${provider.name} 模型`}><header><div><strong>{provider.name}</strong><small>{provider.id} · {models.length} 个模型</small></div><Badge>{provider.authType==="oauth"?"OAuth":provider.configured?"API":"未认证"}</Badge><Menu label={`管理供应商 ${provider.id}`} className={css["model-provider-menu"]} panelClassName={css["model-menu"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:pending}}><MenuItem onClick={()=>configured&&!provider.builtinKeyStored?begin(configured,undefined,true):openProvider(provider)}>供应商设置</MenuItem>{configured&&provider.builtinKeyStored&&<MenuItem onClick={()=>begin(configured,undefined,true)}>编辑 API 连接</MenuItem>}<MenuItem onClick={()=>{setError("");setSelecting({provider:provider.id,picks:selectedIds(provider.id)});}}>选择启用模型</MenuItem>{configured&&<MenuItem onClick={()=>begin(configured)}>添加 / 导入模型</MenuItem>}{provider.oauth&&<MenuItem onClick={()=>{begin();setAccess("oauth");setOauthProvider(provider.id);setEditor(e=>e&&({...e,picks:selectedIds(provider.id)}));}}>OAuth 登录 / 重新登录</MenuItem>}{provider.configured&&(provider.authType==="oauth"||provider.builtinKeyStored||!configured?.hasApiKey)&&<><MenuSeparator/><MenuItem onClick={()=>void run(async()=>{await api("/models",{operation:"logout",provider:provider.id});})}>退出认证</MenuItem></>}{configured&&<><MenuSeparator/><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} onClick={()=>setRemoving({provider:provider.id})}>删除供应商</MenuItem></>}</Menu></header>
+        <div className={css["provider-models"]}>{filtered.map(model=><div className={css["provider-model-row"]} key={model.id}><div><strong>{model.name||model.id}</strong><small>{model.id}{model.contextWindow?` · 上下文 ${format(model.contextWindow)}`:""}</small></div><div className={css["provider-model-actions"]}>{isDefault(provider.id,model.id)?<Badge>默认模型</Badge>:<Button variant="outline" disabled={pending||!app.catalog?.models.some(m=>m.provider===provider.id&&m.id===model.id)} onClick={()=>setDefault(provider.id,model.id)}>设为默认</Button>}<Button variant="outline" aria-label={`测试 ${provider.id}/${model.id}`} onClick={()=>setTest({provider:provider.id,model:model.id})}>测试</Button>{configured?.models.some(m=>m.id===model.id)&&<Button variant="outline" disabled={pending} aria-label={`编辑 ${provider.id}/${model.id}`} onClick={()=>begin(configured,configured.models.find(m=>m.id===model.id))}>编辑</Button>}</div></div>)}{!models.length&&<p className={css["model-help"]}>尚未导入模型，请在供应商菜单中选择。</p>}</div>
       </section>;
     })}</div>
-    {!providers.length&&<p className={css.muted}>还没有接入供应商，点击底部“接入供应商”开始。</p>}
+    {!visibleProviders.length&&<p className={css.muted} role="status">{app.modelsLoading?"正在加载模型…":app.modelsError||error?"加载失败，请点击刷新。":query.trim()?"没有匹配的模型或供应商。":"还没有接入供应商，点击底部“接入供应商”开始。"}</p>}
     <details className={css["model-proxy-settings"]}><summary>代理设置</summary><ProxySettings/></details>
     <Button className={css["model-add"]} variant="outline" disabled={pending} onClick={()=>begin()}><Plus size={16}/>接入供应商</Button>
     <Dialog open={Boolean(editor)} onOpenChange={open=>{if(!open&&!pending)setEditor(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>{editor?.providerOnly?"供应商设置":editor?.originalModel?"编辑模型":access==="api_key"?"内置供应商认证":"添加 / 导入模型"}</DialogTitle><DialogDescription>{editor?.providerOnly?"管理该供应商共用的 API 连接信息与代理。":editor?.originalModel?"修改当前模型参数；连接信息由供应商统一管理。":access==="api_key"?"保存 API Key 后，选择要在会话中启用的模型。":"手动填写模型，或拉取列表后勾选导入。"}</DialogDescription></DialogHeader>{editor&&<form aria-label="模型配置编辑" onSubmit={event=>{event.preventDefault();save();}}>
@@ -1051,7 +1311,7 @@ function ModelSettings() {
         <label>提供商 ID<Input aria-label="提供商 ID" required maxLength={256} value={editor.provider.id} onChange={e=>updateProvider("id",e.target.value)} placeholder="my-provider"/></label>
         <label>API 协议<Select aria-label="API 协议" value={editor.provider.api||""} onValueChange={value=>updateProvider("api",value)}><option value="">继承 Pi 内置协议</option>{Array.from(new Set(["openai-completions","openai-responses","anthropic-messages","google-generative-ai",editor.provider.api].filter(Boolean) as string[])).map(api=><option value={api} key={api}>{api}</option>)}</Select></label>
         <label className={css["model-field-wide"]}>API 地址<Input aria-label="API 地址" type="url" required={editor.newProvider} value={editor.provider.baseUrl||""} onChange={e=>updateProvider("baseUrl",e.target.value)} placeholder="https://api.example.com/v1"/></label>
-        <label className={css["model-field-wide"]}>提供商 API Key<Input aria-label="提供商 API Key" type="text" autoComplete="off" value={editor.key} onChange={e=>setEditor({...editor,key:e.target.value})} placeholder={editor.provider.hasApiKey?"已保存，留空保留原密钥":"API Key、$环境变量或 !命令"}/><small>同一供应商下的模型共用地址、协议和密钥。留空保留原密钥。</small></label>
+        <label className={css["model-field-wide"]}>{fallbackKey?"备用 API Key":"提供商 API Key"}<Input aria-label={fallbackKey?"备用 API Key":"提供商 API Key"} type="text" autoComplete="off" spellCheck={false} value={editor.key} onChange={e=>setEditor({...editor,key:e.target.value})} placeholder="API Key、$环境变量或 !命令"/><small>{fallbackKey?"退出内置认证后使用此密钥。留空保留原值。":"同一供应商下的模型共用地址、协议和密钥。留空保留原密钥。"}</small></label>
         </div>:<p className={css["model-help"]}>{editor.provider.id} · {editor.provider.baseUrl||"Pi 内置 API 地址"}</p>}
         {!editor.providerOnly&&<div className={css["model-form-grid"]}>
         <label>模型 ID<Input aria-label="模型 ID" required={Boolean(editor.originalModel)} maxLength={256} value={editor.model.id} onChange={e=>updateModel("id",e.target.value)} placeholder="model-id"/></label>
@@ -1073,7 +1333,7 @@ function ModelSettings() {
           <option value="">选择供应商</option>
           {app.catalog?.providers.filter(provider=>provider.builtinApiKey).map(provider=><option key={provider.id} value={provider.id}>{provider.name} ({provider.id})</option>)}
         </Select></label>
-        <label className={css["model-test-prompt"]}>API Key<Input type="password" required maxLength={20000} autoComplete="off" spellCheck={false} value={keyAuth.key} onChange={event=>setKeyAuth({...keyAuth,key:event.target.value})}/></label>
+        {keyField}
       </>:<>
         <label className={css["model-test-prompt"]}>OAuth 供应商<Select aria-label="OAuth 供应商" value={oauthProvider} onValueChange={value=>{setOauthProvider(value);setEditor({...editor,picks:app.catalog?.selection?.[value]||app.catalog?.models.filter(m=>m.provider===value).map(m=>m.id)||[]});}}><option value="">选择供应商</option>{app.catalog?.providers.filter(p=>p.oauth).map(p=><option key={p.id} value={p.id}>{p.name}{p.configured?" · 已认证":""}</option>)}</Select></label>
         <div className={css["model-row-actions"]}><Button disabled={!oauthProvider} onClick={oauth}><ShieldCheck size={14}/>登录 / 重新登录</Button><Button variant="outline" disabled={!oauthProvider||!app.catalog?.providers.find(p=>p.id===oauthProvider)?.configured} onClick={refresh}>拉取模型</Button></div>
@@ -1082,9 +1342,14 @@ function ModelSettings() {
       {(editor.newProvider||editor.providerOnly)&&<details className={css["model-proxy-settings"]}><summary>供应商代理</summary><ProxySettings provider={access==="oauth"?oauthProvider:access==="api_key"?keyAuth.provider:editor.originalProvider||editor.provider.id}/></details>}
       </fieldset>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setEditor(undefined)}>取消</Button>{editor.originalModel&&<Button variant="destructive" disabled={pending} onClick={()=>{setRemoving({provider:editor.originalProvider,model:editor.originalModel});setEditor(undefined);}}>删除模型</Button>}<Button type="submit" disabled={pending||(access==="api_key"&&(!keyAuth.provider||!keyAuth.key.trim()))||(access==="oauth"&&(!oauthProvider||!app.catalog?.providers.find(p=>p.id===oauthProvider)?.configured))}>{pending&&<LoaderCircle size={14} className={css.spin}/>} {editor.providerOnly?"保存供应商":editor.originalModel?"保存修改":access==="api_key"?"保存 API Key":"保存并导入"}</Button></DialogFooter>
     </form>}</DialogContent></Dialog>
-    <Dialog open={Boolean(selecting)} onOpenChange={open=>{if(!open&&!pending)setSelecting(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>选择启用模型</DialogTitle><DialogDescription>{selecting?.provider} · 默认模型需先更换后才能移除；已有会话保留原选择。</DialogDescription></DialogHeader>{selecting&&<><div className={css["model-row-actions"]}><Button variant="ghost" disabled={pending} onClick={refresh}>刷新可用模型</Button><Button variant="ghost" disabled={pending} onClick={()=>setSelecting({...selecting,picks:candidates(selecting.provider).map(m=>m.id)})}>全选</Button></div>{choices(candidates(selecting.provider),selecting.picks,selecting.provider,picks=>setSelecting({...selecting,picks}))}{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setSelecting(undefined)}>取消</Button><Button disabled={pending} onClick={()=>void run(async()=>{const catalog=await api<Catalog>("/models/selection",{provider:selecting.provider,models:selecting.picks});useApp.setState({catalog});setSelecting(undefined);})}>保存选择</Button></DialogFooter></>}</DialogContent></Dialog>
+    <Dialog open={Boolean(selecting)} onOpenChange={open=>{if(!open&&!pending)setSelecting(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>选择启用模型</DialogTitle><DialogDescription>{selecting?.provider} · 默认模型需先更换后才能移除；已有会话保留原选择。</DialogDescription></DialogHeader>{selecting&&<><div className={css["model-row-actions"]}><Button variant="ghost" disabled={pending} onClick={refresh}>刷新可用模型</Button><Button variant="ghost" disabled={pending} onClick={()=>setSelecting({...selecting,picks:candidates(selecting.provider).map(m=>m.id)})}>全选</Button></div>{choices(candidates(selecting.provider),selecting.picks,selecting.provider,picks=>setSelecting({...selecting,picks}))}{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setSelecting(undefined)}>取消</Button><Button disabled={pending} onClick={()=>void run(async()=>{await api("/models/selection",{provider:selecting.provider,models:selecting.picks});setSelecting(undefined);})}>保存选择</Button></DialogFooter></>}</DialogContent></Dialog>
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除{removing?.model?"模型":"供应商"}</DialogTitle><DialogDescription>确认删除 {removing?.provider}{removing?.model?` / ${removing.model}`:" 及其全部 API 模型配置"}？已有会话记录保留。</DialogDescription></DialogHeader>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={pending} onClick={()=>void run(()=>mutate({operation:removing?.model?"delete_model":"delete_provider",provider:removing?.provider,model:removing?.model}))}>确认删除</Button></DialogFooter></DialogContent></Dialog>
-    <Dialog open={proxyProvider!==undefined} onOpenChange={open=>{if(!open)setProxyProvider(undefined);}}><DialogContent className={css["model-proxy-dialog"]}><DialogHeader><DialogTitle>供应商设置</DialogTitle><DialogDescription>为 {proxyProvider} 下的所有模型配置连接方式。认证由 Pi 管理。</DialogDescription></DialogHeader><ProxySettings provider={proxyProvider||""}/></DialogContent></Dialog>
+    <Dialog open={Boolean(settingsProvider)} onOpenChange={open=>{if(!open&&!pending){setSettingsProvider(undefined);setKeyAuth({provider:"",key:""});setError("");setNotice("");}}}><DialogContent className={css["model-proxy-dialog"]}><DialogHeader><DialogTitle>供应商设置</DialogTitle><DialogDescription>{settingsProvider?.name} 下的所有模型共用{canEditKey?"此密钥和连接设置":"此连接设置"}。</DialogDescription></DialogHeader>
+      {canEditKey&&<form onSubmit={event=>{event.preventDefault();const key=keyAuth.key.trim();if(!pending&&key&&key!==keyAuth.saved)void run(async()=>{await saveKey();setKeyAuth({provider:keyAuth.provider,key,saved:key});setNotice("API Key 已更新，将用于下一次请求。");});}}>
+        <fieldset className={css["model-access-fields"]} disabled={pending}>{keyField}<Button type="submit" disabled={!keyAuth.key.trim()||keyAuth.key.trim()===keyAuth.saved}>更新 API Key</Button></fieldset>{feedback}
+      </form>}
+      {settingsProvider&&(canEditKey?<details className={css["model-proxy-settings"]}><summary>供应商代理</summary><ProxySettings provider={settingsProvider.id}/></details>:<ProxySettings provider={settingsProvider.id}/>)}
+    </DialogContent></Dialog>
     <ModelTestDialog target={test} onClose={()=>setTest(undefined)}/>
   </section>;
 }
@@ -1104,6 +1369,111 @@ function SkillList() {
   if(!skills)return <p className={classes("muted")} role="status">正在读取 skills…</p>;
   return <>{error&&!removing&&<p ref={errorRef} tabIndex={-1} className={classes("inline-error")} role="alert">{error}</p>}<p className={classes("muted")}>启用设置对所有会话和子 agent 生效；正在运行的任务在本轮结束后应用新设置。</p>{skills.length?<div className={css["skill-list"]} aria-label="Skill 列表">{skills.map(skill=><div key={skill.path} className={css["skill-row"]}><details className={css["skill-item"]} onToggle={e=>{if(e.currentTarget.open)void expand(skill.path);}}><summary><span><strong>{skill.name}</strong><span title={skill.description}>{skill.description}</span></span><ChevronRight size={16}/></summary><div className={css["skill-detail"]}><div className={css["skill-path"]}><span>路径</span><code>{skill.path}</code></div>{contents[skill.path]?.loading?<p className={classes("muted")} role="status">正在读取内容…</p>:contents[skill.path]?.error?<p className={classes("inline-error")} role="alert">{contents[skill.path].error}</p>:contents[skill.path]?.text!==undefined&&<pre className={css["skill-content"]} tabIndex={0} aria-label={`Skill 内容：${skill.name}`}>{contents[skill.path].text}</pre>}</div></details><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={`启用 ${skill.name}`} title={`对所有会话${app.state?.preferences.disabledSkills?.includes(skill.name)?"启用":"停用"} ${skill.name}`} checked={changing?.name===skill.name?changing.enabled:!app.state?.preferences.disabledSkills?.includes(skill.name)} disabled={pending} onChange={e=>void mutate(skill,e.target.checked)}/></label><IconButton icon={Trash2} label={`删除 ${skill.name}`} disabled={pending} onClick={()=>{setRemoving(skill);setError("");setNotice("");}}/></div></div>)}</div>:<p className={classes("muted")}>未发现可用的 skill。</p>}{notice&&<p className={classes("muted")} role="status">{notice}</p>}<Dialog open={Boolean(removing)} onOpenChange={value=>{if(!value&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除 Skill</DialogTitle><DialogDescription>确认永久删除 {removing?.name} 的技能文件？此操作无法撤销。</DialogDescription></DialogHeader><p className={css["skill-path"]}><code>{removing?.path}</code></p>{error&&<p ref={errorRef} tabIndex={-1} className={classes("inline-error")} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={pending} onClick={()=>removing&&void mutate(removing)}>{pending&&<LoaderCircle size={14} className={css.spin}/>}确认删除</Button></DialogFooter></DialogContent></Dialog></>;
 }
+function ModeSettings() {
+  const modes = agentModes(useApp(s=>s.state?.preferences.modes));
+  const workspace = useApp(s=>s.state?.workspaces.find(w=>w.id===s.workspaceId&&!w.hidden));
+  const [draft,setDraft] = useState<AgentMode>();
+  const [catalog,setCatalog] = useState<ModeCatalog>();
+  const [catalogError,setCatalogError] = useState("");
+  const [error,setError] = useState("");
+  const [notice,setNotice] = useState("");
+  const [saving,setSaving] = useState(false);
+  const editing = Boolean(draft);
+  const groups = [["skills","Skills"],["plugins","插件"],["mcp","MCP"]] as const;
+  useEffect(()=>{
+    if(!editing)return;
+    const controller = new AbortController();
+    setCatalog(undefined);
+    setCatalogError("");
+    const query = workspace ? "?workspaceId="+encodeURIComponent(workspace.id) : "";
+    void api<ModeCatalog>("/modes/resources"+query,undefined,"GET",controller.signal)
+      .then(setCatalog).catch(e=>{if(!controller.signal.aborted)setCatalogError(e.message);});
+    return ()=>controller.abort();
+  },[editing,workspace?.id]);
+  const open = (mode: AgentMode = {id:"",name:"",skills:[],plugins:[],mcp:[]}) => {
+    setDraft(mode);setError("");setNotice("");
+  };
+  const save = async () => {
+    if(!draft||saving)return;
+    setSaving(true);setError("");
+    try {
+      const saved = await api<AgentMode>(draft.id?"/modes/"+encodeURIComponent(draft.id):"/modes",draft,draft.id?"PATCH":"POST");
+      useApp.setState(({state})=>{
+        if(!state)return {};
+        const current = state.preferences.modes ?? [];
+        const modes = current.some(item=>item.id===saved.id)
+          ? current.map(item=>item.id===saved.id?saved:item) : [...current,saved];
+        return {state:{...state,preferences:{...state.preferences,modes}}};
+      });
+      setDraft(undefined);setNotice("已保存模式");
+    } catch(e) { setError((e as Error).message); }
+    finally { setSaving(false); }
+  };
+  if(!draft){
+    const summary = (mode:AgentMode) => {
+      if(groups.every(([key])=>mode[key]===null))return "加载全部可用资源";
+      return groups.flatMap(([key,label])=>mode[key]===null?["全部 "+label]:
+        mode[key].length?[mode[key].length+" 个 "+label]:[]).join(" · ")||"未选择扩展资源";
+    };
+    return <>
+      <div className={classes("section-heading settings-list-intro")}><p>为会话和定时任务配置要加载的资源。</p><Button size="sm" variant="outline" onClick={()=>open()}><Plus size={14}/>新建模式</Button></div>
+      {notice&&<p className={css.muted} role="status">{notice}</p>}
+      {([[modes.slice(0,2),"内置模式"],[modes.slice(2),"自定义模式"]] as const).map(([rows,label])=>{
+        if(!rows.length)return null;
+        return <section className={css["settings-list-group"]} key={label}>
+          <h3>{label}</h3><div className={css["skill-list"]}>
+            {rows.map(mode=><div className={css["skill-row"]} key={mode.id}><button type="button" className={css["settings-list-row"]} onClick={()=>open(mode)}>
+              <span><strong>{mode.name}</strong><span>{summary(mode)}</span></span><ChevronRight size={16} aria-hidden="true"/>
+            </button></div>)}
+          </div>
+        </section>;
+      })}
+    </>;
+  }
+  const builtin = modes.slice(0,2).some(mode=>mode.id===draft.id);
+  return <form className={css["mode-editor"]} onSubmit={e=>{e.preventDefault();void save();}}>
+    <div className={css["section-heading"]}><h3>{draft.id?"编辑模式："+draft.name:"新建模式"}</h3>
+      <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={()=>setDraft(undefined)}><ArrowLeft size={14}/>返回列表</Button></div>
+    {!builtin&&<label className={css["field-label"]}>模式名称
+      <Input value={draft.name} maxLength={80} required disabled={saving} onChange={e=>setDraft({...draft,name:e.target.value})}/>
+    </label>}
+    <p className={css.muted}>{workspace?"当前工作区："+workspace.name:"显示用户资源"}</p>
+    {catalogError&&<p className={css["inline-error"]} role="alert">{catalogError}</p>}
+    {!catalog&&!catalogError&&<p className={css.muted} role="status">正在读取资源…</p>}
+    {catalog?.errors.map(message=><p className={css["inline-error"]} role="alert" key={message}>{message}</p>)}
+    {groups.map(([key,label])=>{
+      const selection = draft[key];
+      const available = catalog?.[key] ?? [];
+      const missing = catalog ? (selection ?? []).filter(id=>!available.some(item=>item.id===id)) : [];
+      return <section className={css["agent-settings-section"]} aria-label={label} key={key}>
+        <div className={css["section-heading"]}><h3>{label}</h3>
+          <Select aria-label={label+"加载范围"} value={selection===null?"all":"selected"} disabled={saving}
+            onValueChange={value=>setDraft({...draft,[key]:value==="all"?null:[]})}>
+            <option value="all">全部可用</option><option value="selected">仅加载选中项</option>
+          </Select>
+        </div>
+        {key==="mcp"&&catalog&&!catalog.mcpEnabled&&<p className={css.muted}>MCP 插件已全局关闭。</p>}
+        {catalog&&!available.length&&!missing.length&&<p className={css.muted}>未发现可选资源。</p>}
+        {(available.length>0||missing.length>0)&&<div className={css["skill-list"]}>
+          {[...available,...missing.map(id=>({id,name:id.split(/[/\\]/).at(-1)!,source:"当前工作区未发现",enabled:true}))].map(item=>{
+            const availableHere = !missing.includes(item.id);
+            const blocked = availableHere&&(!item.enabled||key==="mcp"&&!catalog?.mcpEnabled);
+            return <label className={css["mode-row"]+" "+css["skill-row"]} key={item.id}>
+              <span><strong>{item.name}</strong><small>{item.source}{blocked?" · "+(key==="mcp"&&catalog?.mcpEnabled?"已停用":"全局已关闭"):""}</small></span>
+              <input type="checkbox" aria-label={item.name} checked={modeIncludes(selection,item.id)}
+                disabled={saving||blocked||selection===null} onChange={e=>setDraft({...draft,[key]:e.target.checked
+                  ? [...(selection??[]),item.id] : selection?.filter(id=>id!==item.id)})}/>
+            </label>;
+          })}
+        </div>}
+      </section>;
+    })}
+    {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
+    <div className={css["settings-actions"]}><Button type="submit" disabled={saving||!draft.name.trim()}>{saving?"正在保存…":"保存模式"}</Button>
+      <Button type="button" variant="outline" disabled={saving} onClick={()=>setDraft(undefined)}>取消</Button></div>
+  </form>;
+}
+
 function McpManager(){
   const app=useApp(),workspace=app.state?.workspaces.find(w=>w.id===app.workspaceId);const [catalog,setCatalog]=useState<McpCatalog>();const [editor,setEditor]=useState<(McpDefinition&{original?:string})>();const [name,setName]=useState(""),[content,setContent]=useState(""),[pending,setPending]=useState(false),[debugging,setDebugging]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");const [result,setResult]=useState<McpDebugResult>(),[removing,setRemoving]=useState<McpSummary>(),[changing,setChanging]=useState<{name:string;scope:string;enabled:boolean}>();const [discarding,setDiscarding]=useState(false);const [nextServer,setNextServer]=useState<McpSummary|null>();const pageRef=useRef<HTMLDivElement>(null),resultRef=useRef<HTMLElement>(null);const controller=useRef<AbortController>();const errorRef=useRef<HTMLParagraphElement>(null);
   const endpoint=`/mcp/${workspace?.id}?scope=all`;const load=async()=>setCatalog(await api<McpCatalog>(endpoint));
@@ -1115,13 +1485,13 @@ function McpManager(){
   const dirty=editor&&(name!==editor.name||content!==JSON.stringify(editor.definition,null,2));
   const open=async(server?:McpSummary,discard=false)=>{const closing=server&&editor?.original===server.name&&editor.scope===server.scope;if(dirty&&!discard){setNextServer(closing?undefined:server||null);setDiscarding(true);return;}if(closing&&!discard){leave();return;}setDiscarding(false);setPending(true);setError("");setNotice("");setResult(undefined);try{const item=server?await api<McpDefinition>(`/mcp/${workspace!.id}?scope=${server.scope}&name=${encodeURIComponent(server.name)}`):{name:"",scope:"global" as const,source:catalog!.paths.global,definition:{command:"",args:[]},revision:""};setEditor({...item,original:server?.name});setName(item.name);setContent(JSON.stringify(item.definition,null,2));}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   const payload=()=>({scope:editor!.scope,name,original:editor!.original,definition:JSON.parse(content),revision:editor!.revision||undefined});
-  const mutate=async(data:Record<string,unknown>)=>{setPending(true);setError("");setNotice("");try{setCatalog(await api<McpCatalog>(endpoint,data));setRemoving(undefined);setNotice(data.operation==="delete"?"已删除所选文件中的配置；同名用户配置可能恢复生效":"已保存；新会话生效，已有会话在再次打开设置时自动重载");return true;}catch(e){setError((e as Error).message);return false;}finally{setPending(false);setChanging(undefined);}};
+  const mutate=async(data:Record<string,unknown>)=>{setPending(true);setError("");setNotice("");try{setCatalog(await api<McpCatalog>(endpoint,data));setRemoving(undefined);setNotice(data.operation==="delete"?"已删除所选文件中的配置；同名用户配置可能恢复生效":"已保存。正在运行的会话将在本轮结束后应用。");return true;}catch(e){setError((e as Error).message);return false;}finally{setPending(false);setChanging(undefined);}};
   const save=async()=>{try{if(await mutate({operation:"save",...payload()})){const saved=await api<McpDefinition>(`/mcp/${workspace!.id}?scope=${editor!.scope}&name=${encodeURIComponent(name)}`);setEditor({...saved,original:saved.name});setContent(JSON.stringify(saved.definition,null,2));}}catch(e){setError((e as Error).message);}};
   const debug=async()=>{setError("");setNotice("");setResult(undefined);const abort=new AbortController();controller.current=abort;try{const data=payload();setDebugging(true);setResult(await api<McpDebugResult>(endpoint,{operation:"debug",...data},"POST",abort.signal));}catch(e){if(abort.signal.aborted)setNotice("调试已停止");else setError((e as Error).message);}finally{setDebugging(false);if(controller.current===abort)controller.current=undefined;}};
   if(!workspace)return <p className={css.muted}>请先选择工作区，再管理 MCP。</p>;
   const feedback=<>{error&&<p ref={errorRef} tabIndex={-1} className={css["inline-error"]} role="alert">{error}</p>}{notice&&<p className={css.muted} role="status">{notice}</p>}</>;
   const detail=editor&&<section className={css["mcp-editor"]} aria-label="MCP 详情" tabIndex={-1}><Button variant="ghost" disabled={pending} onClick={()=>{if(dirty){setNextServer(undefined);setDiscarding(true);}else leave();}}><X size={15}/>{editor.original?"收起详情":"取消新增"}</Button><h3>{editor.original||"新增 MCP"}</h3><p className={css["settings-path"]}>{editor.source}</p>{!editor.original&&<label className={css["field-label"]}>保存位置<Select aria-label="MCP 配置作用域" value={editor.scope} disabled={Boolean(editor.original)||pending||debugging} onValueChange={value=>setEditor({...editor,scope:value as "global"|"project",source:catalog!.paths[value as "global"|"project"]})}><option value="global">用户配置</option><option value="project">项目配置</option></Select></label>}<label className={css["field-label"]}>名称<Input aria-label="MCP 名称" value={name} disabled={pending||debugging} onChange={e=>{setName(e.target.value);setResult(undefined);}} placeholder="my-mcp"/></label><label className={css["field-label"]} htmlFor="mcp-definition">配置 JSON</label><p className={css.muted}>编辑此服务在 mcp.json 中的定义；[已保存] 保留原密钥。调试使用当前编辑内容，不写入文件、不调用工具。</p><Textarea id="mcp-definition" aria-label="MCP 配置 JSON" className={css["resource-editor"]} spellCheck={false} value={content} disabled={pending||debugging} onChange={e=>{setContent(e.target.value);setResult(undefined);}}/>{feedback}<div className={css["settings-actions"]}><Button disabled={pending||debugging||!name.trim()} onClick={()=>void save()}>保存配置</Button>{debugging?<Button variant="outline" onClick={()=>controller.current?.abort()}>停止调试</Button>:<Button variant="outline" disabled={pending||!name.trim()} onClick={()=>void debug()}><Workflow size={14}/>调试 MCP</Button>}</div>{debugging&&<p role="status" className={css.muted}>正在连接 MCP，最长等待 60 秒…</p>}{result&&<section ref={resultRef} tabIndex={-1} className={css["mcp-debug"]} aria-label="MCP 调试结果"><h3>{result.error?"调试失败":"连接成功"} · {result.durationMs} ms</h3>{result.error?<p className={css["inline-error"]} role="alert">{result.error}</p>:<>{result.serverInfo&&<p>{result.serverInfo.name} · {result.serverInfo.version}</p>}<h4>服务说明</h4><pre>{result.instructions||"此 MCP 未提供服务器说明。"}</pre><h4>函数列表（{result.tools.length}）</h4>{!result.tools.length&&<p className={css.muted}>此 MCP 未公开工具。</p>}{result.tools.map(tool=><details key={tool.name} className={css["mcp-tool"]}><summary>{tool.name}<ChevronRight size={14}/></summary><p>{tool.description||"此函数未提供说明。"}</p><pre>{JSON.stringify(tool.inputSchema,null,2)}</pre></details>)}</>}</section>}</section>;
-  return <div ref={pageRef}><div className={css["section-heading"]}><p>用户和项目 MCP；点击条目查看或编辑。项目同名配置优先，极简模式不加载 MCP。</p><div className={css["resource-controls"]}><Button variant="ghost" size="sm" disabled={pending||debugging} onClick={()=>void load().catch(e=>setError(e.message))}><RotateCcw size={14}/>刷新</Button><Button size="sm" disabled={pending||debugging||!catalog||Boolean(editor&&!editor.original)} onClick={()=>void open()}><Plus size={14}/>新增 MCP</Button></div></div>{editor&&!editor.original&&detail}{catalog?.errors.map((message,i)=><p className={css["inline-error"]} role="alert" key={i}>{message}</p>)}{!editor&&!removing&&feedback}{!catalog&&!error&&<p className={css.muted} role="status">正在读取 MCP…</p>}{catalog?.servers.length?<div className={css["skill-list"]} aria-label="MCP 列表">{catalog.servers.map(server=><div className={css["skill-row"]} key={server.scope+server.name}><div className={css["skill-item"]}><button type="button" className={css["mcp-row"]} aria-label={`${server.scope==="global"?"用户":"项目"} MCP 详情：${server.name}`} aria-expanded={editor?.original===server.name&&editor.scope===server.scope} disabled={pending||debugging} onClick={()=>void open(server)}><span><strong>{server.name}</strong><span title={server.description}>{server.scope==="global"?catalog?.servers.some(s=>s.scope==="project"&&s.name===server.name)?"用户（项目同名配置优先）":"用户":server.overridden?"项目覆盖":"项目"} · {server.description}</span></span><ChevronRight size={16}/></button>{editor?.original===server.name&&editor.scope===server.scope&&<div className={css["skill-detail"]}>{detail}</div>}</div><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={`启用${server.scope==="global"?"用户":"项目"} MCP：${server.name}`} checked={changing?.name===server.name&&changing.scope===server.scope?changing.enabled:server.enabled} disabled={pending||debugging||Boolean(editor)} onChange={e=>{const enabled=e.target.checked;setChanging({name:server.name,scope:server.scope,enabled});void mutate({operation:"toggle",scope:server.scope,name:server.name,enabled});}}/></label><IconButton icon={Trash2} label={`删除${server.scope==="global"?"用户":"项目"} MCP：${server.name}`} disabled={pending||debugging||Boolean(editor)} onClick={()=>{setRemoving(server);setError("");}}/></div></div>)}</div>:catalog&&<p className={css.muted}>未发现可用的 MCP。</p>}
+  return <div ref={pageRef}><div className={css["section-heading"]}><p>用户和项目 MCP；点击条目查看或编辑。项目同名配置优先。各模式的加载范围可在「模式管理」中设置。</p><div className={css["resource-controls"]}><Button variant="ghost" size="sm" disabled={pending||debugging} onClick={()=>void load().catch(e=>setError(e.message))}><RotateCcw size={14}/>刷新</Button><Button size="sm" disabled={pending||debugging||!catalog||Boolean(editor&&!editor.original)} onClick={()=>void open()}><Plus size={14}/>新增 MCP</Button></div></div>{editor&&!editor.original&&detail}{catalog?.errors.map((message,i)=><p className={css["inline-error"]} role="alert" key={i}>{message}</p>)}{!editor&&!removing&&feedback}{!catalog&&!error&&<p className={css.muted} role="status">正在读取 MCP…</p>}{catalog?.servers.length?<div className={css["skill-list"]} aria-label="MCP 列表">{catalog.servers.map(server=><div className={css["skill-row"]} key={server.scope+server.name}><div className={css["skill-item"]}><button type="button" className={css["mcp-row"]} aria-label={`${server.scope==="global"?"用户":"项目"} MCP 详情：${server.name}`} aria-expanded={editor?.original===server.name&&editor.scope===server.scope} disabled={pending||debugging} onClick={()=>void open(server)}><span><strong>{server.name}</strong><span title={server.description}>{server.scope==="global"?catalog?.servers.some(s=>s.scope==="project"&&s.name===server.name)?"用户（项目同名配置优先）":"用户":server.overridden?"项目覆盖":"项目"} · {server.description}</span></span><ChevronRight size={16}/></button>{editor?.original===server.name&&editor.scope===server.scope&&<div className={css["skill-detail"]}>{detail}</div>}</div><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={`启用${server.scope==="global"?"用户":"项目"} MCP：${server.name}`} checked={changing?.name===server.name&&changing.scope===server.scope?changing.enabled:server.enabled} disabled={pending||debugging||Boolean(editor)} onChange={e=>{const enabled=e.target.checked;setChanging({name:server.name,scope:server.scope,enabled});void mutate({operation:"toggle",scope:server.scope,name:server.name,enabled});}}/></label><IconButton icon={Trash2} label={`删除${server.scope==="global"?"用户":"项目"} MCP：${server.name}`} disabled={pending||debugging||Boolean(editor)} onClick={()=>{setRemoving(server);setError("");}}/></div></div>)}</div>:catalog&&<p className={css.muted}>未发现可用的 MCP。</p>}
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>删除 MCP</DialogTitle><DialogDescription>删除 {removing?.name} 在所选文件中的定义，不删除 MCP 程序或认证。同名用户配置可能恢复生效。</DialogDescription></DialogHeader><p className={css["settings-path"]}>{removing?.source}</p>{feedback}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>取消</Button><Button variant="destructive" disabled={pending} onClick={()=>removing&&void mutate({operation:"delete",scope:removing.scope,name:removing.name})}>确认删除</Button></DialogFooter></DialogContent></Dialog><Dialog open={discarding} onOpenChange={setDiscarding}><DialogContent><DialogHeader><DialogTitle>放弃未保存的修改？</DialogTitle><DialogDescription>当前编辑内容尚未写入配置文件。</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={()=>setDiscarding(false)}>继续编辑</Button><Button variant="destructive" onClick={()=>{const next=nextServer;leave();if(next!==undefined)void open(next||undefined,true);}}>放弃修改</Button></DialogFooter></DialogContent></Dialog></div>;
 }
 function PluginManager() {
@@ -1135,7 +1505,7 @@ function PluginManager() {
     try{const result=await api<{plugins:PluginSummary[];overrides:Record<string,boolean>;warnings:string[]}>(endpoint,{id:plugin.id,enabled});setPlugins(result.plugins);const state=useApp.getState().state;if(state)useApp.setState({state:{...state,preferences:{...state.preferences,pluginOverrides:result.overrides}}});setNotice(`已全局${enabled?"启用":"禁用"} ${plugin.name}`);if(result.warnings.length)setError("部分会话重载失败："+result.warnings.join("；"));await app.refresh();}catch(e){setError((e as Error).message);}finally{setPending(false);setChanging(undefined);}
   };
   if(!workspace)return <p className={css.muted}>请先选择工作区，再查看用户和项目插件。</p>;
-  return <><p className={css.muted}>开关对所有会话和子 agent 生效；运行中的任务结束后应用。极简模式不加载插件。</p>{error&&<p className={css["inline-error"]} role="alert">{error}</p>}{!plugins&&!error&&<p className={css.muted} role="status">正在发现插件…</p>}{plugins?.length?<div className={css["skill-list"]} aria-label="插件列表">{plugins.map(plugin=><div key={plugin.id} className={css["skill-row"]}><details className={css["skill-item"]} onToggle={e=>{const item=e.currentTarget;if(item.open)void expand(plugin.id).then(()=>requestAnimationFrame(()=>{if(item.isConnected&&item.open)item.scrollIntoView({block:"start"});}));}}><summary aria-label={`插件详情：${plugin.name}`}><span><strong>{plugin.name}</strong><span title={plugin.description}>{plugin.description}</span></span><ChevronRight size={16}/></summary><div className={css["skill-detail"]}><div className={css["skill-path"]}><span>类型</span><span>{plugin.type}</span><span>来源</span><code>{plugin.source}</code><span>路径</span><code>{plugin.path}</code></div>{contents[plugin.id]?.loading?<p className={css.muted} role="status">正在读取详情…</p>:contents[plugin.id]?.error?<p className={css["inline-error"]} role="alert">{contents[plugin.id].error}</p>:contents[plugin.id]?.text!==undefined&&<pre className={css["skill-content"]} tabIndex={0} aria-label={`插件内容：${plugin.name}`}>{contents[plugin.id].text}</pre>}</div></details><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={`启用 ${plugin.name}`} title={`对所有会话启用或禁用 ${plugin.name}`} checked={changing?.id===plugin.id?changing.enabled:app.state?.preferences.pluginOverrides?.[plugin.id]??plugin.enabled} disabled={pending} onChange={e=>void toggle(plugin,e.target.checked)}/></label></div></div>)}</div>:plugins&&<p className={css.muted}>未发现可用插件。</p>}{notice&&<p className={css.muted} role="status">{notice}</p>}</>;
+  return <><p className={css.muted}>开关对所有模式生效。正在运行的任务结束本轮后应用。</p>{error&&<p className={css["inline-error"]} role="alert">{error}</p>}{!plugins&&!error&&<p className={css.muted} role="status">正在发现插件…</p>}{plugins?.length?<div className={css["skill-list"]} aria-label="插件列表">{plugins.map(plugin=><div key={plugin.id} className={css["skill-row"]}><details className={css["skill-item"]} onToggle={e=>{const item=e.currentTarget;if(item.open)void expand(plugin.id).then(()=>requestAnimationFrame(()=>{if(item.isConnected&&item.open)item.scrollIntoView({block:"start"});}));}}><summary aria-label={`插件详情：${plugin.name}`}><span><strong>{plugin.name}</strong><span title={plugin.description}>{plugin.description}</span></span><ChevronRight size={16}/></summary><div className={css["skill-detail"]}><div className={css["skill-path"]}><span>类型</span><span>{plugin.type}</span><span>来源</span><code>{plugin.source}</code><span>路径</span><code>{plugin.path}</code></div>{contents[plugin.id]?.loading?<p className={css.muted} role="status">正在读取详情…</p>:contents[plugin.id]?.error?<p className={css["inline-error"]} role="alert">{contents[plugin.id].error}</p>:contents[plugin.id]?.text!==undefined&&<pre className={css["skill-content"]} tabIndex={0} aria-label={`插件内容：${plugin.name}`}>{contents[plugin.id].text}</pre>}</div></details><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={`启用 ${plugin.name}`} title={`对所有会话启用或禁用 ${plugin.name}`} checked={changing?.id===plugin.id?changing.enabled:app.state?.preferences.pluginOverrides?.[plugin.id]??plugin.enabled} disabled={pending} onChange={e=>void toggle(plugin,e.target.checked)}/></label></div></div>)}</div>:plugins&&<p className={css.muted}>未发现可用插件。</p>}{notice&&<p className={css.muted} role="status">{notice}</p>}</>;
 }
 
 function RoleSettings() {
@@ -1228,33 +1598,41 @@ function RoleSettings() {
     </div>
     {error && !removing && <p className={css["inline-error"]} role="alert">{error}</p>}
   </form>;
-  const rows: (ConversationRole | "default")[] = ["default", ...(roles || []).filter(role => role.id !== "default")];
+  const groups: [string, (ConversationRole | "default")[]][] = [
+    ["内置角色", ["default"]],
+    ["自定义角色", (roles ?? []).filter(role => role.id !== "default")],
+  ];
   return <div className={css["resource-manager"]}>
-    <div className={css["section-heading"]}>
-      <p style={{ flexBasis: "100%" }}>点击角色查看或编辑提示词。修改从下一轮请求生效。</p>
+    <div className={classes("section-heading settings-list-intro")}>
+      <p>点击角色查看或编辑提示词。修改从下一轮请求生效。</p>
       <Button size="sm" variant="outline" disabled={pending || creating} onClick={() => openRole({ id: "", name: "", prompt: "" })}><Plus size={14}/>新建角色</Button>
     </div>
     {creating && <section className={css["resource-create"]} aria-label="新建角色">{sourceEditor}</section>}
-    <div className={css["skill-list"]} aria-label="角色列表">
-      {rows.map(role => {
-        const builtin = role === "default";
-        const id = builtin ? role : role.id;
-        const name = builtin ? defaultRoleName : role.name;
-        const summary = builtin ? defaultOverride?.prompt || "Pi SDK 默认系统提示词" : role.prompt;
-        return <div className={classes("skill-row resource-file-row")} key={id}>
-          <details className={css["skill-item"]} open={expanded === id}>
-            <summary aria-label={builtin ? name : `展开角色 ${name}`} aria-disabled={pending} onClick={event => { event.preventDefault(); openRole(role); }}>
-              <span><strong title={name}>{name}</strong><span>{summary}</span></span><ChevronRight size={16}/>
-            </summary>
-            {expanded === id && <div className={css["skill-detail"]} style={{ paddingTop: 12 }}>{sourceEditor ||
-              (defaultPreview?.error ? <p className={css["inline-error"]} role="alert">{defaultPreview.error}</p> :
-                <p className={css.muted} role="status">正在读取提示词…</p>)}</div>}
-          </details>
-          {!builtin && <div className={css["skill-actions"]}>
-            <IconButton icon={Trash2} label={`删除角色 ${name}`} disabled={pending} onClick={() => { setRemoving(role); setError(""); }}/>
-          </div>}
-        </div>;
-      })}
+    <div aria-label="角色列表">
+      {groups.map(([label, rows]) => rows.length > 0 && <section className={css["settings-list-group"]} key={label}>
+        <h3>{label}</h3>
+        <div className={css["skill-list"]}>
+          {rows.map(role => {
+            const builtin = role === "default";
+            const id = builtin ? role : role.id;
+            const name = builtin ? defaultRoleName : role.name;
+            const summary = builtin ? defaultOverride?.prompt || "Pi SDK 默认系统提示词" : role.prompt;
+            return <div className={classes("skill-row resource-file-row")} key={id}>
+              <details className={css["skill-item"]} open={expanded === id}>
+                <summary className={builtin ? css["settings-list-row"] : undefined} aria-label={builtin ? name : `展开角色 ${name}`} aria-disabled={pending} onClick={event => { event.preventDefault(); openRole(role); }}>
+                  <span><strong title={name}>{name}</strong><span>{summary}</span></span><ChevronRight size={16}/>
+                </summary>
+                {expanded === id && <div className={css["skill-detail"]} style={{ paddingTop: 12 }}>{sourceEditor ||
+                  (defaultPreview?.error ? <p className={css["inline-error"]} role="alert">{defaultPreview.error}</p> :
+                    <p className={css.muted} role="status">正在读取提示词…</p>)}</div>}
+              </details>
+              {!builtin && <div className={css["skill-actions"]}>
+                <IconButton icon={Trash2} label={`删除角色 ${name}`} disabled={pending} onClick={() => { setRemoving(role); setError(""); }}/>
+              </div>}
+            </div>;
+          })}
+        </div>
+      </section>)}
     </div>
     <Dialog open={Boolean(removing)} onOpenChange={open => { if (!open && !pending) { setRemoving(undefined); setError(""); } }}>
       <DialogContent>

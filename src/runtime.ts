@@ -16,9 +16,10 @@ import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { Store, agentDir, deskDir, sessionRoot, subagentSessionPrefix, safeError, inside } from "./storage.ts";
-import type { Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole } from "./types.ts";
+import { agentModes, modeIncludes } from "./types.ts";
+import type { AgentMode, ResourceSelection, Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
-import { skillCatalog, pluginCatalog, embeddedPlugins, modelDraft } from "./resources.ts";
+import { skillCatalog, pluginCatalog, embeddedPlugins, modeMcpFactory, modelDraft, withRequiredAdaptiveThinking } from "./resources.ts";
 import { Scheduler } from "./schedules.ts";
 import { RemoteManager } from "./remote.ts";
 import { remoteTools } from "./remote-tools.ts";
@@ -102,6 +103,7 @@ export class Runtime {
   readonly authControllers = new Map<string,AbortController>();
   private catalog?: Promise<ModelRuntime>;
   private sessionOwners = new Map<string, string>();
+  readonly delegations = new Map<string, Set<AbortController>>();
   private stopping = new Set<string>();
   private closing = false;
   private discovering?: Promise<void>;
@@ -137,14 +139,23 @@ export class Runtime {
       result={aborted:options.signal!.aborted||results.some(r=>r.aborted),errors:new Map(results.flatMap(r=>[...r.errors]))};
     }else result=await this.withProxy("",()=>models.refresh(options));
     const workspace=this.store.state.workspaces.find(w=>w.id===(record?.workspaceId||workspaceId));
-    const settings = SettingsManager.create(workspace?.remote ? join(deskDir,"ssh-workspaces",workspace.id) : record?.cwd||workspace?.path||agentDir, agentDir).getSettings();
+    const manager = SettingsManager.create(workspace?.remote ? join(deskDir,"ssh-workspaces",workspace.id) : record?.cwd||workspace?.path||agentDir, agentDir);
+    const settings = manager.getSettings(), global = manager.getGlobalSettings();
     if(!this.store.state.preferences.modelSelection){const selection:Record<string,string[]>={};for(const model of models.getAvailableSnapshot())(selection[model.provider]??=[]).push(model.id);this.store.state.preferences.modelSelection=selection;this.changed();}
     const selection=this.store.state.preferences.modelSelection;
-    const info=(m:ReturnType<ModelRuntime["getModels"]>[number])=>({id:m.id,provider:m.provider,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,reasoning:Boolean(m.reasoning),thinkingLevels:getSupportedThinkingLevels(m),thinking:clampThinkingLevel(m,settings.modelThinkingLevels?.[`${m.provider}/${m.id}`]??settings.defaultThinkingLevel??"medium")});
+    const info=(raw:ReturnType<ModelRuntime["getModels"]>[number])=>{
+      const m=withRequiredAdaptiveThinking(raw);
+      return {id:m.id,provider:m.provider,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,reasoning:Boolean(m.reasoning),thinkingLevels:getSupportedThinkingLevels(m),thinking:clampThinkingLevel(m,settings.modelThinkingLevels?.[`${m.provider}/${m.id}`]??settings.defaultThinkingLevel??"medium")};
+    };
     const available=models.getAvailableSnapshot();
-    const providers=await Promise.all(models.getProviders().map(async p=>({id:p.id,name:p.name,configured:models.hasConfiguredAuth(p.id),oauth:Boolean(p.auth.oauth?.login),apiKey:Boolean(p.auth.apiKey?.login),builtinApiKey:builtinApiKeyProviders.has(p.id)&&Boolean(p.auth.apiKey?.login),authType:(await this.withProxy(p.id,()=>models.checkAuth(p.id)))?.type})));
+    const providers=await Promise.all(models.getProviders().map(async p=>{
+      const apiKey=Boolean(p.auth.apiKey?.login),builtinApiKey=builtinApiKeyProviders.has(p.id)&&apiKey;
+      const authType=(await this.withProxy(p.id,()=>models.checkAuth(p.id)))?.type;
+      return {id:p.id,name:p.name,configured:models.hasConfiguredAuth(p.id),oauth:Boolean(p.auth.oauth?.login),apiKey,builtinApiKey,authType,
+        builtinKeyStored:builtinApiKey&&authType==="api_key"&&models.getProviderAuthStatus(p.id).source==="stored"};
+    }));
     const visibleProviders=new Set(providers.filter(p=>p.configured||selection[p.id]!==undefined).map(p=>p.id));
-    return { defaultProvider:settings.defaultProvider,defaultModel:settings.defaultModel,models:available.filter(m=>selection[m.provider]===undefined||selection[m.provider].includes(m.id)).map(info),allModels:models.getModels().filter(m=>visibleProviders.has(m.provider)).map(info),selection,providers,warning:[models.getError(),...Array.from(result.errors,([provider,error])=>`${provider}: ${safeError(error)}`),result.aborted?"模型刷新超时，请重试":undefined].filter(Boolean).join("；")||undefined,agentDir };
+    return { globalDefault:global.defaultProvider && global.defaultModel ? `${global.defaultProvider}/${global.defaultModel}` : undefined,defaultProvider:settings.defaultProvider,defaultModel:settings.defaultModel,models:available.filter(m=>selection[m.provider]===undefined||selection[m.provider].includes(m.id)).map(info),allModels:models.getModels().filter(m=>visibleProviders.has(m.provider)).map(info),selection,providers,warning:[models.getError(),...Array.from(result.errors,([provider,error])=>`${provider}: ${safeError(error)}`),result.aborted?"模型刷新超时，请重试":undefined].filter(Boolean).join("；")||undefined,agentDir };
   }
   assertModelSelection(provider:string,ids:unknown): asserts ids is string[] {
     if(!Array.isArray(ids)||ids.length>10000||ids.some(id=>typeof id!=="string"||!id||id.length>500))throw new Error("模型选择无效");
@@ -207,7 +218,7 @@ export class Runtime {
         catch(error){transportError=error;throw error;}
       };
       const usesFetch=/^(openai|azure-openai|anthropic|google|mistral)/.test(model.api);
-      const stream=models.streamSimple(model,{messages:[{role:"user",content:[{type:"text",text:options.prompt||"Reply with OK."}],timestamp:Date.now()}]},{maxTokens:256,maxRetries:0,reasoning:"minimal",signal,transport:"sse",env,...(usesFetch?{fetch:loggedFetch}:{}),onPayload:payload=>{if(!usesFetch)log("request",{api:model.api,baseUrl:auth?.auth.baseUrl||model.baseUrl,payload,proxy:connection});},onResponse:response=>{status=response.status;if(!sawHTTP)log("response",response);},onProviderStreamEvent:event=>{log("response",{event});}});
+      const stream=models.streamSimple(withRequiredAdaptiveThinking(model),{messages:[{role:"user",content:[{type:"text",text:options.prompt||"Reply with OK."}],timestamp:Date.now()}]},{maxTokens:256,maxRetries:0,reasoning:"minimal",signal,transport:"sse",env,...(usesFetch?{fetch:loggedFetch}:{}),onPayload:payload=>{if(!usesFetch)log("request",{api:model.api,baseUrl:auth?.auth.baseUrl||model.baseUrl,payload,proxy:connection});},onResponse:response=>{status=response.status;if(!sawHTTP)log("response",response);},onProviderStreamEvent:event=>{log("response",{event});}});
       for await(const event of stream)if(event.type==="text_delta")log("output",event.delta);
       const result=await stream.result();
       if(result.stopReason==="error"||result.stopReason==="aborted")throw new Error(result.errorMessage||"模型连接测试已取消或超时",{cause:transportError});
@@ -342,7 +353,35 @@ export class Runtime {
     this.progress(id);
     return record;
   }
+  resolveMode(id: unknown) {
+    const mode = agentModes(this.store.state.preferences.modes).find(item => item.id === id);
+    if (!mode) throw new Error("无效模式");
+    return mode;
+  }
+  async saveMode(id: Mode | undefined, data: Record<string, unknown>) {
+    const previous = this.store.state.preferences.modes;
+    const existing = id === undefined ? undefined : this.resolveMode(id);
+    const builtin = id === "standard" || id === "minimal";
+    const name = builtin ? existing!.name : typeof data.name === "string" ? data.name.trim() : "";
+    if (!name || name.length > 80) throw new Error("模式名称不能为空或超过 80 个字符");
+    if (agentModes(previous).some(mode => mode.id !== id && mode.name === name)) throw new Error("模式名称已存在");
+    const selection = (value: unknown): ResourceSelection => {
+      if (value === null) return null;
+      if (!Array.isArray(value) || value.some(item => typeof item !== "string" || !item.trim() || item.length > 4096)) {
+        throw new Error("资源选择无效");
+      }
+      return [...new Set<string>(value)];
+    };
+    const mode: AgentMode = {id: id ?? randomUUID(), name, skills: selection(data.skills),
+      plugins: selection(data.plugins), mcp: selection(data.mcp)};
+    this.store.state.preferences.modes = previous?.some(item => item.id === mode.id)
+      ? previous.map(item => item.id === mode.id ? mode : item) : [...(previous ?? []), mode];
+    try { this.changed(); } catch (error) { this.store.state.preferences.modes = previous; throw error; }
+    await this.invalidateResources(mode.id);
+    return mode;
+  }
   create(workspaceId: string, mode: Mode, extra: Partial<SessionRecord> = {}) {
+    this.resolveMode(extra.mode ?? mode);
     const w = this.store.state.workspaces.find(w => w.id === workspaceId);
     if (!w) throw new Error("工作区不存在");
     const now = new Date().toISOString(); const defaults = SettingsManager.create(w.remote ? join(deskDir,"ssh-workspaces",w.id) : w.path, agentDir).getSettings();
@@ -389,28 +428,42 @@ export class Runtime {
     const contextCwd=workspace.remote?await this.remote.anchor(workspace):record.cwd;
     if(workspace.remote&&record.sessionPath&&!existsSync(record.sessionPath))throw new Error("SSH 历史尚未完整导入，拒绝创建空会话");
     const diskSettings = SettingsManager.create(contextCwd, agentDir);
-    const minimal = record.mode === "minimal";
+    const mode = this.resolveMode(record.mode);
+    const minimal = mode.id === "minimal";
     const overrides={...this.store.state.preferences.pluginOverrides};
     if (!workspace.remote && (record.worktree || inside(join(deskDir, "worktrees"), record.cwd))) {
       for (const [path, enabled] of Object.entries(overrides)) {
         if (!path.startsWith("builtin:") && inside(workspace.path, path)) overrides[resolve(record.cwd, relative(workspace.path, path))] = enabled;
       }
     }
-    const plugins=minimal?[]:await measureSessionLoad("plugins.discover", () => pluginCatalog(contextCwd,overrides));
-    const settings = minimal ? SettingsManager.inMemory({ ...diskSettings.getSettings(), packages: [], extensions: [], skills: [] }) : diskSettings;
+    const hasMcp = (mode.mcp === null || mode.mcp.length > 0) && overrides["builtin:mcp"] !== false;
+    const hasPlugins = mode.plugins === null || mode.plugins.length > 0;
+    const plugins = hasPlugins || hasMcp ? await measureSessionLoad("plugins.discover", () => pluginCatalog(contextCwd,overrides)) : [];
+    const enabledPlugins = plugins.filter(plugin => plugin.enabled && (plugin.id === "builtin:mcp" ? hasMcp :
+      modeIncludes(mode.plugins, plugin.id) || (!workspace.remote && record.cwd !== workspace.path && !plugin.id.startsWith("builtin:") && inside(record.cwd, plugin.id) &&
+        modeIncludes(mode.plugins, resolve(workspace.path, relative(record.cwd, plugin.id))))));
+    const enabled = new Set(enabledPlugins.map(plugin => plugin.id));
+    const baseTools = ["read","bash","edit","write"];
+    const settings = minimal ? SettingsManager.inMemory({ ...diskSettings.getSettings(),
+      ...(mode.skills?.length === 0 && !hasPlugins ? {packages:[],extensions:[],skills:[]} : {}),
+      defaultTools:baseTools,
+    }) : diskSettings;
     if(this.store.state.preferences.maxRetries!==undefined)settings.applyOverrides({retry:{enabled:true,maxRetries:this.store.state.preferences.maxRetries}});
     let loader:DefaultResourceLoader;
     const remote=workspace.remote?remoteTools(this,workspace,record,contextCwd,()=>loader.getSkills().skills):undefined;
     loader = new DefaultResourceLoader({ cwd: contextCwd, agentDir, settingsManager: settings,
-      noExtensions: true, noSkills: minimal, noThemes: true,
-      disabledBuiltinExtensions:embeddedPlugins.filter(p=>p.factory&&overrides[p.id]===false).map(p=>p.name),
-      // Discover with the native package manager, then pass only enabled entry points to the SDK.
-      additionalExtensionPaths: plugins.filter(p=>p.enabled&&!['builtin:subagent','builtin:browser','builtin:question'].includes(p.id)).map(p=>p.id), additionalSkillPaths: [],
-      extensionFactories: [...(minimal ? [] : embeddedPlugins.flatMap(p=>p.factory?[p.factory]:[])),...(remote?[{name:"pi-desk-remote",hidden:true,factory:remote.extension}]:[])],
+      noExtensions: true, noSkills: mode.skills?.length === 0, noThemes: true,
+      additionalExtensionPaths: enabledPlugins.filter(p=>!["builtin:subagent","builtin:browser","builtin:question"].includes(p.id)).map(p=>p.id),
+      additionalSkillPaths: [],
+      extensionFactories: [
+        ...await Promise.all(embeddedPlugins.flatMap(p=>p.factory&&enabled.has(p.id)?[p.id==="builtin:mcp"&&mode.mcp!==null
+          ? modeMcpFactory(mode.mcp).then(factory=>({name:p.name,factory,builtin:true,replaceable:true})) : p.factory]:[])),
+        ...(remote?[{name:"pi-desk-remote",hidden:true,factory:remote.extension}]:[]),
+      ],
       appendSystemPrompt: record.instructions ? [record.instructions] : [],
     });
     const nativeSkills=loader.getSkills.bind(loader);
-    loader.getSkills=()=>{const result=nativeSkills();return {...result,skills:result.skills.filter(s=>!this.store.state.preferences.disabledSkills?.includes(s.name)&&existsSync(s.filePath))};};
+    loader.getSkills=()=>{const result=nativeSkills();return {...result,skills:result.skills.filter(s=>modeIncludes(mode.skills,s.name)&&!this.store.state.preferences.disabledSkills?.includes(s.name)&&existsSync(s.filePath))};};
     const rolePrompt = () => {
       const id = record.roleId ?? (record.parentId ? undefined : "default");
       return this.store.state.preferences.roles?.find(role => role.id === id)?.prompt;
@@ -447,18 +500,23 @@ export class Runtime {
     };
     const stream = modelRuntime.stream.bind(modelRuntime); const streamSimple = modelRuntime.streamSimple.bind(modelRuntime);
     modelRuntime.stream = (model, context, options) => { countRequest(model); return this.withProxy(model.provider,(env,proxied)=>stream(model, context, {...options,env:{...options?.env,...env},...(proxied?{transport:"sse"}:{})} as typeof options)); };
-    modelRuntime.streamSimple = (model, context, options) => { countRequest(model); return this.withProxy(model.provider,(env,proxied)=>streamSimple(model, context, {...options,env:{...options?.env,...env},...(proxied?{transport:"sse"}:{})})); };
+    modelRuntime.streamSimple = (model, context, options) => { countRequest(model); return this.withProxy(model.provider,(env,proxied)=>streamSimple(withRequiredAdaptiveThinking(model), context, {...options,env:{...options?.env,...env},...(proxied?{transport:"sse"}:{})})); };
     const selection=this.store.state.preferences.modelSelection;
-    const model = record.model ? modelRuntime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === record.model) : !record.sessionPath&&selection ? modelRuntime.getAvailableSnapshot().find(m=>selection[m.provider]===undefined||selection[m.provider].includes(m.id)) : undefined;
-    const subagents=record.depth<2&&overrides["builtin:subagent"]!==false;
+    const initialModel = record.model ? modelRuntime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === record.model) : !record.sessionPath&&selection ? modelRuntime.getAvailableSnapshot().find(m=>selection[m.provider]===undefined||selection[m.provider].includes(m.id)) : undefined;
+    const model = initialModel && withRequiredAdaptiveThinking(initialModel);
+    const subagents=record.depth<2&&enabled.has("builtin:subagent");
     const question=defineTool({name:"request_user_input",label:"向用户提问",description:"Ask the user when clarification or a decision is needed before proceeding. Supply options for a choice, or omit options for free text. The user may also enter a custom answer. Wait for the response; never invent the user's answer.",parameters:Type.Object({question:Type.String({minLength:1,maxLength:2000}),options:Type.Optional(Type.Array(Type.String({minLength:1,maxLength:500}),{minItems:2,maxItems:8}))}),execute:async(_id,args,signal)=>{
       const answer=await this.ask({sessionId:id,type:"question",title:args.question,options:args.options},signal);
       return {content:[{type:"text" as const,text:answer===undefined?"The user cancelled this question.":String(answer)}],details:{answer,cancelled:answer===undefined}};
     }});
-    const customTools = [...(remote?.tools||[]),...(minimal?[]:[...(subagents?[subagentTool(this,record)]:[]),...(overrides["builtin:question"]!==false?[question]:[]),...(!record.readOnly&&overrides["builtin:browser"]!==false?[browserTool(this,record)]:[])])];
+    const customTools = [...(remote?.tools||[]), ...(subagents?[subagentTool(this,record)]:[]),
+      ...(enabled.has("builtin:question")?[question]:[]),
+      ...(!record.readOnly&&enabled.has("builtin:browser")?[browserTool(this,record)]:[])];
     const result = await measureSessionLoad("sdk.create", () => createAgentSession({ cwd: contextCwd, agentDir, sessionManager: manager, settingsManager: settings, resourceLoader: loader, modelRuntime, model,
-      tools: record.readOnly ? (minimal ? ["read"] : ["read", "grep", "find", "ls", ...(subagents ? ["subagent"] : []),...(overrides["builtin:question"]!==false?["request_user_input"]:[])]) : minimal ? ["read", "bash", "edit", "write"] : undefined,
-      customTools, excludeTools: workspace.remote?["powershell"]:undefined,
+      tools: record.readOnly ? [...(minimal ? ["read"] : ["read","grep","find","ls"]),
+        ...(subagents ? ["subagent"] : []), ...(enabled.has("builtin:question") ? ["request_user_input"] : [])]
+        : minimal && !enabled.size ? baseTools : undefined,
+      customTools, excludeTools: minimal ? ["grep","find","ls","powershell"] : workspace.remote ? ["powershell"] : undefined,
     }));
     if (result.extensionsResult.errors.length) { result.session.dispose(); throw new Error("扩展加载失败：" + result.extensionsResult.errors.map(e => safeError(e.error)).join("；")); }
     const { session } = result;
@@ -488,7 +546,11 @@ export class Runtime {
     const isRetryable=result.session["_isRetryableError"].bind(result.session);
     result.session["_isRetryableError"]=(message:AssistantMessage)=>isRetryable(message)&&!/\brate_limit_exceeded\b.*(?:已达到\s*\d+\s*小时的使用上限|usage limit.{0,120}reset)/is.test(message.errorMessage||"");
     const selected = record.model && modelRuntime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === record.model);
-    if (selected && selected !== result.session.model) await result.session.setModel(selected);
+    const sessionModel = selected || session.model;
+    if (sessionModel) {
+      const effective = withRequiredAdaptiveThinking(sessionModel);
+      if (JSON.stringify(effective) !== JSON.stringify(session.model)) await session.setModel(effective);
+    }
     const live: Live = { session: result.session, loader, metrics: {}, runId: "", started: 0, turnStarted: 0, generationMs: 0, output: 0, tools: new Map(), widgets: {}, modelNeedsSelection: Boolean(record.model && !selected || result.modelFallbackMessage || !record.model&&!record.sessionPath&&selection&&!model),
       refreshRole: () => {
         if (session.isIdle && record.status !== "running") appliedRolePrompt = rolePrompt();
@@ -501,6 +563,12 @@ export class Runtime {
     catch (error) { await this.release(live, "quit").catch(() => {}); this.live.delete(id); throw error; }
     if (record.thinking) result.session.setThinkingLevel(record.thinking as Parameters<AgentSession["setThinkingLevel"]>[0]);
     if (!record.sessionPath && record.title !== "新会话") result.session.setSessionName(record.title);
+    if(record.parentId && record.status==="idle" && !record.outcome && record.sessionPath){
+      const last=manager.getBranch().findLast(entry=>entry.type==="message")?.message;
+      if(last?.role==="assistant"){
+        record.outcome=last.stopReason==="length"?"truncated":last.stopReason==="stop"?"completed":last.stopReason==="aborted"?"cancelled":last.stopReason==="error"?"failed":undefined;
+      }
+    }
     live.fileVersion = sessionVersion(manager.getSessionFile());
     record.sessionPath = live.fileVersion ? manager.getSessionFile() : undefined; this.changed(record);
     return live;
@@ -536,14 +604,19 @@ export class Runtime {
         this.progress(record.id);
       }
     }
+    let failure: string | undefined;
     if (event.type === "agent_end" && !event.willRetry) {
       const message = event.messages.findLast(message => message.role === "assistant");
-      if (message?.role === "assistant" && message.stopReason === "error") {
-        record.error = safeError(message.errorMessage || "模型调用失败");
-        for (const pending of record.pending || []) pending.paused = true;
-        live.session.clearQueue();
-        this.changed(record);
-      }
+      record.outcome = message?.role === "assistant" && message.stopReason === "length" ? "truncated" : undefined;
+      if (message?.role === "assistant" && message.stopReason === "error") failure = message.errorMessage || "模型调用失败";
+    } else if (event.type === "compaction_end" && event.reason === "overflow" && !event.aborted && !event.willRetry) {
+      failure = event.errorMessage;
+    }
+    if (failure) {
+      record.error = safeError(failure);
+      for (const pending of record.pending || []) pending.paused = true;
+      live.session.clearQueue();
+      this.changed(record);
     }
     if (event.type === "tool_execution_start") { const trace = this.trace(record.id, "tool_start", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }); live.tools.set(event.toolCallId, { started: now, trace }); }
     if (event.type === "tool_execution_end") { const tool = live.tools.get(event.toolCallId); this.trace(record.id, event.isError ? "tool_error" : "tool_end", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }, tool ? now - tool.started : undefined); live.tools.delete(event.toolCallId); }
@@ -555,6 +628,7 @@ export class Runtime {
     if (event.type === "agent_settled") {
       live.streaming = undefined; live.retry = undefined; live.tools.clear(); live.workingMessage = undefined;
       record.status = record.error ? "error" : event.aborted ? "paused" : "idle";
+      record.outcome = record.error ? "failed" : event.aborted ? "cancelled" : record.outcome ?? "completed";
       live.metrics.endedAt = new Date().toISOString(); live.metrics.durationMs = live.started ? now - live.started : undefined;
       record.unread = true; record.updatedAt = live.metrics.endedAt; this.trace(record.id, "settled", event.aborted ? "运行已停止" : "运行结束", live.metrics); this.changed(record); this.progress(record.id);
     }
@@ -632,10 +706,17 @@ export class Runtime {
     return measureSessionLoad("history.project", () => {
       // Display the full branch, including compacted/excluded history; the SDK controls model context.
       const branch = manager.getBranch();
-      const excluded = new Set<string>(); const hidden = new Set<string>(); const replacements = new Map<string,ChatMessage["content"]>();
+      const excluded = new Map<string,"native"|"manual">(); const hidden = new Set<string>(); const replacements = new Map<string,ChatMessage["content"]>();
       for(const entry of branch) {
-        if(entry.type === "context_edit") { if(entry.replacement === null) excluded.add(entry.targetId); else { excluded.delete(entry.targetId); replacements.set(entry.targetId,entry.replacement.content as ChatMessage["content"]); } }
-        if(entry.type === "custom" && entry.customType === "pi-desk-message-delete") { const target=(entry.data as {entryId?:string}|undefined)?.entryId; if(target)hidden.add(target); }
+        if(entry.type === "context_edit") {
+          if(entry.replacement === null) excluded.set(entry.targetId,excluded.get(entry.targetId) ?? "native");
+          else { excluded.delete(entry.targetId); replacements.set(entry.targetId,entry.replacement.content as ChatMessage["content"]); }
+        } else if(entry.type === "custom") {
+          const target=(entry.data as {entryId?:string}|undefined)?.entryId;
+          if(!target) continue;
+          if(entry.customType === "pi-desk-message-delete") hidden.add(target);
+          if(entry.customType === "pi-desk-message-exclude" && excluded.has(target)) excluded.set(target,"manual");
+        }
       }
       const persisted = branch.flatMap(sourceEntry => {
         let estimatedTokensAfter: number | undefined;
@@ -646,7 +727,7 @@ export class Runtime {
             this.compactionTokens.set(sourceEntry, estimatedTokensAfter);
           }
         }
-        return sessionEntryToContextMessages(sourceEntry).map(message=>({...message, ...(message.role==="compactionSummary"?{estimatedTokensAfter}:{}), ...(replacements.has(sourceEntry.id)?{content:replacements.get(sourceEntry.id)}:{}), entryId:sourceEntry.id, completedAt:Date.parse(sourceEntry.timestamp), contextExcluded:excluded.has(sourceEntry.id)} as ChatMessage));
+        return sessionEntryToContextMessages(sourceEntry).map(message=>({...message, ...(message.role==="compactionSummary"?{estimatedTokensAfter}:{}), ...(replacements.has(sourceEntry.id)?{content:replacements.get(sourceEntry.id)}:{}), entryId:sourceEntry.id, completedAt:Date.parse(sourceEntry.timestamp), contextExcluded:excluded.has(sourceEntry.id), ...(excluded.get(sourceEntry.id)==="manual"?{manuallyExcluded:true}:{})} as ChatMessage));
     });
     return {persisted,hidden};
     });
@@ -720,7 +801,8 @@ export class Runtime {
       live.session.setActiveToolsByName(live.session.getActiveToolNames());
       await live.session.modelRuntime.refresh({ allowNetwork: false });
       const current = live.session.model;
-      const model = current && live.session.modelRuntime.getAvailableSnapshot().find(m => m.provider === current.provider && m.id === current.id);
+      const available = current && live.session.modelRuntime.getAvailableSnapshot().find(m => m.provider === current.provider && m.id === current.id);
+      const model = available && withRequiredAdaptiveThinking(available);
       if (current && !model) live.modelNeedsSelection = true;
       if (model && JSON.stringify(model) !== JSON.stringify(current)) await live.session.setModel(model);
       // Minimal settings are in memory; reload model-specific compaction without enabling resources.
@@ -762,42 +844,46 @@ export class Runtime {
     if (!text.trim() && !images?.length) throw new Error("请输入消息或添加图片");
     if (live.session.isStreaming || record.status === "running") {
       if (behavior === "followUp") {
-        (record.pending ??= []).push({ id: randomUUID(), text, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, paused: false });
+        (record.pending ??= []).push({ id: randomUUID(), text, files:record.draft===text?record.draftFiles:undefined, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, paused: false });
         record.updatedAt = new Date().toISOString(); this.changed(record); return;
       }
       await live.session.prompt(text, { images, streamingBehavior: behavior });
       const queuedText = (behavior === "steer" ? live.session.getSteeringMessages() : live.session.getFollowUpMessages()).at(-1);
-      if (queuedText) (record.pending ??= []).push({ id: randomUUID(), text, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, queuedText, paused: false });
+      if (queuedText) (record.pending ??= []).push({ id: randomUUID(), text, files:record.draft===text?record.draftFiles:undefined, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, queuedText, paused: false });
       record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1; record.updatedAt = new Date().toISOString(); this.changed(record); return;
     }
     live.refreshRole();
     live.workingMessage = undefined; live.retry = undefined;
     record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1;
-    record.status = "running"; record.error = undefined; if(!preserveDraft){record.draft = ""; record.draftImages = [];} record.updatedAt = new Date().toISOString();
+    record.status = "running"; record.outcome = undefined; record.error = undefined;
+    if (!preserveDraft && (record.draft || record.draftImages?.length)) { record.draft = ""; record.draftFiles = []; record.draftImages = []; record.draftVersion = (record.draftVersion ?? 0) + 1; } record.updatedAt = new Date().toISOString();
     if (record.title === "新会话") { record.title = text.trim().slice(0, 64) || "图片任务"; live.session.setSessionName(record.title); }
     live.runId = randomUUID(); live.started = performance.now(); live.generationMs = 0; live.output = 0;
     live.metrics = { startedAt: new Date().toISOString() };
     this.trace(id, "run_start", "任务开始"); this.changed(record);
     try { await live.session.prompt(text, { images }); await live.session.waitForIdle(); }
-    catch (error) { record.status = this.stopping.has(id) ? "paused" : "error"; record.error = safeError(error); this.trace(id, "error", record.error); throw error; }
+    catch (error) { record.status = this.stopping.has(id) ? "paused" : "error"; record.outcome = record.status === "paused" ? "cancelled" : "failed"; record.error = safeError(error); this.trace(id, "error", record.error); throw error; }
     finally {
       if (record.status === "running") record.status = "idle";
       record.updatedAt = new Date().toISOString(); const snapshot = await this.snapshot(id); this.changed(record); this.emit({ type: "snapshot", sessionId: id, data: snapshot });
       const next = record.pending?.find(p => !p.paused && !p.queuedText);
-      if (next && record.status === "idle" && !this.closing && !this.stopping.has(id)) void this.sendQueued(id, next.id, false).catch(error => this.emit({ type: "notice", sessionId: id, data: { message: safeError(error) } }));
+      if (next && snapshot.record.outcome !== "truncated" && record.status === "idle" && !this.closing && !this.stopping.has(id)) void this.sendQueued(id, next.id, false).catch(error => this.emit({ type: "notice", sessionId: id, data: { message: safeError(error) } }));
     }
   }
   async stop(id: string) {
     this.stopping.add(id);
-    try { for (const child of this.store.state.sessions.filter(r => r.parentId === id && r.status === "running")) await this.stop(child.id); await this.live.get(id)?.session.abort(); const record = this.store.record(id); record.status = "paused"; for (const pending of record.pending || []) pending.paused = true; this.changed(record); }
+    for (const controller of this.delegations.get(id) ?? []) controller.abort();
+    try { for (const child of this.store.state.sessions.filter(r => r.parentId === id && r.status === "running")) await this.stop(child.id); await this.live.get(id)?.session.abort(); const record = this.store.record(id); record.status = "paused"; record.outcome = "cancelled"; for (const pending of record.pending || []) pending.paused = true; this.changed(record); }
     finally { this.stopping.delete(id); }
   }
   async change(id: string, options: { model?: string; thinking?: string; mode?: Mode }) {
+    if (options.mode !== undefined) this.resolveMode(options.mode);
     const record = this.store.record(id); const live = await this.get(id);
     if (options.mode && options.mode !== record.mode && (!live.session.isIdle || record.status === "running")) throw new Error("请先停止运行，再修改模式");
-    if (options.model) { const runtime = live.session.modelRuntime; await runtime.refresh({ allowNetwork: false }); const model = runtime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === options.model); if (!model) throw new Error("模型不可用"); await live.session.setModel(model); record.model = options.model; record.thinking = live.session.thinkingLevel; live.modelNeedsSelection = false; }
+    if (options.model) { const runtime = live.session.modelRuntime; await runtime.refresh({ allowNetwork: false }); const model = runtime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === options.model); if (!model) throw new Error("模型不可用"); await live.session.setModel(withRequiredAdaptiveThinking(model)); record.model = options.model; record.thinking = live.session.thinkingLevel; live.modelNeedsSelection = false; }
     if (options.thinking) { if (!live.session.getAvailableThinkingLevels().includes(options.thinking as Parameters<AgentSession["setThinkingLevel"]>[0])) throw new Error("当前模型不支持此思考强度"); live.session.setThinkingLevel(options.thinking as Parameters<AgentSession["setThinkingLevel"]>[0]); record.thinking = live.session.thinkingLevel; }
-    if (options.mode && options.mode !== record.mode) { try { await this.release(live, "reload"); } finally { this.live.delete(id); } record.mode = options.mode; await this.get(id); }
+    if (options.mode && options.mode !== record.mode) { try { await this.release(live, "reload"); } finally { this.live.delete(id); } const previous = record.mode; record.mode = options.mode;
+      try { await this.get(id); } catch (error) { record.mode = previous; throw error; } }
     if(options.mode)this.changed(record);else this.store.save();
     const session=this.live.get(id)!.session;
     const configuration={model:session.model&&`${session.model.provider}/${session.model.id}`,thinking:session.thinkingLevel,thinkingLevels:session.getAvailableThinkingLevels()};
@@ -822,7 +908,7 @@ export class Runtime {
         const manager=session.sessionManager,leaf=manager.getLeafId();
         await this.preparePrompt(id);
         if(!session.isIdle||this.store.record(id).status==="running"||manager.getLeafId()!==leaf)throw new Error("会话已更新，请刷新后重试");
-        const edits=manager.getBranch().filter(e=>e.type==="context_edit"||e.type==="custom"&&e.customType==="pi-desk-message-delete");
+        const edits=manager.getBranch().filter(e=>e.type==="context_edit"||e.type==="custom"&&(e.customType==="pi-desk-message-delete"||e.customType==="pi-desk-message-exclude"));
         if(entry.parentId)manager.branch(entry.parentId);else manager.resetLeaf();
         const retained=new Set(manager.getBranch().map(e=>e.id));
         for(const edit of edits)if(!retained.has(edit.id)) {
@@ -833,7 +919,7 @@ export class Runtime {
       } else session.sessionManager.appendContextEdit(entryId,{content:[...content,{type:"text",text}] as typeof entry.message.content});
     } else {
       session.sessionManager.appendContextEdit(entryId,null);
-      if(operation==="delete") session.sessionManager.appendCustomEntry("pi-desk-message-delete",{entryId});
+      session.sessionManager.appendCustomEntry(`pi-desk-message-${operation}`,{entryId});
     }
     session.refreshContext();
     const snapshot=await this.snapshot(id); this.changed(record); this.emit({type:"snapshot",sessionId:id,data:snapshot});
@@ -860,10 +946,26 @@ export class Runtime {
     const previous=this.store.state.preferences.pluginOverrides;
     this.store.state.preferences.pluginOverrides={...previous,[plugin.id]:data.enabled};
     try{this.changed();}catch(error){this.store.state.preferences.pluginOverrides=previous;throw error;}
-    await Promise.allSettled([...this.creating.values()]);
-    const idle:string[]=[];for(const [id,live] of this.live){if(this.store.record(id).mode==="minimal")continue;live.resourcesStale=true;if(live.session.isIdle&&this.store.record(id).status!=="running")idle.push(id);}
+    const idle = await this.invalidateResources();
     const results=await Promise.allSettled(idle.map(id=>this.get(id)));
     return results.flatMap((result,i)=>result.status==="rejected"?[`${this.store.record(idle[i]).title}：${safeError(result.reason)}`]:[]);
+  }
+  async invalidateResources(mode?: Mode) {
+    const mark = () => {
+      const idle: string[] = [];
+      for (const [id, live] of this.live) {
+        const record = this.store.record(id);
+        if (mode !== undefined && record.mode !== mode) continue;
+        live.resourcesStale = true;
+        if (live.session.isIdle && record.status !== "running") idle.push(id);
+      }
+      return idle;
+    };
+    const pending = [...this.creating.values()];
+    const idle = mark();
+    if (!pending.length) return idle;
+    await Promise.allSettled(pending);
+    return mark();
   }
   async reload(id: string) {
     const live=await this.get(id);live.resourcesStale=true;return this.snapshot(id);
@@ -923,15 +1025,15 @@ export class Runtime {
     if (!pending || !pending.paused && pending.queuedText) throw new Error("待发送内容已开始处理，请刷新后重试");
     record.pending = record.pending!.filter(p => p.id !== promptId); this.changed(record);
   }
-  editQueued(id: string, promptId: string, draft: string, images: DraftImage[]) {
+  editQueued(id: string, promptId: string, draft: string, images: DraftImage[], files?:SessionRecord["draftFiles"]) {
     const record = this.store.record(id), pending = record.pending?.find(p => p.id === promptId);
     if (!pending || !pending.paused && pending.queuedText) throw new Error("待发送内容已开始处理，请刷新后重试");
     const value = [pending.text, draft].filter(Boolean).join("\n\n");
     if (value.length > 1024 * 1024) throw new Error("合并后的草稿不能超过 1 MiB");
     const attachments = this.store.cacheImages([...pending.images, ...images]);
-    record.draft = value; record.draftImages = attachments;
+    record.draft = value; record.draftImages = attachments; record.draftFiles = (!pending.text || pending.files) && (!draft || files) ? [...(pending.files||[]),...(files||[]).map(f=>({...f,offset:f.offset+(pending.text&&draft?pending.text.length+2:0)}))] : undefined; record.draftVersion = (record.draftVersion ?? 0) + 1;
     record.pending = record.pending!.filter(p => p.id !== promptId); this.changed(record);
-    return { text: record.draft, images: this.store.images(attachments) };
+    return { text: record.draft, images: this.store.images(attachments), version: record.draftVersion, files: record.draftFiles };
   }
   async sendQueued(id: string, promptId: string, immediate = true) {
     const live = await this.preparePrompt(id), record = this.store.record(id);
@@ -1000,5 +1102,5 @@ export class Runtime {
     try { await Promise.race([live.session.extensionRunner.emit({ type: "session_shutdown", reason }),new Promise<void>(resolve=>{timer=setTimeout(resolve,5000);})]); }
     finally { clearTimeout(timer);live.session.dispose(); }
   }
-  async shutdown() { this.closing = true; this.scheduler.close(); await this.remote.close(); await this.browser.close(); for (const controller of this.authControllers.values()) controller.abort(); for (const pending of this.requests.values()) pending.resolve(undefined); await Promise.allSettled([...this.live.values()].map(l => this.release(l, "quit"))); for (const record of this.store.state.sessions) if (record.status === "running") record.status = "paused"; await this.scheduler.drain(); await Promise.allSettled([...this.proxyAgents.values()].map(agent=>agent.destroy())); this.store.save(); }
+  async shutdown() { this.closing = true; for (const group of this.delegations.values()) for (const controller of group) controller.abort(); this.scheduler.close(); await this.remote.close(); await this.browser.close(); for (const controller of this.authControllers.values()) controller.abort(); for (const pending of this.requests.values()) pending.resolve(undefined); await Promise.allSettled([...this.live.values()].map(l => this.release(l, "quit"))); for (const record of this.store.state.sessions) if (record.status === "running") record.status = "paused"; await this.scheduler.drain(); await Promise.allSettled([...this.proxyAgents.values()].map(agent=>agent.destroy())); this.store.save(); }
 }
