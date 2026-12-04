@@ -1,6 +1,6 @@
 {
   "name": "@yanq888/pi-desk",
-  "version": "2.1.5",
+  "version": "2.2.0",
   "description": "A local Web coding workspace powered by Pi SDK",
   "license": "Apache-2.0",
   "repository": {
@@ -31,7 +31,8 @@
   "scripts": {
     "dev": "node src/build-helper.ts && node --watch src/server.ts --dev",
     "build": "node src/build-helper.ts && npm run build --workspace frontend && tsc -p tsconfig.json",
-    "pack:win": "npm run build && node scripts/pack-windows.mjs",
+    "pack:desktop": "npm run build && npm ci --prefix desktop && node scripts/pack-desktop.mjs",
+    "pack:win": "npm run pack:desktop",
     "start": "node dist/server.js",
     "prepack": "npm run build",
     "test": "npm run build && go test ./internal/remotehelper ./internal/remoteprotocol && node --test src/*.test.ts",

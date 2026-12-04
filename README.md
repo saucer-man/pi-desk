@@ -13,25 +13,27 @@ Pi Desk 是基于 **Node.js + Pi SDK + React** 的开源agent
 
 ## 运行
 
-### Windows x64 单文件版
+### 桌面版
 
-双击 `Pi-Desk-<版本>-windows-x64.exe`，在默认浏览器中使用。EXE 自带 Node.js。首次启动会在 `%LOCALAPPDATA%\Pi Desk\runtime` 缓存运行时、应用归档和许可证，后续启动复用这些文件。Git 工作区需要安装 Git。
+从[项目主页](https://saucer-man.github.io/pi-desk/)下载最新版。Windows x64 运行 EXE 安装，macOS 按芯片选择 Apple 芯片或 Intel 版 DMG，并将 Pi Desk 拖入「应用程序」。Linux x64 为 AppImage 添加执行权限后运行。Git 工作区需要安装 Git。
 
-在 Windows x64 上用支持 `--vfs-load` 的 Node.js（已验证 26.14.0）和 Go 构建：
+在「设置 → 关于软件」中检查并下载更新。Windows 和 Linux 点击「重启并安装」。macOS 点击「打开安装包」，将新版本拖入「应用程序」并替换旧版。
+
+在目标操作系统上用 Node.js 26.x 和 Go 1.25+ 构建。
 
 ```powershell
 npm ci
-npm run pack:win
+npm run pack:desktop
 ```
 
-生成的 EXE 位于 `build/npm/`，支持下方的端口和登录参数。
+安装包和更新清单位于 `build/desktop/`。版本标签触发 GitHub Actions，所有平台通过验证后发布桌面安装包和网页预构建包。
 
 ### 直接运行
 
 使用 **Node.js 26.x 的最新稳定版**和 **Git** 运行 GitHub Releases 中的预构建包。
 
 ```sh
-npx https://github.com/saucer-man/pi-desk/releases/download/v2.1.5/pi-desk.tgz web
+npx https://github.com/saucer-man/pi-desk/releases/latest/download/pi-desk.tgz web
 ```
 
 默认监听 `127.0.0.1:30140`，在「设置 → 模型管理」配置模型后即可开始使用。
@@ -60,3 +62,7 @@ npm start
 ![对话页面](docs/screenshots/chat.jpg)
 
 ![设置页面](docs/screenshots/settings.jpg)
+
+## 项目主页
+
+[Pi Desk 项目主页](https://saucer-man.github.io/pi-desk/) 由 GitHub Pages 发布。更新 [gh-pages 分支](https://github.com/saucer-man/pi-desk/tree/gh-pages) 根目录中的主页文件后，GitHub 会自动部署。

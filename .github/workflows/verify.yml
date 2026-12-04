@@ -18,9 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15-intel]
+        os: [windows-latest, ubuntu-latest, macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -75,6 +75,32 @@ jobs:
           path: build/npm/*.tgz
           if-no-files-found: error
           retention-days: 7
+      - name: Build the native desktop installer
+        shell: bash
+        env:
+          CSC_LINK: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_LINK || runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_KEY_PASSWORD || runner.os == 'macOS' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
+        run: npm run pack:desktop
+      - name: Test the packaged desktop, terminal and update download
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a node desktop/smoke.cjs
+          else
+            node desktop/smoke.cjs
+          fi
+      - name: Upload the tested desktop packages and update metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-desk-desktop-${{ matrix.os }}
+          path: |
+            build/desktop/Pi-Desk-*.exe
+            build/desktop/Pi-Desk-*.dmg
+            build/desktop/Pi-Desk-*.AppImage
+            build/desktop/*.blockmap
+            build/desktop/latest*.yml
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload Web production resources
         uses: actions/upload-artifact@v4
         with:
@@ -112,20 +138,64 @@ jobs:
         with:
           name: pi-desk-package
           path: package
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pi-desk-desktop-*
+          merge-multiple: true
+          path: desktop
       - name: Check release tag matches package version
         id: version
         run: |
           version=$(tar -xOf package/*.tgz package/package.json | node --input-type=module -e 'let text="";for await(const chunk of process.stdin)text+=chunk;console.log(JSON.parse(text).version)')
           test "$GITHUB_REF_NAME" = "v$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Publish verified package to GitHub Releases
+      - name: Publish the verified packages
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          cp package/*.tgz package/pi-desk.tgz
-          (cd package && sha256sum pi-desk.tgz > SHA256SUMS)
-          printf 'Requires Node.js 26.x and Git. No Go or npm account needed.\n\n```sh\nnpx https://github.com/%s/releases/download/%s/pi-desk.tgz web\n```\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > release-notes.md
-          flags=()
-          if [[ "$PACKAGE_VERSION" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" package/pi-desk.tgz package/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "Pi Desk $GITHUB_REF_NAME" --notes-file release-notes.md "${flags[@]}"
+          mv package/*.tgz desktop/pi-desk.tgz
+          cd desktop
+          for asset in Pi-Desk-windows-x64-setup.exe Pi-Desk-macos-{arm64,x64}.dmg Pi-Desk-linux-x64.AppImage latest.yml latest-{arm64,x64}-mac.yml latest-linux.yml; do
+            test -s "$asset"
+          done
+          sha256sum pi-desk.tgz Pi-Desk-* latest*.yml > SHA256SUMS
+          flags=(--latest)
+          if [[ "$PACKAGE_VERSION" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $GITHUB_REF_NAME" --notes "Desktop installers for Windows x64, macOS Apple Silicon and Intel, and Linux x64. Web: \`npx https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/pi-desk.tgz web\`."
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
+
+  published-update:
+    needs: release
+    if: "!contains(github.ref_name, '-')"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Download and test the public latest installer and updater
+        shell: bash
+        run: |
+          npm ci --ignore-scripts
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Windows-X64) asset=Pi-Desk-windows-x64-setup.exe ;;
+            Linux-X64) asset=Pi-Desk-linux-x64.AppImage ;;
+            macOS-ARM64) asset=Pi-Desk-macos-arm64.dmg ;;
+            macOS-X64) asset=Pi-Desk-macos-x64.dmg ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p build/desktop
+          curl --fail --location --retry 4 --retry-all-errors --output "build/desktop/$asset" "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$asset"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            chmod +x "build/desktop/$asset"
+            xvfb-run -a node desktop/smoke.cjs --release
+          else
+            node desktop/smoke.cjs --release
+          fi

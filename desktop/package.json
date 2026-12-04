@@ -1,0 +1,51 @@
+{
+  "name": "pi-desk-desktop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pi Desk desktop workspace",
+  "license": "Apache-2.0",
+  "main": "main.cjs",
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "allowScripts": {
+    "electron@45.6.1": true
+  },
+  "build": {
+    "appId": "io.github.saucer-man.pi-desk",
+    "productName": "Pi Desk",
+    "directories": {
+      "output": "../build/desktop"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "target": "nsis",
+      "artifactName": "Pi-Desk-windows-${arch}-setup.${ext}"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "saucer-man",
+      "repo": "pi-desk"
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.developer-tools",
+      "artifactName": "Pi-Desk-macos-${arch}.${ext}"
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Development",
+      "executableName": "pi-desk",
+      "artifactName": "Pi-Desk-linux-${arch}.${ext}"
+    }
+  },
+  "author": "saucer-man"
+}

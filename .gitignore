@@ -19,6 +19,8 @@
 /build/remote-helper/artifacts/manifest.json
 /build/remote-helper/artifacts/*.tmp
 /build/npm/
+/build/desktop/
+/desktop/node_modules/
 
 # Go binaries and test artifacts
 *.exe

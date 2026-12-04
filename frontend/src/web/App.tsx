@@ -1116,6 +1116,9 @@ function WorkspaceDialog({onOpenChange}:{onOpenChange:(value:boolean)=>void}) {
     </form></DialogContent></Dialog>;
 }
 
+type UpdateAction = "check" | "download" | "install";
+const updateActionLabel: Record<UpdateAction,string> = { check:"检查更新", download:"下载更新", install:"重启并安装" };
+
 function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChange:(value:boolean)=>void;tab:string;setTab:(tab:string)=>void}) {
   const app=useApp();const [pending,setPending]=useState(false);
   const [error,setError]=useState("");const fail=(error:unknown)=>setError(error instanceof Error?error.message:String(error));
@@ -1123,6 +1126,34 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
   const [maxRetries,setMaxRetries]=useState(String(app.state?.preferences.maxRetries??3));
   useEffect(()=>setMaxRetries(String(app.state?.preferences.maxRetries??3)),[open,app.state?.preferences.maxRetries]);
   const [notifications,setNotifications]=useState(()=>localStorage.getItem("pi-desk.notifications")==="true");const [release,setRelease]=useState<{tag:string;url:string}>();const [updateStatus,setUpdateStatus]=useState("");
+  const [updateAction,setUpdateAction]=useState<UpdateAction>("check");
+  const [updating,setUpdating]=useState(false);
+  const [diskImage,setDiskImage]=useState(false);
+  const desktopUpdate=(window as Window & {piDeskUpdate?:(action:UpdateAction)=>Promise<{version?:string;downloaded?:boolean;diskImage?:boolean;error?:string}>}).piDeskUpdate;
+  async function runUpdate() {
+    setUpdating(true);
+    setUpdateStatus({check:"正在检查更新…",download:"正在下载更新…",install:"正在重启…"}[updateAction]);
+    try {
+      if (desktopUpdate) {
+        const result=await desktopUpdate(updateAction);
+        if (result.error) throw new Error(result.error);
+        if (updateAction==="install") return;
+        setDiskImage(!!result.diskImage);
+        const tag=result.version ? `v${result.version}` : "";
+        setRelease(tag ? {tag,url:`https://github.com/saucer-man/pi-desk/releases/tag/${tag}`} : undefined);
+        setUpdateAction(result.downloaded ? "install" : tag ? "download" : "check");
+        setUpdateStatus(result.downloaded ? (result.diskImage ? `${tag} 已下载。打开安装包后，Pi Desk 将退出。将新版本拖入「应用程序」完成更新。` : `${tag} 已下载。重启会暂停正在运行的任务。`) : tag ? `发现新版本 ${tag}` : "当前版本已是最新。");
+      } else {
+        const {latest}=await api<{latest:{tag:string;url:string}}>("/version?check=1");
+        setRelease(latest);
+        setUpdateStatus(latest.tag ? `最新发布：${latest.tag}` : "当前没有公开发布版本");
+      }
+    } catch (error) {
+      setUpdateStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      setUpdating(false);
+    }
+  }
   const enableNotifications=async()=>{setError("");if(notifications){setNotifications(false);localStorage.setItem("pi-desk.notifications","false");return;}try{if(!("Notification" in window))throw Error("当前浏览器不支持通知");const permission=await Notification.requestPermission();if(permission!=="granted")throw Error("未获得通知权限，请在浏览器站点设置中允许通知");setNotifications(true);localStorage.setItem("pi-desk.notifications","true");}catch(error){fail(error);}};
   const [fontSize,setFontSize]=useState(()=>Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14)));const [textFont,setTextFont]=useState(()=>localStorage.getItem("pi-desk.text-font")||"");const [enter,setEnter]=useState(()=>localStorage.getItem("pi-desk.enter")||"enter");
   useEffect(()=>{if(open && tab==="models")void app.loadModels().catch(fail);},[open,tab]);
@@ -1155,7 +1186,7 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
     {tab==="prompts"&&<ResourceManager/>}
     {tab==="plugins"&&<PluginManager/>}
     {tab==="agent"&&<><section className={css["agent-settings-section"]}><h3>模型请求</h3><div className={css["setting-row"]}><div><label htmlFor="max-retries"><strong>最大重试次数</strong></label><p>网络失败、限流或服务暂时不可用时自动重试，耗尽后停止。默认 3 次，设为 0 不重试。</p></div><Input id="max-retries" style={{width:88,flexShrink:0}} type="number" min={0} max={100} step={1} required value={maxRetries} disabled={pending} onChange={e=>setMaxRetries(e.target.value)} onBlur={e=>{if(!e.currentTarget.reportValidity()){setMaxRetries(String(app.state?.preferences.maxRetries??3));return;}const value=e.currentTarget.valueAsNumber;if(value===app.state?.preferences.maxRetries)return;setPending(true);setError("");void api("/preferences",{maxRetries:value}).catch(error=>{setMaxRetries(String(app.state?.preferences.maxRetries??3));fail(error);}).finally(()=>setPending(false));}}/></div></section><section className={css["agent-settings-section"]}><h3>任务通知</h3><div className={css["setting-row"]}><div><strong>浏览器通知</strong><p>页面保持打开时，其他会话完成后发送通知；关闭浏览器后可通过未读标记查看结果。</p></div><Button variant="outline" onClick={()=>void enableNotifications()}>{notifications?"关闭通知":"启用通知"}</Button></div></section><section className={css["agent-settings-section"]}><h3>输入与会话设置</h3><div className={classes("setting-row")}><div><strong>发送消息</strong><p>换行不会发送；中文输入法组合期间不触发发送</p></div><Select aria-label="发送消息按键" value={enter} onValueChange={value=>{setEnter(value);localStorage.setItem("pi-desk.enter",value);}}><option value="enter">Enter 发送</option><option value="ctrl-enter">Ctrl / ⌘ + Enter 发送</option></Select></div></section></>}
-    {tab==="about"&&<><div className={css["about-brand"]}><span>π</span><div><h3>Pi Desk</h3><p>Node.js + Web · Pi SDK 本地工作台</p></div></div><dl className={css["about-versions"]}><div><dt>软件版本</dt><dd aria-label="软件版本">v{version}</dd></div><div><dt>Pi SDK 版本</dt><dd aria-label="Pi SDK 版本">v{piVersion}</dd></div></dl><div className={css["settings-actions"]}><a className={css["download-link"]} href="/api/diagnostics" download>下载诊断信息</a><Button variant="outline" disabled={pending} onClick={()=>{setPending(true);setUpdateStatus("正在检查…");void api<{latest:{tag:string;url:string}}>("/version?check=1").then(r=>{setRelease(r.latest);setUpdateStatus(r.latest.tag?`最新发布：${r.latest.tag}`:"当前没有公开发布版本");}).catch(e=>setUpdateStatus(e.message)).finally(()=>setPending(false));}}>检查更新</Button></div>{updateStatus&&<p role="status">{updateStatus}</p>}{release&&<a href={release.url} target="_blank" rel="noreferrer">查看发布与升级说明</a>}<p className={classes("settings-about")}>诊断导出不包含认证、对话正文、工具输出和工作区路径。</p></>}
+    {tab==="about"&&<><div className={css["about-brand"]}><span>π</span><div><h3>Pi Desk</h3><p>{desktopUpdate ? "桌面版" : "Node.js + Web · Pi SDK 本地工作台"}</p></div></div><dl className={css["about-versions"]}><div><dt>软件版本</dt><dd aria-label="软件版本">v{version}</dd></div><div><dt>Pi SDK 版本</dt><dd aria-label="Pi SDK 版本">v{piVersion}</dd></div></dl><div className={css["settings-actions"]}><a className={css["download-link"]} href="/api/diagnostics" download>下载诊断信息</a><Button variant="outline" disabled={updating} onClick={()=>void runUpdate()}>{diskImage && updateAction==="install" ? "打开安装包" : updateActionLabel[updateAction]}</Button></div><p role="status" hidden={!updateStatus}>{updateStatus}</p>{release&&<a href={release.url} target="_blank" rel="noreferrer">查看发布与升级说明</a>}<p className={classes("settings-about")}>诊断导出不包含认证、对话正文、工具输出和工作区路径。</p></>}
     </div></DialogContent></Dialog>;
 }
 function ProxySettings({provider}:{provider?:string}={}) {

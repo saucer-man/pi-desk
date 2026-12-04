@@ -15,7 +15,7 @@ import { inside, safeError, sessionRoot } from "./storage.ts";
 import { parseArgs } from "node:util";
 import { installSessionTiming } from "./session-timing.ts";
 
-const { values, positionals } = parseArgs({ allowPositionals: true, options: { host: { type: "string" }, port: { type: "string" }, secret: { type: "string" }, "no-open": { type: "boolean" }, dev: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" } } });
+const { values, positionals } = parseArgs({ allowPositionals: true, options: { host: { type: "string" }, port: { type: "string" }, secret: { type: "string" }, "no-open": { type: "boolean" }, desktop: { type: "boolean" }, dev: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" } } });
 if (values.help || values.version) {
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   console.log(values.version ? pkg.version : `Pi Desk\n\nUsage: pi-desk [web] [options]\n\n  --host <ip>         Listen address (default: 127.0.0.1, all IPv4 interfaces: 0.0.0.0)\n  --port <number>     Port (default: 30140)\n  --secret <value>    Login secret (random by default)\n  --no-open           Do not open a browser\n  -h, --help          Show help\n  -v, --version       Show version`);
@@ -23,6 +23,7 @@ if (values.help || values.version) {
 }
 if (positionals.length && (positionals.length !== 1 || positionals[0] !== "web")) throw new Error("仅支持 web 命令，使用 --help 查看用法");
 const host = values.host === "localhost" ? "127.0.0.1" : values.host ?? "127.0.0.1";
+const desktop = values.desktop && typeof process.send === "function";
 if (!isIP(host) || host.includes("%")) throw new Error("--host 需要 IPv4 或不带区域标识的 IPv6 地址");
 let port = Number(values.port ?? (process.env.PORT || process.env.PI_DESK_PORT || 30140));
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("无效端口");
@@ -121,6 +122,11 @@ const closeTerminals = attachTerminals(server, runtime, req => {
 server.listen({ port, host, ipv6Only: isIPv6(host) }, () => {
   const bound = server.address() as AddressInfo;
   port = bound.port;
+  if (desktop) {
+    const origin = "http://" + authority(bound.address);
+    if (process.connected) process.send?.({ origin, cookie: sessionCookie(origin) });
+    return;
+  }
   const wildcard = bound.address === "0.0.0.0" || bound.address === "::";
   const loginUrl = (address: string) => `http://${authority(address)}/?secret=${encodeURIComponent(launchSecret)}`;
   const url = loginUrl(wildcard ? (bound.family === "IPv4" ? "127.0.0.1" : "::1") : bound.address);
@@ -132,7 +138,25 @@ server.listen({ port, host, ipv6Only: isIPv6(host) }, () => {
   }
   if (!values["no-open"]) void openExternal(url).catch(error=>console.error(safeError(error)));
 });
-server.on("error", error => { console.error(safeError(error)); process.exitCode = 1; void shutdown(); });
-let closing = false;
-async function shutdown() { if (closing) return; closing = true; sessionWatcher.close(); clearTimeout(syncTimer); closeTerminals(); await runtime.shutdown(); await vite?.close(); server.close(); server.closeAllConnections(); }
+server.on("error", error => { console.error(safeError(error)); process.exitCode = 1; if (desktop) stopDesktop(); else void shutdown(); });
+let shutdownTask: Promise<void> | undefined;
+function shutdown() {
+  return shutdownTask ??= (async () => {
+    sessionWatcher.close();
+    clearTimeout(syncTimer);
+    closeTerminals();
+    await runtime.shutdown();
+    await vite?.close();
+    server.close();
+    server.closeAllConnections();
+  })();
+}
+function stopDesktop() {
+  void shutdown().then(() => process.exit(process.exitCode ?? 0), error => { console.error(safeError(error)); process.exit(1); });
+}
+if (desktop) {
+  process.on("message", message => { if (message === "shutdown") stopDesktop(); });
+  process.once("disconnect", stopDesktop);
+  if (!process.connected) stopDesktop();
+}
 process.on("SIGINT", () => void shutdown()); process.on("SIGTERM", () => void shutdown());

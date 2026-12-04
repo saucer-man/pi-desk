@@ -1,0 +1,157 @@
+const assert = require("node:assert/strict");
+const { once } = require("node:events");
+const { cp, copyFile, mkdir, mkdtemp, readFile, rm, stat } = require("node:fs/promises");
+const { createReadStream } = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const { setTimeout: delay } = require("node:timers/promises");
+const { createServer } = require("node:http");
+const { tmpdir } = require("node:os");
+const { basename, dirname, join, resolve } = require("node:path");
+const { _electron } = require("playwright-core");
+const { version } = require("../package.json");
+
+async function smoke() {
+  const home = await mkdtemp(join(tmpdir(), "pi-desk-smoke-"));
+  const output = resolve(__dirname, "../build/desktop");
+  const win = process.platform === "win32", mac = process.platform === "darwin";
+  const name = win ? "Pi-Desk-windows-x64-setup.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x64.AppImage";
+  const manifest = win ? "latest.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
+  const feed = createServer(async (request, response) => {
+    const file = new URL(request.url, "http://localhost").pathname.slice(1);
+    if (![manifest, name].includes(file)) return response.writeHead(404).end();
+    const path = join(output, file);
+    response.setHeader("Content-Length", (await stat(path)).size);
+    createReadStream(path).pipe(response);
+  });
+  feed.listen(0, "127.0.0.1");
+  await once(feed, "listening");
+  let desktop, origin;
+  try {
+    let executablePath;
+    const env = { ...process.env, LOCALAPPDATA: home, XDG_CACHE_HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), PI_DESK_DIR: join(home, "desk") };
+    if (win) {
+      const appDir = join(home, "app");
+      if (process.env.GITHUB_ACTIONS) execFileSync(join(output, name), ["/S", "/D=" + appDir]);
+      else await cp(join(output, "win-unpacked"), appDir, { recursive: true });
+      executablePath = join(appDir, "Pi Desk.exe");
+    } else if (mac) {
+      const mount = join(home, "volume"), app = join(home, "Pi Desk.app");
+      await mkdir(mount);
+      execFileSync("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, join(output, name)]);
+      try { execFileSync("ditto", [join(mount, "Pi Desk.app"), app]); }
+      finally { execFileSync("hdiutil", ["detach", mount]); }
+      executablePath = join(app, "Contents/MacOS/Pi Desk");
+    } else {
+      env.APPIMAGE = join(home, name);
+      await copyFile(join(output, name), env.APPIMAGE);
+      execFileSync(env.APPIMAGE, ["--appimage-extract"], { cwd: home, stdio: "ignore" });
+      executablePath = join(home, "squashfs-root/pi-desk");
+    }
+    desktop = await _electron.launch({
+      executablePath,
+      args: ["--user-data-dir=" + join(home, "electron")],
+      env
+    });
+    const page = await desktop.firstWindow();
+    page.setDefaultTimeout(15000);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    origin = new URL(page.url()).origin;
+    await page.getByRole("button", { name: "关于软件", exact: true }).click();
+    await page.getByText("桌面版", { exact: true }).waitFor();
+    assert.equal(await page.getByLabel("软件版本", { exact: true }).textContent(), "v" + version);
+    assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), version);
+    assert.equal((await fetch(origin + "/api/version")).status, 401);
+    await desktop.evaluate((_electron, { url, channel, live }) => {
+      const updater = process.mainModule.require("electron-updater").autoUpdater;
+      updater.disableDifferentialDownload = true;
+      if (!live) updater.setFeedURL({ provider: "generic", url, channel });
+    }, { url: `http://127.0.0.1:${feed.address().port}`, channel: mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
+    await page.getByRole("button", { name: "检查更新", exact: true }).click();
+    await page.getByText("当前版本已是最新。", { exact: true }).waitFor();
+
+    const terminal = await page.evaluate(async ({ workspace, command }) => {
+      const response = await fetch("/api/workspaces", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: workspace })
+      });
+      if (!response.ok) throw new Error("Workspace creation failed: " + await response.text());
+      const { id } = await response.json();
+      return new Promise((resolve, reject) => {
+        const socket = new WebSocket(`ws://${location.host}/api/terminal/${id}`);
+        const timer = setTimeout(() => done(new Error("Desktop terminal timed out")), 15000);
+        let output = "";
+        function done(error) {
+          clearTimeout(timer);
+          socket.close();
+          if (error) reject(error);
+          else resolve(output);
+        }
+        socket.onopen = () => socket.send(JSON.stringify({ type: "input", data: command + "\r" }));
+        socket.onerror = () => done(new Error("Desktop terminal connection failed"));
+        socket.onmessage = event => {
+          const data = JSON.parse(event.data);
+          if (data.type === "error") done(new Error(data.message));
+          if (data.type === "data") output += data.data;
+          if (output.includes("PI_DESK_PTY_OK")) done();
+        };
+      });
+    }, { workspace: home, command: win ? "Write-Output ('PI_DESK_' + 'PTY_OK')" : "printf '%s%s\\n' PI_DESK_ PTY_OK" });
+    assert.match(terminal, /PI_DESK_PTY_OK/);
+    await desktop.evaluate(() => {
+      const updater = process.mainModule.require("electron-updater").autoUpdater;
+      updater.currentVersion = new updater.currentVersion.constructor("0.0.1");
+    });
+    await page.getByRole("button", { name: "检查更新", exact: true }).click();
+    await page.getByText("发现新版本 v" + version, { exact: true }).waitFor();
+    await page.getByRole("button", { name: "下载更新", exact: true }).click();
+    const install = page.getByRole("button", { name: mac ? "打开安装包" : "重启并安装", exact: true });
+    await install.waitFor({ timeout: 240000 });
+    const file = await desktop.evaluate(({ app }, name) => process.platform === "darwin"
+      ? process.mainModule.require("node:path").join(app.getPath("userData"), name)
+      : process.mainModule.require("electron-updater").autoUpdater.installerPath, name);
+    const bytes = (await stat(file)).size;
+    if (!process.argv.includes("--release")) assert.equal(bytes, (await stat(join(output, name))).size);
+    assert.ok(bytes > 0);
+    if (mac) execFileSync("hdiutil", ["verify", file]);
+    console.log("Verified update payload:", name, bytes);
+    if (process.env.GITHUB_ACTIONS) {
+      const installedPage = join(home, "app/resources/web/frontend/dist/index.html");
+      const oldImage = !win && !mac ? await stat(env.APPIMAGE) : undefined;
+      if (win) await rm(installedPage);
+      await desktop.evaluate(() => {
+        const updater = process.mainModule.require("electron-updater").autoUpdater;
+        if (process.platform === "win32") {
+          const install = updater.quitAndInstall.bind(updater);
+          updater.quitAndInstall = () => install(true, false); // unattended NSIS on the disposable runner
+        } else if (process.platform === "linux") {
+          updater.spawnLog = () => {}; // verify replacement without leaving a second GUI running
+        }
+      });
+      const closed = once(desktop, "close", { signal: AbortSignal.timeout(120000) });
+      await install.click();
+      await closed;
+      desktop = undefined;
+      if (win) {
+        for (let n = 0; n < 120 && !await stat(installedPage).catch(() => null); n++) await delay(1000);
+        assert.ok((await readFile(installedPage, "utf8")).includes("<html"));
+      } else if (oldImage) {
+        assert.notEqual((await stat(env.APPIMAGE)).ino, oldImage.ino);
+      }
+      console.log("Verified installer handoff and Host shutdown.");
+    }
+  } finally {
+    feed.closeAllConnections();
+    feed.close();
+    await desktop?.close();
+    if (resolve(dirname(home)) === resolve(tmpdir()) && basename(home).startsWith("pi-desk-smoke-")) {
+      await rm(home, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+  await assert.rejects(fetch(origin + "/api/version", { signal: AbortSignal.timeout(2000) }));
+  console.log("Desktop window, update check, authenticated terminal and Host shutdown verified.");
+}
+
+smoke().catch(error => {
+  console.error(error);
+  if (process.env.GITHUB_ACTIONS) console.error("::error::" + String(error.stack).replaceAll("%", "%25").replaceAll("\n", "%0A").replaceAll("\r", "%0D"));
+  process.exitCode = 1;
+});
