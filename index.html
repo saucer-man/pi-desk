@@ -96,7 +96,7 @@
         <div class="intro-copy">
           <p>基于 Pi SDK 的开源工作台。使用本地目录或 SSH 工作区，在桌面或浏览器中运行 Agent、查看执行轨迹，并与 Pi CLI 共享会话。</p>
           <div class="actions">
-            <a class="button primary" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-windows-x64-setup.exe">下载 Windows x64</a>
+            <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-windows-x64-portable.exe">下载 Windows x64 便携版</a>
             <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-macos-arm64.dmg">下载 macOS · Apple 芯片</a>
             <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-macos-x64.dmg">下载 macOS · Intel</a>
             <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-linux-x86_64.AppImage">下载 Linux x64</a>
@@ -140,7 +140,7 @@
           <article>
             <h3>安装桌面版</h3>
             <dl>
-              <dt>Windows</dt><dd>双击下载的 EXE 安装。</dd>
+              <dt>Windows</dt><dd>将便携版 EXE 保存到可写目录，双击运行。关闭窗口后任务继续运行，右键托盘图标可退出。</dd>
               <dt>macOS</dt><dd>打开适用于本机芯片的 DMG，将 Pi Desk 拖入「应用程序」。</dd>
               <dt>Linux</dt><dd>赋予 AppImage 执行权限后运行。系统需要支持 FUSE。</dd>
             </dl>
@@ -150,7 +150,7 @@
             <h3>npx 网页版</h3>
             <p>安装 Node.js 26.x 和 Git，然后在终端运行以下命令。</p>
             <div class="command">
-              <pre><code id="web-command">npx https://github.com/saucer-man/pi-desk/releases/download/v2.2.1/pi-desk.tgz web</code></pre>
+              <pre><code id="web-command">npx https://github.com/saucer-man/pi-desk/releases/download/v2.3.0/pi-desk.tgz web</code></pre>
               <div class="command-row">
                 <button id="copy-command" type="button" class="button" hidden>复制命令</button>
                 <span id="copy-status" role="status"></span>
@@ -170,6 +170,26 @@
     </div>
   </footer>
   <script>
+    const downloads = [...document.querySelectorAll(".actions a[href*='/releases/latest/download/']")];
+    function recommend(platform, arch, bits) {
+      const ua = navigator.userAgent;
+      if (/Android|iPhone|iPad/i.test(ua) || (!arch && /Mac/i.test(platform) && navigator.maxTouchPoints > 1)) return;
+      let match;
+      if (/Win/i.test(platform) && !/arm/i.test(arch) && (bits === "64" || (!bits && /Win64|WOW64|x64/i.test(ua))) && !/Windows NT.*(?:ARM|i.86)/i.test(ua)) match = "windows-x64";
+      if (/Linux/i.test(platform) && (/x86_64|amd64/i.test(ua) || (arch === "x86" && bits === "64"))) match = "linux-x86_64";
+      if (/Mac/i.test(platform)) {
+        downloads.filter(link=>link.href.includes("macos-")).reverse().forEach(link=>link.parentNode.prepend(link));
+        if (/arm|aarch64/i.test(arch + " " + ua)) match = "macos-arm64";
+        else if (arch === "x86") match = "macos-x64";
+        // Safari reports Intel on Apple Silicon as well. Keep both choices when the architecture is unknown.
+      }
+      const selected = match && downloads.find(link => link.href.includes(match));
+      if (selected) { selected.classList.add("primary"); selected.parentNode.prepend(selected); selected.title = "适用于当前设备"; }
+    }
+    const platform = navigator.userAgent.match(/Windows NT|Macintosh|Linux/i)?.[0] || navigator.platform;
+    const hints = navigator.userAgentData;
+    if (hints?.getHighEntropyValues) hints.getHighEntropyValues(["architecture","bitness"]).then(info => recommend(info.platform,info.architecture,info.bitness)).catch(() => recommend(platform,"",""));
+    else recommend(platform,"","");
     const command = document.querySelector("#web-command");
     // A versioned URL gives each release its own npx installation cache.
     fetch("https://api.github.com/repos/saucer-man/pi-desk/releases/latest")
