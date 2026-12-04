@@ -3,7 +3,6 @@ const { once } = require("node:events");
 const { cp, copyFile, mkdir, mkdtemp, readFile, rm, stat } = require("node:fs/promises");
 const { createReadStream } = require("node:fs");
 const { execFileSync } = require("node:child_process");
-const { setTimeout: delay } = require("node:timers/promises");
 const { createServer } = require("node:http");
 const { tmpdir } = require("node:os");
 const { basename, dirname, join, resolve } = require("node:path");
@@ -52,7 +51,11 @@ async function smoke() {
       args: ["--user-data-dir=" + join(home, "electron")],
       env
     });
-    const page = await desktop.firstWindow();
+    let diagnostic = "";
+    for (const stream of [desktop.process().stdout, desktop.process().stderr]) {
+      stream?.on("data", chunk => { diagnostic = (diagnostic + chunk).slice(-2400); });
+    }
+    const page = await desktop.firstWindow({ timeout: 60000 });
     page.setDefaultTimeout(15000);
     await page.getByRole("button", { name: "设置", exact: true }).click();
     origin = new URL(page.url()).origin;
@@ -114,25 +117,33 @@ async function smoke() {
     if (mac) execFileSync("hdiutil", ["verify", file]);
     console.log("Verified update payload:", name, bytes);
     if (process.env.GITHUB_ACTIONS) {
-      const installedPage = join(home, "app/resources/web/frontend/dist/index.html");
+      const installedLicense = join(home, "app/resources/web/frontend/src/web/dsh/LICENSE.txt");
       const oldImage = !win && !mac ? await stat(env.APPIMAGE) : undefined;
-      if (win) await rm(installedPage);
-      await desktop.evaluate(() => {
+      if (win) await rm(installedLicense);
+      const launchRecord = join(home, "installer.json");
+      await desktop.evaluate((_electron, launchRecord) => {
         const updater = process.mainModule.require("electron-updater").autoUpdater;
         if (process.platform === "win32") {
           const install = updater.quitAndInstall.bind(updater);
-          updater.quitAndInstall = () => install(true, false); // unattended NSIS on the disposable runner
+          updater.quitAndInstall = () => install(true, false);
+          // Run NSIS after Playwright releases the application files on Windows.
+          updater.spawnLog = async (exe, args) => {
+            process.mainModule.require("node:fs").writeFileSync(launchRecord, JSON.stringify({exe, args}));
+          };
         } else if (process.platform === "linux") {
           updater.spawnLog = () => {}; // verify replacement without leaving a second GUI running
         }
-      });
-      const closed = once(desktop, "close", { signal: AbortSignal.timeout(120000) });
-      await install.click();
-      await closed;
+      }, launchRecord);
+      try {
+        await Promise.all([once(desktop, "close", { signal: AbortSignal.timeout(90000) }), install.click()]);
+      } catch (error) { throw new Error(`Update handoff failed: ${error.message}\n${diagnostic}`); }
       desktop = undefined;
       if (win) {
-        for (let n = 0; n < 120 && !await stat(installedPage).catch(() => null); n++) await delay(1000);
-        assert.ok((await readFile(installedPage, "utf8")).includes("<html"));
+        const {exe, args} = JSON.parse(await readFile(launchRecord, "utf8"));
+        assert.equal(exe, file);
+        assert.deepEqual(args, ["--updated", "/S"]);
+        execFileSync(exe, [...args, "/D=" + join(home, "app")], { timeout: 240000 });
+        assert.ok((await stat(installedLicense)).size > 0);
       } else if (oldImage) {
         assert.notEqual((await stat(env.APPIMAGE)).ino, oldImage.ino);
       }
