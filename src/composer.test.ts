@@ -137,6 +137,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const addWorkspace=page.getByRole("button",{name:"添加工作区",exact:true});
   const dialog=page.getByRole("dialog",{name:"添加工作区",exact:true});
   await addWorkspace.click();const pathField=dialog.getByLabel("项目路径");
+  await dialog.getByRole("button",{name:"上级目录"}).waitFor();
   await pathField.fill(join(project,"docs"));await dialog.getByRole("button",{name:"浏览",exact:true}).click();
   await dialog.getByText("此目录没有子目录，可直接添加为工作区。").waitFor();
   await dialog.getByRole("button",{name:"取消",exact:true}).click();
