@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
-const { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat } = require("node:fs/promises");
+const { chmod, copyFile, mkdir, mkdtemp, readdir, realpath, rm, stat } = require("node:fs/promises");
 const { createReadStream } = require("node:fs");
 const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
@@ -43,7 +43,8 @@ async function downloadFromHomepage(output, name) {
 }
 
 async function smoke() {
-  const home = await mkdtemp(join(tmpdir(), "pi-desk-smoke-"));
+  const tempRoot = await realpath(tmpdir());
+  const home = await mkdtemp(join(tempRoot, "pi-desk-smoke-"));
   const output = resolve(__dirname, "../build/desktop");
   const win = process.platform === "win32", mac = process.platform === "darwin";
   const name = win ? "Pi-Desk-windows-x64-portable.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
@@ -222,10 +223,10 @@ async function smoke() {
           for await (const chunk of createReadStream(path)) sum.update(chunk);
           return sum.digest("hex");
         };
-        assert.equal(await digest(target), await digest(join(output,name)));
         // Close only the newly launched copy inside this test's temporary directory.
         execFileSync("powershell",["-NoProfile","-Command","$limit=(Get-Date).AddSeconds(60); do { $p=Get-Process | Where-Object Path -eq $env:PI_TEST_PORTABLE | Select-Object -First 1; if($p){taskkill.exe /T /F /PID $p.Id; exit $LASTEXITCODE}; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $limit); exit 1"],
-          {env:{...process.env,PI_TEST_PORTABLE:target},stdio:"ignore"});
+          {env:{...process.env,PI_TEST_PORTABLE:target},stdio:"pipe"});
+        assert.equal(await digest(target), await digest(join(output,name)));
       } else if (oldImage) {
         assert.notEqual((await stat(env.APPIMAGE)).ino, oldImage.ino);
         assert.equal((await stat(env.APPIMAGE)).size, bytes);
@@ -236,7 +237,7 @@ async function smoke() {
     feed.closeAllConnections();
     feed.close();
     await desktop?.close();
-    if (resolve(dirname(home)) === resolve(tmpdir()) && basename(home).startsWith("pi-desk-smoke-")) {
+    if (resolve(dirname(home)) === tempRoot && basename(home).startsWith("pi-desk-smoke-")) {
       await rm(home, { recursive: true, force: true, maxRetries: 3 });
     }
   }

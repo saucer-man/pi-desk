@@ -171,7 +171,7 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
     } else if (action === "install" && downloaded) {
       if (windows) {
         // Electron's relauncher waits for this process to exit before starting the replacement.
-        Object.assign(process.env, {PI_DESK_REPLACE_FROM:diskImage.path, PI_DESK_REPLACE_TO:process.env.PORTABLE_EXECUTABLE_FILE, PI_DESK_UI_LANG:english?"en":"zh-CN"});
+        Object.assign(process.env, {PI_DESK_LAUNCHER_PID:String(process.ppid), PI_DESK_REPLACE_FROM:diskImage.path, PI_DESK_REPLACE_TO:process.env.PORTABLE_EXECUTABLE_FILE, PI_DESK_UI_LANG:english?"en":"zh-CN"});
         app.relaunch({
           execPath:join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
           args:["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",readFileSync(join(__dirname,"replace-portable.ps1"),"utf8")]
