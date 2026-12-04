@@ -24,7 +24,7 @@ export function Menu({label,trigger,children,className,panelClassName,role="menu
   const [open,setOpen]=useState(false);const [point,setPoint]=useState<{left:number;top:number;label:string}>();const triggerRef=useRef<HTMLButtonElement>(null);const menu=useRef<HTMLDivElement>(null);const id=useId();const typed=useRef({text:"",at:0});const select=role==="listbox";
   const [contextPoint,setContextPoint]=useState<{left:number;top:number}>();
   const contextAnchor=useRef<HTMLElement|null>(null);
-  const closeAll=(restore=true)=>{setOpen(false);parent.close(restore);if(!nested&&restore)requestAnimationFrame(()=>{const anchor=contextAnchor.current||triggerRef.current;if(anchor&&!isBehindModal(anchor))anchor.focus({preventScroll:true});});};
+  const closeAll=(restore=true)=>{setOpen(false);parent.close(restore);if(!nested&&restore)requestAnimationFrame(()=>{const anchor=contextAnchor.current||triggerRef.current;if(anchor&&document.activeElement===document.body&&!isBehindModal(anchor))anchor.focus({preventScroll:true});});};
   const items=()=>[...menu.current!.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled),button[role="option"]:not(:disabled)')];
   useModalLayer(menu,open,()=>setOpen(false));
   useLayoutEffect(()=>{

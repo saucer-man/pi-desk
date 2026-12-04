@@ -38,10 +38,27 @@ jobs:
         run: |
           node node_modules/playwright-core/cli.js install --with-deps chromium
           node --input-type=module -e 'import { chromium } from "playwright-core"; import { appendFileSync } from "node:fs"; appendFileSync(process.env.GITHUB_ENV, `PI_DESK_BROWSER_EXECUTABLE=${chromium.executablePath()}\n`);'
-      - name: Build and verify isolated SDK, HTTP and PTY flows
+      - name: Build the native desktop installer
+        shell: bash
+        env:
+          CSC_LINK: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_LINK || runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_KEY_PASSWORD || runner.os == 'macOS' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
+        run: |
+          if ! npm run pack:desktop 2>&1 | tee desktop-build.log; then
+            node -e "const log=require('node:fs').readFileSync('desktop-build.log','utf8').slice(-10000); console.log('::error title=Desktop build::'+log.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A'))"
+            exit 1
+          fi
+      - name: Test the packaged desktop, terminal and update download
         shell: bash
         run: |
-          npm run build
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a node desktop/smoke.cjs
+          else
+            node desktop/smoke.cjs
+          fi
+      - name: Verify isolated SDK, HTTP and PTY flows
+        shell: bash
+        run: |
           go test ./internal/remotehelper ./internal/remoteprotocol
           node --input-type=module <<'NODE'
           import { readdirSync } from 'node:fs';
@@ -75,20 +92,6 @@ jobs:
           path: build/npm/*.tgz
           if-no-files-found: error
           retention-days: 7
-      - name: Build the native desktop installer
-        shell: bash
-        env:
-          CSC_LINK: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_LINK || runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
-          CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_KEY_PASSWORD || runner.os == 'macOS' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
-        run: npm run pack:desktop
-      - name: Test the packaged desktop, terminal and update download
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a node desktop/smoke.cjs
-          else
-            node desktop/smoke.cjs
-          fi
       - name: Upload the tested desktop packages and update metadata
         uses: actions/upload-artifact@v4
         with:
