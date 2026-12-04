@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
-const { chmod, cp, copyFile, mkdir, mkdtemp, readFile, rm, stat } = require("node:fs/promises");
+const { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat } = require("node:fs/promises");
 const { createReadStream } = require("node:fs");
 const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
@@ -17,9 +17,15 @@ async function downloadFromHomepage(output, name) {
     const site = "https://saucer-man.github.io/pi-desk/";
     const releases = "https://github.com/saucer-man/pi-desk/releases";
     assert.equal((await page.goto(site)).status(), 200);
+    const link = page.locator(`a[href="${releases}/latest/download/${name}"]`);
+    // A changed filename may reach Pages shortly after the release is published.
+    for (let i = 0; !(await link.count()) && i < 18; i++) {
+      await new Promise(resolve=>setTimeout(resolve,5000));
+      await page.reload();
+    }
     const [download] = await Promise.all([
       page.waitForEvent("download", { timeout: 60000 }),
-      page.locator(`a[href="${releases}/latest/download/${name}"]`).click()
+      link.click()
     ]);
     assert.equal(download.suggestedFilename(), name);
     assert.equal(page.url(), site);
@@ -40,10 +46,15 @@ async function smoke() {
   const home = await mkdtemp(join(tmpdir(), "pi-desk-smoke-"));
   const output = resolve(__dirname, "../build/desktop");
   const win = process.platform === "win32", mac = process.platform === "darwin";
-  const name = win ? "Pi-Desk-windows-x64-setup.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
+  const name = win ? "Pi-Desk-windows-x64-portable.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
   if (process.argv.includes("--release")) await downloadFromHomepage(output, name);
-  const previous = process.argv.includes("--release") && process.env.PI_DESK_PREVIOUS_TAG;
-  const manifest = win ? "latest.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
+  let previous = process.argv.includes("--release") && process.env.PI_DESK_PREVIOUS_TAG;
+  if (win && previous) {
+    const response = await fetch(`https://github.com/saucer-man/pi-desk/releases/download/${previous}/${name}`, {method:"HEAD"});
+    if (response.status === 404) previous = undefined; // First portable release, following Setup-only releases.
+    else assert.ok(response.ok);
+  }
+  const manifest = win ? "portable.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
   const feed = createServer(async (request, response) => {
     const file = new URL(request.url, "http://localhost").pathname.slice(1);
     if (![manifest, name].includes(file)) return response.writeHead(404).end();
@@ -65,10 +76,17 @@ async function smoke() {
     }
     const env = { ...process.env, LOCALAPPDATA: home, XDG_CACHE_HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), PI_DESK_DIR: join(home, "desk") };
     if (win) {
-      const appDir = join(home, "app");
-      if (process.env.GITHUB_ACTIONS) execFileSync(installer, ["/S", "/D=" + appDir]);
-      else await cp(join(output, "win-unpacked"), appDir, { recursive: true });
-      executablePath = join(appDir, "Pi Desk.exe");
+      env.APPDATA = home;
+      env.PORTABLE_EXECUTABLE_FILE = join(home, "My Pi Desk.exe");
+      await copyFile(installer, env.PORTABLE_EXECUTABLE_FILE);
+      if (process.argv.includes("--release")) {
+        const container = join(home,"archive"), appDir = join(home,"extracted");
+        execFileSync("7z", ["x","-y","-o"+container,installer], {stdio:"ignore"});
+        const archive = (await readdir(container,{recursive:true})).find(file => /app-.*\.7z$/i.test(file));
+        assert.ok(archive, "Embedded portable application archive");
+        execFileSync("7z", ["x","-y","-o"+appDir,join(container,archive)], {stdio:"ignore"});
+        executablePath = join(appDir, "Pi Desk.exe");
+      } else executablePath = join(output, "win-unpacked", "Pi Desk.exe");
     } else if (mac) {
       const mount = join(home, "volume"), app = join(home, "Pi Desk.app");
       await mkdir(mount);
@@ -93,7 +111,34 @@ async function smoke() {
     }
     const page = await desktop.firstWindow({ timeout: 60000 });
     page.setDefaultTimeout(15000);
+    if (win) await desktop.evaluate(({app,BrowserWindow,Menu}) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      if (Menu.getApplicationMenu() !== null) throw Error("Windows menu is visible");
+      win.close();
+      if (win.isDestroyed() || win.isVisible()) throw Error("Closing must hide to tray");
+      app.emit("second-instance");
+      if (!win.isVisible()) throw Error("Could not restore from tray");
+    });
     await page.getByRole("button", { name: "设置", exact: true }).click();
+    if (!previous) {
+      await page.getByRole("combobox",{name:"语言",exact:true}).click();
+      await page.getByRole("option",{name:"English",exact:true}).click();
+      await page.getByRole("button",{name:"Agent settings",exact:true}).click();
+      if (win) {
+        await page.getByText("Windows tray notifications",{exact:true}).waitFor();
+        await page.getByRole("button",{name:"Enable notifications",exact:true}).click();
+        await page.getByRole("button",{name:"Turn off notifications",exact:true}).waitFor();
+      }
+      assert.equal(await page.getByText("Reload session resources",{exact:true}).count(),0);
+      await page.getByRole("button",{name:"About",exact:true}).click();
+      assert.equal(await page.evaluate(async()=>(await fetch("/api/diagnostics")).status),404);
+      await page.getByRole("button",{name:"Appearance",exact:true}).click();
+      await page.getByRole("combobox",{name:"Language",exact:true}).click();
+      await page.getByRole("option",{name:"简体中文",exact:true}).click();
+      await page.getByRole("combobox",{name:"语言",exact:true}).waitFor();
+      // The SPA adds this query when selecting a session.
+      await page.evaluate(()=>history.replaceState(null,"","/?sessionId=update-smoke"));
+    }
     origin = new URL(page.url()).origin;
     await page.getByRole("button", { name: "关于软件", exact: true }).click();
     await page.getByText("桌面版", { exact: true }).waitFor();
@@ -105,7 +150,7 @@ async function smoke() {
       const updater = process.mainModule.require("electron-updater").autoUpdater;
       updater.disableDifferentialDownload = true;
       if (!live) updater.setFeedURL({ provider: "generic", url, channel });
-    }, { url: `http://127.0.0.1:${feed.address().port}`, channel: mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
+    }, { url: `http://127.0.0.1:${feed.address().port}`, channel: win ? "portable" : mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
     if (!previous) {
       await page.getByRole("button", { name: "检查更新", exact: true }).click();
       await page.getByText("当前版本已是最新。", { exact: true }).waitFor();
@@ -147,7 +192,7 @@ async function smoke() {
     await page.getByRole("button", { name: "下载更新", exact: true }).click();
     const install = page.getByRole("button", { name: mac ? "打开安装包" : "重启并安装", exact: true });
     await install.waitFor({ timeout: 240000 });
-    const file = await desktop.evaluate(({ app }, name) => process.platform === "darwin"
+    const file = win ? join(home,(await readdir(home)).find(name => name.startsWith(".pi-desk-update-")), "Pi Desk.exe") : await desktop.evaluate(({ app }, name) => process.platform === "darwin"
       ? process.mainModule.require("node:path").join(app.getPath("userData"), name)
       : process.mainModule.require("electron-updater").autoUpdater.installerPath, name);
     const bytes = (await stat(file)).size;
@@ -155,37 +200,32 @@ async function smoke() {
     assert.ok(bytes > 0);
     if (mac) execFileSync("hdiutil", ["verify", file]);
     console.log("Verified update payload:", name, bytes);
-    if (process.env.GITHUB_ACTIONS) {
-      const installedLicense = join(home, "app/resources/web/frontend/src/web/dsh/LICENSE.txt");
+    if (win || process.env.GITHUB_ACTIONS) {
       const oldImage = !win && !mac ? await stat(env.APPIMAGE) : undefined;
-      if (win) await rm(installedLicense);
-      const launchRecord = join(home, "installer.json");
-      await desktop.evaluate((_electron, launchRecord) => {
-        const updater = process.mainModule.require("electron-updater").autoUpdater;
-        if (process.platform === "win32") {
-          const install = updater.quitAndInstall.bind(updater);
-          updater.quitAndInstall = () => install(true, false);
-          // Run NSIS after Playwright releases the application files on Windows.
-          updater.spawnLog = async (exe, args) => {
-            process.mainModule.require("node:fs").writeFileSync(launchRecord, JSON.stringify({exe, args}));
-          };
-        } else if (process.platform === "linux") {
-          updater.spawnLog = () => {}; // verify replacement without leaving a second GUI running
-        }
-      }, launchRecord);
+      const oldPortable = win ? await stat(env.PORTABLE_EXECUTABLE_FILE,{bigint:true}) : undefined;
+      if (oldImage) await desktop.evaluate(() => {
+        process.mainModule.require("electron-updater").autoUpdater.spawnLog = () => {};
+      });
       try {
         await Promise.all([once(desktop, "close", { signal: AbortSignal.timeout(90000) }), install.click()]);
       } catch (error) { throw new Error(`Update handoff failed: ${error.message}\n${diagnostic}`); }
       desktop = undefined;
       if (win) {
-        const {exe, args} = JSON.parse(await readFile(launchRecord, "utf8"));
-        assert.equal(exe, file);
-        assert.deepEqual(args, ["--updated", "/S"]);
-        execFileSync(exe, [...args, "/D=" + join(home, "app")], { timeout: 240000 });
-        assert.ok((await stat(installedLicense)).size > 0);
-        const installedVersion = execFileSync("powershell", ["-NoProfile", "-Command", "[Diagnostics.FileVersionInfo]::GetVersionInfo($env:PI_DESK_TEST_EXE).ProductVersion"],
-          { encoding: "utf8", env: { ...process.env, PI_DESK_TEST_EXE: executablePath } }).trim();
-        assert.ok([version, version + ".0"].includes(installedVersion), installedVersion);
+        const target = env.PORTABLE_EXECUTABLE_FILE;
+        const deadline = Date.now()+120000;
+        while ((await stat(target,{bigint:true})).ino === oldPortable.ino) {
+          if (Date.now() > deadline) throw Error("Timed out waiting for portable replacement");
+          await new Promise(resolve=>setTimeout(resolve,500));
+        }
+        const digest = async path => {
+          const sum=createHash("sha256");
+          for await (const chunk of createReadStream(path)) sum.update(chunk);
+          return sum.digest("hex");
+        };
+        assert.equal(await digest(target), await digest(join(output,name)));
+        // Close only the newly launched copy inside this test's temporary directory.
+        execFileSync("powershell",["-NoProfile","-Command","$limit=(Get-Date).AddSeconds(60); do { $p=Get-Process | Where-Object Path -eq $env:PI_TEST_PORTABLE | Select-Object -First 1; if($p){taskkill.exe /T /F /PID $p.Id; exit $LASTEXITCODE}; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $limit); exit 1"],
+          {env:{...process.env,PI_TEST_PORTABLE:target},stdio:"ignore"});
       } else if (oldImage) {
         assert.notEqual((await stat(env.APPIMAGE)).ino, oldImage.ino);
         assert.equal((await stat(env.APPIMAGE)).size, bytes);

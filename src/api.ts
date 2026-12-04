@@ -11,7 +11,7 @@ import { delimiter, isAbsolute, dirname } from "node:path";
 import { statSync } from "node:fs";
 import { Runtime, defaultPreamble } from "./runtime.ts";
 import { openExternal } from "./browser.ts";
-import { versions, sdkVersion, latestRelease, diagnostics } from "./maintenance.ts";
+import { versions, sdkVersion, latestRelease } from "./maintenance.ts";
 import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
 import { git, delegate } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
@@ -121,7 +121,6 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if(path==="/api/open-url"&&method==="POST"){const data=await body(req);await openExternal(text(data.url,10000));json(res,{opened:true});return;}
   if(path==="/api/version"&&method==="GET"){json(res,{...versions(),...(url.searchParams.get("check")==="1"?{latest:await latestRelease()}:{})});return;}
-  if(path==="/api/diagnostics"&&method==="GET"){res.setHeader("Content-Disposition","attachment; filename=pi-desk-diagnostics.json");json(res,await diagnostics(runtime));return;}
   if (path === "/api/health") { json(res, { name: "Pi Desk", runtime: "Node.js", sdk: sdkVersion, agentDir, deskDir }); return; }
   if (path === "/api/events" && method === "GET") {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
@@ -262,12 +261,15 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const catalog = await runtime.models(); runtime.emit({ type: "models", data: catalog }); json(res, catalog); return;
   }
   if (resource === "ui" && id && method === "POST") { const data = await body(req); const pending = runtime.requests.get(id); if (!pending) throw new Error("请求已结束"); if(pending.request.type==="question"&&data.value!==undefined&&(typeof data.value!=="string"||!data.value.trim()||data.value.length>10000))throw new Error("请填写有效回答（最多 10000 字符）"); pending.resolve(data.value); json(res, { ok: true }); return; }
+  if (path === "/api/preferences" && method === "GET") { json(res, {language:runtime.store.state.preferences.language ?? "zh-CN"}); return; }
   if (path === "/api/preferences" && method === "POST") {
     const data = await body(req);
+    if (data.language !== undefined && !["zh-CN","en"].includes(data.language)) throw new Error("Unsupported language");
+    if (data.windowsNotifications !== undefined && typeof data.windowsNotifications !== "boolean") throw new Error("Invalid notification preference");
     if (data.theme !== undefined && !["light", "dark", "system"].includes(data.theme)) throw new Error("无效主题");
     if (data.maxRetries !== undefined && (!Number.isSafeInteger(data.maxRetries) || data.maxRetries < 0 || data.maxRetries > 100)) throw new Error("最大重试次数必须是 0–100 的整数");
     const previous=runtime.store.state.preferences;
-    runtime.store.state.preferences={...previous,...(data.theme!==undefined?{theme:data.theme}:{}),...(data.maxRetries!==undefined?{maxRetries:data.maxRetries}:{})};
+    runtime.store.state.preferences={...previous,...(data.language!==undefined?{language:data.language}:{}),...(data.windowsNotifications!==undefined?{windowsNotifications:data.windowsNotifications}:{}),...(data.theme!==undefined?{theme:data.theme}:{}),...(data.maxRetries!==undefined?{maxRetries:data.maxRetries}:{})};
     try{runtime.changed();}catch(error){runtime.store.state.preferences=previous;throw error;}
     if(data.maxRetries!==undefined)for(const live of runtime.live.values())live.session.settingsManager.applyOverrides({retry:{enabled:true,maxRetries:data.maxRetries}});
     json(res, runtime.store.state.preferences); return;

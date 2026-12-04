@@ -1,4 +1,5 @@
 /// <reference types="highlight.js" />
+import { t } from "./i18n.ts";
 import { useMemo } from "react";
 import hljs from "highlight.js/lib/core";
 import javascript from "highlight.js/lib/languages/javascript";
@@ -51,6 +52,6 @@ export default function Code({text,path="",diff=false}:{text:string;path?:string
       }).split("\n");
     } catch { return; }
   },[source,path,diff,large]);
-  if(large)return <pre className={`${css["code-preview"]} ${css["plain-code"]}`} aria-label={diff?"差异内容":"文件内容"} title="大文件使用纯文本预览，不显示行号与语法高亮"><code>{source}</code></pre>;
-  return <pre className={css["code-preview"]} aria-label={diff?"差异内容":"文件内容"}><code>{lines.map((line,index)=><span className={`${css["code-line"]} ${diff?(line.startsWith("+")?css["line-add"]:line.startsWith("-")?css["line-remove"]:line.startsWith("@@")?css["line-hunk"]:""):""}`} data-line={numbers[index]} key={index}>{highlighted?<span className={css["code-text"]} dangerouslySetInnerHTML={{__html:highlighted[index] || " "}}/>:<span className={css["code-text"]}>{line || " "}</span>}</span>)}</code></pre>;
+  if(large)return <pre className={`${css["code-preview"]} ${css["plain-code"]}`} aria-label={diff?t("差异内容"):t("文件内容")} title={t("大文件使用纯文本预览，不显示行号与语法高亮")}><code>{source}</code></pre>;
+  return <pre className={css["code-preview"]} aria-label={diff?t("差异内容"):t("文件内容")}><code>{lines.map((line,index)=><span className={`${css["code-line"]} ${diff?(line.startsWith("+")?css["line-add"]:line.startsWith("-")?css["line-remove"]:line.startsWith("@@")?css["line-hunk"]:""):""}`} data-line={numbers[index]} key={index}>{highlighted?<span className={css["code-text"]} dangerouslySetInnerHTML={{__html:highlighted[index] || " "}}/>:<span className={css["code-text"]}>{line || " "}</span>}</span>)}</code></pre>;
 }

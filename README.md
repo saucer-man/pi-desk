@@ -15,7 +15,9 @@ Pi Desk 是基于 **Node.js + Pi SDK + React** 的开源agent
 
 ### 桌面版
 
-从[项目主页](https://saucer-man.github.io/pi-desk/)下载最新版。Windows x64 运行 EXE 安装，macOS 按芯片选择 Apple 芯片或 Intel 版 DMG，并将 Pi Desk 拖入「应用程序」。Linux x64 为 AppImage 添加执行权限后运行。Git 工作区需要安装 Git。
+从[项目主页](https://saucer-man.github.io/pi-desk/)下载最新版。Windows x64 将便携 EXE 保存到可写目录，双击即可运行，macOS 按芯片选择 Apple 芯片或 Intel 版 DMG，并将 Pi Desk 拖入「应用程序」。Linux x64 为 AppImage 添加执行权限后运行。Git 工作区需要安装 Git。
+
+Windows 关闭窗口后会留在系统托盘并继续执行任务。单击图标恢复窗口，右键选择「退出 Pi Desk」结束应用。使用旧 Setup 版的用户，请从主页下载一次便携版。
 
 在「设置 → 关于软件」中检查并下载更新。Windows 和 Linux 点击「重启并安装」。macOS 点击「打开安装包」，将新版本拖入「应用程序」并替换旧版。
 

@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -38,6 +40,14 @@ try {
       ]
     }
   });
+  if (process.platform === "win32") {
+    const url = "Pi-Desk-windows-x64-portable.exe";
+    const file = resolve("build/desktop", url);
+    const hash = createHash("sha512");
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    const sha512 = hash.digest("base64");
+    await writeFile(resolve("build/desktop/portable.yml"), JSON.stringify({version, files:[{url, sha512, size:(await stat(file)).size}], path:url, sha512}));
+  }
 } finally {
   if (resolve(dirname(stage)) === resolve(tmpdir()) && basename(stage).startsWith("pi-desk-desktop-")) {
     await rm(stage, { recursive: true, force: true, maxRetries: 3 });

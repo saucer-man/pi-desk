@@ -1,3 +1,4 @@
+import { t } from "./i18n.ts";
 import { useRef, useSyncExternalStore } from "react";
 import type { BrowserCapture, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
 
@@ -14,7 +15,7 @@ function readCodePreferences(): CodePreferences {
   return { lightTheme:theme(saved.lightTheme,"github-light"), darkTheme:theme(saved.darkTheme,"github-dark"), lineNumbers:saved.lineNumbers===true, wrap:saved.wrap===true, fontSize:typeof saved.fontSize==="number"&&Number.isInteger(saved.fontSize)&&saved.fontSize>=10&&saved.fontSize<=18?saved.fontSize:12 };
 }
 type HistoryMode = "push" | "replace";
-const missingSession = "会话不存在或已删除。";
+const missingSession = t("会话不存在或已删除。");
 const sessionIdFromUrl = () => typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("sessionId") || "";
 function updateSessionUrl(id: string, mode: HistoryMode) {
   if (typeof window === "undefined") return;
@@ -100,7 +101,7 @@ let state: AppState = ({
       const snapshot=await api<SessionSnapshot>(`/sessions/${id}`,undefined,"GET",signal);
       if(selection===current&&!signal.aborted&&snapshotRevision===revision)set({snapshot,history:undefined});
     } catch(error) {
-      if(selection===current&&snapshotRevision===revision)get().fail(loadError(error,"会话加载超时，请重新打开会话。"));
+      if(selection===current&&snapshotRevision===revision)get().fail(loadError(error,t("会话加载超时，请重新打开会话。")));
     } finally {
       if(selection===current){
         if(get().snapshot){current.controller.abort();selection=undefined;}
@@ -111,7 +112,7 @@ let state: AppState = ({
   refresh: async () => {
     const id=get().activeId;
     const signal=AbortSignal.timeout(15000);
-    const state=await api<State>("/state",undefined,"GET",signal).catch(error=>{throw loadError(error,"会话列表刷新超时，请重试。");});
+    const state=await api<State>("/state",undefined,"GET",signal).catch(error=>{throw loadError(error,t("会话列表刷新超时，请重试。"));});
     set({state});
     if(!id||get().activeId!==id)return;
     if(!state.sessions.some(r=>r.id===id)){localStorage.removeItem("pi-desk.active");set({activeId:"",snapshot:undefined,history:undefined,loading:false},false,"replace");return;}
@@ -119,14 +120,14 @@ let state: AppState = ({
     if(get().loading)return;
     const revision=++snapshotRevision;
     try{const snapshot=await api<SessionSnapshot>(`/sessions/${id}`,undefined,"GET",signal);if(get().activeId===id&&snapshotRevision===revision)set({snapshot,history:undefined});}
-    catch(error){if(get().activeId===id&&snapshotRevision===revision)throw loadError(error,"会话刷新超时，请重试。");}
+    catch(error){if(get().activeId===id&&snapshotRevision===revision)throw loadError(error,t("会话刷新超时，请重试。"));}
   },
   loadModels: async (refresh=false) => {
     modelsController?.abort();const controller=modelsController=new AbortController();
     const id=get().state?.sessions.some(r=>r.id===get().activeId)?get().activeId:"",workspaceId=get().workspaceId,context=id||workspaceId;
     set({modelsLoading:true,modelsError:""});
     try{const catalog=await api<Catalog>("/models"+(context?`?${id?"sessionId":"workspaceId"}=${encodeURIComponent(context)}`:"")+(refresh?(context?"&":"?")+"refresh=1":""),undefined,"GET",AbortSignal.any([controller.signal,AbortSignal.timeout(15000)]));if(!controller.signal.aborted&&workspaceId===get().workspaceId)set({catalog});}
-    catch(error){if(controller.signal.aborted)return;const failure=loadError(error,"模型列表加载超时，请重试。");set({modelsError:failure instanceof Error?failure.message:String(failure)});throw failure;}
+    catch(error){if(controller.signal.aborted)return;const failure=loadError(error,t("模型列表加载超时，请重试。"));set({modelsError:failure instanceof Error?failure.message:String(failure)});throw failure;}
     finally{if(modelsController===controller){modelsController=undefined;set({modelsLoading:false});}}
   },
   receive: event => {
@@ -180,8 +181,10 @@ let state: AppState = ({
       if(trace.type==="settled"&&!notified.has(trace.id)){
         notified.add(trace.id);if(notified.size>500)notified.delete(notified.values().next().value!);
         const record=get().state?.sessions.find(r=>r.id===id);
-        if(record&&(document.visibilityState!=="visible"||id!==get().activeId)&&localStorage.getItem("pi-desk.notifications")==="true"&&"Notification" in window&&Notification.permission==="granted"){
-          try{const notification=new Notification(record.title,{body:trace.label,tag:"pi-desk-"+id});notification.onclick=()=>{window.focus();get().setPage("workbench");void get().select(id);notification.close();};}catch{}
+        if(record&&(document.visibilityState!=="visible"||id!==get().activeId||(window.piDeskWindows&&!document.hasFocus()))){
+          if(window.piDeskWindows){if(get().state?.preferences.windowsNotifications)window.piDeskWindows.notify(id,record.title,t(trace.label));}
+          else if(localStorage.getItem("pi-desk.notifications")==="true"&&"Notification" in window&&Notification.permission==="granted")
+          try{const notification=new Notification(record.title,{body:t(trace.label),tag:"pi-desk-"+id});notification.onclick=()=>{window.focus();get().setPage("workbench");void get().select(id);notification.close();};}catch{}
         }
       }
       set(s => ({ traces: { ...s.traces, [id]: [...(s.traces[id] || []), trace] } }));

@@ -1,3 +1,4 @@
+import { t } from "../i18n.ts";
 import MarkdownIt from "markdown-it";
 
 export type LinkTarget = { kind: "file"; path: string } | { kind: "web"; url: string };
@@ -29,8 +30,8 @@ markdown.inline.ruler.before("text","native_path",(state,silent)=>{
 });
 const fence=markdown.renderer.rules.fence!;
 markdown.renderer.rules.fence=(tokens,i,options,env,self)=>{
-  const language=escape(tokens[i].info.trim().split(/\s+/)[0]||"代码");
-  return '<figure data-code-block><figcaption><span>'+language+'</span><button type="button" data-copy-code aria-label="复制代码" aria-live="polite">复制</button></figcaption>'+fence(tokens,i,options,env,self)+'</figure>';
+  const language=escape(tokens[i].info.trim().split(/\s+/)[0]||t("代码"));
+  return '<figure data-code-block><figcaption><span>'+language+'</span><button type="button" data-copy-code aria-label="'+t("复制代码")+'" aria-live="polite">'+t("复制")+'</button></figcaption>'+fence(tokens,i,options,env,self)+'</figure>';
 };
 const code=markdown.renderer.rules.code_inline!;
 markdown.renderer.rules.code_inline=(tokens,i,options,env,self)=>{const html=code(tokens,i,options,env,self),target=isFile(tokens[i].content)?resolveLink(tokens[i].content,String(env?.base||"/")):undefined;return !env?.inLink&&target?.kind==="file"?fileAnchor(target.path,html):html;};
@@ -43,7 +44,7 @@ markdown.inline.ruler.before("link","local_file_link",(state,silent)=>{
   if(!silent){const open=state.push("link_open","a",1);open.attrs=[["href",match[2]]];state.push("text","",0).content=match[1];state.push("link_close","a",-1);}state.pos+=match[0].length;return true;
 });
 markdown.renderer.rules.link_close=(_tokens,_i,_options,env)=>{if(env)env.inLink=false;return "</a>";};
-markdown.renderer.rules.image=(tokens,i,_options,env)=>{const label=escape(tokens[i].content||"图片"),target=resolveLink(String(tokens[i].attrGet("src")||""),String(env?.base||"/"));return !env?.inLink&&target?.kind==="file"?fileAnchor(target.path,label):label;};
+markdown.renderer.rules.image=(tokens,i,_options,env)=>{const label=escape(tokens[i].content||t("图片")),target=resolveLink(String(tokens[i].attrGet("src")||""),String(env?.base||"/"));return !env?.inLink&&target?.kind==="file"?fileAnchor(target.path,label):label;};
 export function renderMarkdown(text:string,base:string){return markdown.render(text,{base,inLink:false});}
 export function markdownText(text:string){
   return markdown.parse(text,{}).map(block=>block.type==="inline"?(block.children||[]).map(token=>["text","code_inline","image"].includes(token.type)?token.content:["softbreak","hardbreak"].includes(token.type)?" ":"").join(""):block.type==="fence"||block.type==="code_block"?block.content:"").join(" ").replace(/\s+/g," ").trim();

@@ -1,3 +1,4 @@
+import { t } from "./i18n.ts";
 import { useEffect, useId, useRef, useState, type ReactNode, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalNode, $isElementNode, type LexicalEditor, type RangeSelection, type NodeKey, type SerializedLexicalNode } from "lexical";
@@ -18,13 +19,13 @@ class FileReference extends DecoratorNode<ReactNode> {
   constructor(path="",key?:NodeKey){super(key);this.__path=path;}
   static getType(){return "file-reference";}
   static clone(node:FileReference){return new FileReference(node.__path,node.__key);}
-  static importJSON(node:SerializedLexicalNode & Record<string,unknown>){if(typeof node.path!=="string")throw Error("无效的文件引用");return new FileReference(node.path);}
+  static importJSON(node:SerializedLexicalNode & Record<string,unknown>){if(typeof node.path!=="string")throw Error(t("无效的文件引用"));return new FileReference(node.path);}
   exportJSON(){return {...super.exportJSON(),path:this.__path};}
   getTextContent(){return fileReference(this.__path); }
   isInline(){return true;}
   createDOM(){const element=document.createElement("span");element.className=css.fileReference;element.contentEditable="false";return element;}
   updateDOM(){return false;}
-  decorate(editor:LexicalEditor){return <><button type="button" className={css.fileReferenceName} title={this.__path} aria-label={`预览文件：${this.__path}`} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path.split('/').at(-1)||this.__path}</span></button><button type="button" className={css.fileReferenceRemove} aria-label={`移除文件引用：${this.__path}`} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button></>;}
+  decorate(editor:LexicalEditor){return <><button type="button" className={css.fileReferenceName} title={this.__path} aria-label={t("预览文件：{0}", this.__path)} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path.split('/').at(-1)||this.__path}</span></button><button type="button" className={css.fileReferenceRemove} aria-label={t("移除文件引用：{0}", this.__path)} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button></>;}
 }
 
 export type CommandOption = SlashCommandInfo & { label?: string; type: string };
@@ -34,7 +35,7 @@ class CommandToken extends DecoratorNode<ReactNode> {
   static getType() { return "slash-command"; }
   static clone(node: CommandToken) { return new CommandToken(node.name, node.__key); }
   static importJSON(node: SerializedLexicalNode & Record<string, unknown>) {
-    if (typeof node.name !== "string") throw Error("无效的指令");
+    if (typeof node.name !== "string") throw Error(t("无效的指令"));
     return new CommandToken(node.name);
   }
   exportJSON() { return { ...super.exportJSON(), name: this.name }; }
@@ -49,7 +50,7 @@ class CommandToken extends DecoratorNode<ReactNode> {
   updateDOM() { return false; }
   decorate(editor: LexicalEditor) {
     const command = this.getTextContent();
-    return <><TerminalSquare size={14}/><code>{command}</code><button type="button" className={css.fileReferenceRemove} aria-label={`移除指令 ${command}`} disabled={!editor.isEditable()} onMouseDown={event=>event.preventDefault()} onClick={()=>{
+    return <><TerminalSquare size={14}/><code>{command}</code><button type="button" className={css.fileReferenceRemove} aria-label={t("移除指令 {0}", command)} disabled={!editor.isEditable()} onMouseDown={event=>event.preventDefault()} onClick={()=>{
       if (!editor.isEditable()) return;
       editor.update(()=>{
         const node = $getNodeByKey(this.getKey()), after = node?.getNextSibling();
@@ -137,7 +138,7 @@ export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,
   const matches = slash
     ? commands.filter(command=>command.name.toLowerCase().includes(query) || command.label?.includes(query))
       .map(command=>({ value: command.name, label: command.label, detail: [command.type, command.description].filter(Boolean).join(" · ") }))
-    : paths.map(path=>({ value: path, label: path.split("/").at(-1), detail: path.includes("/")?path.slice(0,path.lastIndexOf("/")):"项目根目录" }));
+    : paths.map(path=>({ value: path, label: path.split("/").at(-1), detail: path.includes("/")?path.slice(0,path.lastIndexOf("/")):t("项目根目录") }));
   const loading = !slash && fileLoading, error = slash ? "" : fileError;
   const close=()=>{dismissed.current=mentionKey(mention);setMention(undefined);};
   const choose=(value:string)=>{
@@ -260,19 +261,19 @@ export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,
   },[searchFiles,workspaceId,mention?.query]);
   useEffect(()=>{list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({block:"nearest"});},[selected]);
   return <div className={css.editorWrap} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node))close();}}>
-    {open&&<section className={css.filePicker} aria-label={slash?"调用指令":"引用项目文件"}>
-      <header>{slash?<TerminalSquare size={14}/>:<FolderOpen size={14}/>}<span>{slash?"可用指令":"项目文件"}</span><small>{slash?"输入指令名称":"输入名称或路径"}</small></header>
-      <div className={css.filePickerList} ref={list} role="listbox" id={id} aria-label={slash?"指令搜索结果":"项目文件搜索结果"} aria-busy={loading}>
+    {open&&<section className={css.filePicker} aria-label={slash?t("调用指令"):t("引用项目文件")}>
+      <header>{slash?<TerminalSquare size={14}/>:<FolderOpen size={14}/>}<span>{slash?t("可用指令"):t("项目文件")}</span><small>{slash?t("输入指令名称"):t("输入名称或路径")}</small></header>
+      <div className={css.filePickerList} ref={list} role="listbox" id={id} aria-label={slash?t("指令搜索结果"):t("项目文件搜索结果")} aria-busy={loading}>
         {!loading&&!error&&matches.map((match,index)=><button type="button" role="option" id={`${id}-${index}`} aria-selected={selected===index} key={match.value} title={slash?"/"+match.value:match.value} onMouseDown={event=>event.preventDefault()} onPointerMove={()=>setSelected(index)} onClick={()=>choose(match.value)}>
           {slash?<TerminalSquare size={18}/>:<FileCode2 size={18}/>}<span>
             <strong>{match.label}{slash&&<code className={css.commandName}>{(match.label?" ":"")+"/"+match.value}</code>}</strong><small>{match.detail}</small>
           </span>{selected===index&&<kbd>↵</kbd>}
         </button>)}
-        {(loading||error||!matches.length)&&<p role={error?"alert":"status"}>{loading?<><LoaderCircle size={14}/>正在搜索文件…</>:error?`无法搜索：${error}`:slash?"没有匹配的指令":"未找到匹配文件，试试文件名或路径。"}</p>}
+        {(loading||error||!matches.length)&&<p role={error?"alert":"status"}>{loading?<><LoaderCircle size={14}/>{t("正在搜索文件…")}</>:error?t("无法搜索：{0}", error):slash?t("没有匹配的指令"):t("未找到匹配文件，试试文件名或路径。")}</p>}
       </div>
-      <footer><span>↑ ↓ 选择 · Enter 插入</span><span>Esc 关闭</span></footer>
+      <footer><span>{t("↑ ↓ 选择 · Enter 插入")}</span><span>{t("Esc 关闭")}</span></footer>
     </section>}
-    <div ref={root} className={css.editor} role="textbox" aria-label="任务输入" aria-multiline="true" aria-disabled={disabled} aria-autocomplete="list" aria-controls={open?id:undefined} aria-expanded={open} aria-activedescendant={open&&!loading&&matches[selected]?`${id}-${selected}`:undefined} contentEditable={!disabled} suppressContentEditableWarning/>
+    <div ref={root} className={css.editor} role="textbox" aria-label={t("任务输入")} aria-multiline="true" aria-disabled={disabled} aria-autocomplete="list" aria-controls={open?id:undefined} aria-expanded={open} aria-activedescendant={open&&!loading&&matches[selected]?`${id}-${selected}`:undefined} contentEditable={!disabled} suppressContentEditableWarning/>
     {!value&&<div className={css.placeholder} aria-hidden="true">{placeholder}</div>}
     {Object.entries(decorators).map(([key,node])=>{const element=editor.current!.getElementByKey(key);return element?createPortal(node,element,key):null;})}
   </div>;
