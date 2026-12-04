@@ -139,6 +139,7 @@ jobs:
       actions: read
     outputs:
       tag: ${{ steps.source.outputs.tag }}
+      previous: ${{ steps.source.outputs.previous }}
     steps:
       - uses: actions/checkout@v4
       - name: Find the successful main build for the exact tagged commit
@@ -154,6 +155,8 @@ jobs:
           echo "Using verified artifacts from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          previous=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,assets --jq 'select(any(.assets[]; .name == "latest.yml")) | .tagName' || true)
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -212,6 +215,8 @@ jobs:
           cache: npm
       - name: Download and test the public latest installer and updater
         shell: bash
+        env:
+          PI_DESK_PREVIOUS_TAG: ${{ needs.release.outputs.previous }}
         run: |
           npm ci --ignore-scripts
           node node_modules/playwright-core/cli.js install chromium

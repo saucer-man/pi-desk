@@ -42,6 +42,7 @@ async function smoke() {
   const win = process.platform === "win32", mac = process.platform === "darwin";
   const name = win ? "Pi-Desk-windows-x64-setup.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
   if (process.argv.includes("--release")) await downloadFromHomepage(output, name);
+  const previous = process.argv.includes("--release") && process.env.PI_DESK_PREVIOUS_TAG;
   const manifest = win ? "latest.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
   const feed = createServer(async (request, response) => {
     const file = new URL(request.url, "http://localhost").pathname.slice(1);
@@ -55,22 +56,29 @@ async function smoke() {
   let desktop, origin;
   try {
     let executablePath;
+    let installer = join(output, name);
+    if (previous) {
+      installer = join(home, name);
+      execFileSync("curl", ["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output", installer,
+        `https://github.com/saucer-man/pi-desk/releases/download/${previous}/${name}`]);
+      if (!win && !mac) await chmod(installer, 0o755);
+    }
     const env = { ...process.env, LOCALAPPDATA: home, XDG_CACHE_HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), PI_DESK_DIR: join(home, "desk") };
     if (win) {
       const appDir = join(home, "app");
-      if (process.env.GITHUB_ACTIONS) execFileSync(join(output, name), ["/S", "/D=" + appDir]);
+      if (process.env.GITHUB_ACTIONS) execFileSync(installer, ["/S", "/D=" + appDir]);
       else await cp(join(output, "win-unpacked"), appDir, { recursive: true });
       executablePath = join(appDir, "Pi Desk.exe");
     } else if (mac) {
       const mount = join(home, "volume"), app = join(home, "Pi Desk.app");
       await mkdir(mount);
-      execFileSync("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, join(output, name)]);
+      execFileSync("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer]);
       try { execFileSync("ditto", [join(mount, "Pi Desk.app"), app]); }
       finally { execFileSync("hdiutil", ["detach", mount]); }
       executablePath = join(app, "Contents/MacOS/Pi Desk");
     } else {
-      env.APPIMAGE = join(home, name);
-      await copyFile(join(output, name), env.APPIMAGE);
+      env.APPIMAGE = join(home, "installed.AppImage");
+      await copyFile(installer, env.APPIMAGE);
       execFileSync(env.APPIMAGE, ["--appimage-extract"], { cwd: home, stdio: "ignore" });
       executablePath = join(home, "squashfs-root/pi-desk");
     }
@@ -89,16 +97,19 @@ async function smoke() {
     origin = new URL(page.url()).origin;
     await page.getByRole("button", { name: "关于软件", exact: true }).click();
     await page.getByText("桌面版", { exact: true }).waitFor();
-    assert.equal(await page.getByLabel("软件版本", { exact: true }).textContent(), "v" + version);
-    assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), version);
+    const initialVersion = previous ? previous.slice(1) : version;
+    assert.equal(await page.getByLabel("软件版本", { exact: true }).textContent(), "v" + initialVersion);
+    assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), initialVersion);
     assert.equal((await fetch(origin + "/api/version")).status, 401);
     await desktop.evaluate((_electron, { url, channel, live }) => {
       const updater = process.mainModule.require("electron-updater").autoUpdater;
       updater.disableDifferentialDownload = true;
       if (!live) updater.setFeedURL({ provider: "generic", url, channel });
     }, { url: `http://127.0.0.1:${feed.address().port}`, channel: mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
-    await page.getByRole("button", { name: "检查更新", exact: true }).click();
-    await page.getByText("当前版本已是最新。", { exact: true }).waitFor();
+    if (!previous) {
+      await page.getByRole("button", { name: "检查更新", exact: true }).click();
+      await page.getByText("当前版本已是最新。", { exact: true }).waitFor();
+    }
 
     const terminal = await page.evaluate(async ({ workspace, command }) => {
       const response = await fetch("/api/workspaces", {
@@ -127,7 +138,7 @@ async function smoke() {
       });
     }, { workspace: home, command: win ? "Write-Output ('PI_DESK_' + 'PTY_OK')" : "printf '%s%s\\n' PI_DESK_ PTY_OK" });
     assert.match(terminal, /PI_DESK_PTY_OK/);
-    await desktop.evaluate(() => {
+    if (!previous) await desktop.evaluate(() => {
       const updater = process.mainModule.require("electron-updater").autoUpdater;
       updater.currentVersion = new updater.currentVersion.constructor("0.0.1");
     });
@@ -140,7 +151,7 @@ async function smoke() {
       ? process.mainModule.require("node:path").join(app.getPath("userData"), name)
       : process.mainModule.require("electron-updater").autoUpdater.installerPath, name);
     const bytes = (await stat(file)).size;
-    if (!process.argv.includes("--release")) assert.equal(bytes, (await stat(join(output, name))).size);
+    assert.equal(bytes, (await stat(join(output, name))).size);
     assert.ok(bytes > 0);
     if (mac) execFileSync("hdiutil", ["verify", file]);
     console.log("Verified update payload:", name, bytes);
@@ -172,10 +183,14 @@ async function smoke() {
         assert.deepEqual(args, ["--updated", "/S"]);
         execFileSync(exe, [...args, "/D=" + join(home, "app")], { timeout: 240000 });
         assert.ok((await stat(installedLicense)).size > 0);
+        const installedVersion = execFileSync("powershell", ["-NoProfile", "-Command", "[Diagnostics.FileVersionInfo]::GetVersionInfo($env:PI_DESK_TEST_EXE).ProductVersion"],
+          { encoding: "utf8", env: { ...process.env, PI_DESK_TEST_EXE: executablePath } }).trim();
+        assert.ok([version, version + ".0"].includes(installedVersion), installedVersion);
       } else if (oldImage) {
         assert.notEqual((await stat(env.APPIMAGE)).ino, oldImage.ino);
+        assert.equal((await stat(env.APPIMAGE)).size, bytes);
       }
-      console.log("Verified installer handoff and Host shutdown.");
+      console.log("Verified installer handoff and Host shutdown.", previous ? `${previous} -> v${version}` : "");
     }
   } finally {
     feed.closeAllConnections();
