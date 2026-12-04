@@ -1,19 +1,47 @@
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
-const { cp, copyFile, mkdir, mkdtemp, readFile, rm, stat } = require("node:fs/promises");
+const { chmod, cp, copyFile, mkdir, mkdtemp, readFile, rm, stat } = require("node:fs/promises");
 const { createReadStream } = require("node:fs");
+const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 const { createServer } = require("node:http");
 const { tmpdir } = require("node:os");
 const { basename, dirname, join, resolve } = require("node:path");
-const { _electron } = require("playwright-core");
+const { chromium, _electron } = require("playwright-core");
 const { version } = require("../package.json");
+
+async function downloadFromHomepage(output, name) {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const site = "https://saucer-man.github.io/pi-desk/";
+    const releases = "https://github.com/saucer-man/pi-desk/releases";
+    assert.equal((await page.goto(site)).status(), 200);
+    const [download] = await Promise.all([
+      page.waitForEvent("download", { timeout: 60000 }),
+      page.locator(`a[href="${releases}/latest/download/${name}"]`).click()
+    ]);
+    assert.equal(download.suggestedFilename(), name);
+    assert.equal(page.url(), site);
+    await mkdir(output, { recursive: true });
+    const path = join(output, name);
+    await download.saveAs(path);
+    const sums = await page.request.get(`${releases}/download/v${version}/SHA256SUMS`);
+    assert.ok(sums.ok());
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+    assert.ok((await sums.text()).split(/\r?\n/).includes(hash.digest("hex") + "  " + name));
+    if (process.platform === "linux") await chmod(path, 0o755);
+    console.log("Verified public homepage download and SHA-256:", name);
+  } finally { await browser.close(); }
+}
 
 async function smoke() {
   const home = await mkdtemp(join(tmpdir(), "pi-desk-smoke-"));
   const output = resolve(__dirname, "../build/desktop");
   const win = process.platform === "win32", mac = process.platform === "darwin";
   const name = win ? "Pi-Desk-windows-x64-setup.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
+  if (process.argv.includes("--release")) await downloadFromHomepage(output, name);
   const manifest = win ? "latest.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
   const feed = createServer(async (request, response) => {
     const file = new URL(request.url, "http://localhost").pathname.slice(1);

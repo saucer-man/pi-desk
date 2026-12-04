@@ -79,6 +79,8 @@ jobs:
       - name: Pack and verify npx executable outside the checkout
         if: matrix.os == 'ubuntu-latest'
         shell: bash
+        env:
+          npm_config_install_strategy: nested
         run: |
           mkdir -p build/npm
           npm pack --ignore-scripts --pack-destination build/npm
@@ -212,17 +214,8 @@ jobs:
         shell: bash
         run: |
           npm ci --ignore-scripts
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            Windows-X64) asset=Pi-Desk-windows-x64-setup.exe ;;
-            Linux-X64) asset=Pi-Desk-linux-x86_64.AppImage ;;
-            macOS-ARM64) asset=Pi-Desk-macos-arm64.dmg ;;
-            macOS-X64) asset=Pi-Desk-macos-x64.dmg ;;
-            *) exit 1 ;;
-          esac
-          mkdir -p build/desktop
-          curl --fail --location --retry 4 --retry-all-errors --output "build/desktop/$asset" "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$asset"
+          node node_modules/playwright-core/cli.js install chromium
           if [[ "$RUNNER_OS" == Linux ]]; then
-            chmod +x "build/desktop/$asset"
             xvfb-run -a node desktop/smoke.cjs --release
           else
             node desktop/smoke.cjs --release
