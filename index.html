@@ -51,8 +51,8 @@
     .showcase figcaption { color: var(--color-panel-muted); }
     .section-title { margin-bottom: 1.8rem; font-size: clamp(1.8rem, 5vw, 3rem); letter-spacing: -.04em; }
     .features { display: grid; gap: clamp(1.75rem, 5vw, 4rem); align-items: center; }
+    .features dl { display: grid; grid-column: 1 / -1; column-gap: clamp(2rem, 6vw, 5rem); }
     .features dl > div { padding-block: .9rem; border-top: 1px solid var(--color-rule); }
-    .features dl > div:last-child { border-bottom: 1px solid var(--color-rule); }
     .features dt { font-weight: 700; }
     .features dd { margin-top: .18rem; color: var(--color-muted); }
     .install { margin-top: clamp(3.75rem, 8vw, 7rem); padding-block: clamp(2.5rem, 5vw, 4.5rem); border-block: 1px solid var(--color-rule); background: var(--color-surface); }
@@ -72,6 +72,7 @@
     @media (min-width: 48rem) {
       .intro { grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); align-items: end; gap: 2rem; }
       .features { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
+      .features dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .install-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr); gap: clamp(2rem, 6vw, 5rem); }
     }
   </style>
@@ -82,7 +83,7 @@
     <div class="wrap header-inner">
       <a class="brand" href="./" aria-label="Pi Desk 项目主页"><span class="brand-mark" aria-hidden="true">π</span>Pi Desk</a>
       <nav class="nav" aria-label="站点导航">
-        <a href="#features">功能</a>
+        <a href="#features">功能对比</a>
         <a href="#start">快速开始</a>
         <a href="https://github.com/saucer-man/pi-desk">GitHub</a>
       </nav>
@@ -112,19 +113,25 @@
     </section>
     <section id="features" class="features wrap" aria-labelledby="features-title">
       <div>
-        <h2 id="features-title" class="section-title">沿用你的 Pi 工作流</h2>
-        <dl>
-          <div><dt>继续已有会话</dt><dd>与 Pi CLI 共享会话，并查看工具调用、执行轨迹、Token 用量和上下文。</dd></div>
-          <div><dt>本地与 SSH 工作区</dt><dd>打开本地项目，或通过 SSH 把远程目录加入工作台。</dd></div>
-          <div><dt>配置模型和工具</dt><dd>管理模型、代理、提示词、Skills、MCP 和插件。内置子 Agent、待办、目标和交互问答。</dd></div>
-        </dl>
+        <h2 id="features-title" class="section-title">和 Pi Agent 有什么不同？</h2>
+        <p>Pi Agent 是终端里的编码助手，可以通过扩展添加待办和子 Agent。Pi Desk 基于同一套 Pi SDK，在图形界面里内置了这些工具。在 Pi CLI 中开始的会话，也可以直接在 Pi Desk 里继续。<a href="https://pi.dev/">了解原生 Pi</a></p>
       </div>
       <figure>
         <a class="preview-link" href="screenshots/settings.jpg" aria-label="查看设置界面原图">
           <img src="screenshots/settings.jpg" width="1528" height="651" alt="Pi Desk 设置界面，侧栏列出模型、提示词、Skills、MCP 等设置入口" loading="lazy">
         </a>
-        <figcaption>Pi Desk 设置界面</figcaption>
+        <figcaption>在设置中管理模型、代理、提示词、Skills、MCP 和插件。</figcaption>
       </figure>
+      <dl>
+        <div><dt>待办与目标</dt><dd>用 <code>/todo</code> 查看清单里还有哪几项没完成。用 <code>/goal</code> 设定会话目标，随时暂停或继续。</dd></div>
+        <div><dt>子 Agent 与交互问答</dt><dd>主 Agent 可以把子任务交给不同角色，子 Agent 的对话可以单独查看。需要你做决定时，可以直接点选答案或补充说明。</dd></div>
+        <div><dt>执行轨迹可视化</dt><dd>按轮次查看模型回复和工具调用。搜索一个文件名或命令，展开对应记录，就能核对调用参数、执行结果和已记录的文件差异。</dd></div>
+        <div><dt>Token 速度与用量</dt><dd>查看首个 Token 的平均等待时间、每秒输出的 Token 数，以及当前会话的输入和输出用量、缓存命中率和上下文占用。</dd></div>
+        <div><dt>内置浏览器面板</dt><dd>在对话旁打开网页，跟随 Agent 查看它正在操作的标签页，也可以选取页面元素，把截图发回对话。面板调用本机安装的 Chrome、Edge 或 Chromium。</dd></div>
+        <div><dt>文件管理器与终端</dt><dd>展开本地或 SSH 工作区的目录树，预览代码和 HTML，把项目文件引用到对话里。需要验证命令时，可以打开工作区终端。</dd></div>
+        <div><dt>自定义运行模式与角色</dt><dd>用模式选择要加载的 Skills、MCP 服务和插件，用角色保存提示词。例如，为代码审查建一个角色，在需要审查的会话里选用。</dd></div>
+        <div><dt>消息队列与定时任务</dt><dd>Agent 工作时可以先写下一条指令，再调整发送顺序。重复任务可以按计划运行，只要 Pi Desk 服务保持运行，关闭网页也能执行。</dd></div>
+      </dl>
     </section>
     <section id="start" class="install" aria-labelledby="start-title">
       <div class="wrap">
