@@ -196,7 +196,8 @@ jobs:
           for asset in Pi-Desk-windows-x64-setup.exe Pi-Desk-macos-{arm64,x64}.dmg Pi-Desk-linux-x86_64.AppImage latest.yml latest-{arm64,x64}-mac.yml latest-linux.yml; do
             test -s "$asset"
           done
-          sha256sum pi-desk.tgz Pi-Desk-* latest*.yml > SHA256SUMS
+          assets=(pi-desk.tgz Pi-Desk-* latest*.yml)
+          sha256sum "${assets[@]}" > SHA256SUMS
           if [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output ../published-SHA256SUMS
             cmp SHA256SUMS ../published-SHA256SUMS
@@ -204,7 +205,7 @@ jobs:
           fi
           flags=(--latest)
           if [[ "$PACKAGE_VERSION" == *-* ]]; then flags=(--prerelease --latest=false); fi
-          gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes "Desktop installers for Windows x64, macOS Apple Silicon and Intel, and Linux x64. Web: \`npx https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/pi-desk.tgz web\`."
+          gh release create "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes "Desktop installers for Windows x64, macOS Apple Silicon and Intel, and Linux x64. Web: \`npx https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/pi-desk.tgz web\`."
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
 
   published-update:

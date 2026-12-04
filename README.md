@@ -38,6 +38,8 @@ npx https://github.com/saucer-man/pi-desk/releases/latest/download/pi-desk.tgz w
 
 默认监听 `127.0.0.1:30140`，在「设置 → 模型管理」配置模型后即可开始使用。
 
+如果 npx 复用了旧版缓存，请从[项目主页](https://saucer-man.github.io/pi-desk/#web)复制带版本号的启动命令。
+
 - 使用 `--secret <口令>` 指定登录口令，省略时每次启动随机生成
 - 使用 `--no-open` 关闭自动打开浏览器
 - 使用 `--host` 指定监听地址
