@@ -1,0 +1,20 @@
+:root {
+  color-scheme: light;
+  --color-paper: #f8faff;
+  --color-surface: #fff;
+  --color-ink: #131c32;
+  --color-muted: #46536c;
+  --color-rule: #d4dced;
+  --color-accent: #164bd7;
+  --color-accent-hover: #123eaf;
+  --color-accent-soft: #e9efff;
+  --color-panel: #101b36;
+  --color-panel-rule: #354361;
+  --color-panel-ink: #f5f7ff;
+  --color-panel-muted: #b7c5e0;
+  --font-display: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-body: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-code: ui-monospace, Consolas, monospace;
+  --radius-control: 6px;
+  --radius-panel: 12px;
+}
