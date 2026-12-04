@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Pi Desk 是基于 Pi SDK 的开源本地 AI 编码工作台，支持 Windows 桌面版和 npx 网页版。">
+  <meta name="description" content="Pi Desk 是基于 Pi SDK 的开源本地 AI 编码工作台，可在 Windows、macOS、Linux 和浏览器中运行。">
   <meta name="theme-color" content="#f8faff">
   <title>Pi Desk · 本地 AI 编码工作台</title>
   <link rel="stylesheet" href="tokens.css">
@@ -93,9 +93,12 @@
       <div class="intro">
         <h1 id="hero-title">Pi Desk<span>本地 AI 编码工作台</span></h1>
         <div class="intro-copy">
-          <p>基于 Pi SDK 的开源工作台。使用本地目录或 SSH 工作区，在 Windows 桌面或浏览器中运行 Agent、查看执行轨迹，并与 Pi CLI 共享会话。</p>
+          <p>基于 Pi SDK 的开源工作台。使用本地目录或 SSH 工作区，在桌面或浏览器中运行 Agent、查看执行轨迹，并与 Pi CLI 共享会话。</p>
           <div class="actions">
-            <a class="button primary" href="#windows">Windows 桌面版</a>
+            <a class="button primary" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-windows-x64-setup.exe">下载 Windows x64</a>
+            <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-macos-arm64.dmg">下载 macOS · Apple 芯片</a>
+            <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-macos-x64.dmg">下载 macOS · Intel</a>
+            <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-linux-x86_64.AppImage">下载 Linux x64</a>
             <a class="button" href="#web">npx 网页版</a>
           </div>
         </div>
@@ -127,10 +130,14 @@
       <div class="wrap">
         <h2 id="start-title" class="section-title">快速开始</h2>
         <div class="install-grid">
-          <article id="windows">
-            <h3>Windows x64 桌面版</h3>
-            <p>从含有桌面版的 Release 下载 <code>Pi-Desk-&lt;版本&gt;-windows-x64-setup.exe</code>。安装后从开始菜单打开 Pi Desk。Git 工作区需要 Git。</p>
-            <a class="release-link" href="https://github.com/saucer-man/pi-desk/releases">查看 GitHub Releases</a>
+          <article>
+            <h3>安装桌面版</h3>
+            <dl>
+              <dt>Windows</dt><dd>双击下载的 EXE 安装。</dd>
+              <dt>macOS</dt><dd>打开适用于本机芯片的 DMG，将 Pi Desk 拖入「应用程序」。</dd>
+              <dt>Linux</dt><dd>赋予 AppImage 执行权限后运行。系统需要支持 FUSE。</dd>
+            </dl>
+            <p>打开「设置 → 关于软件」可检查更新。</p>
           </article>
           <article id="web">
             <h3>npx 网页版</h3>
