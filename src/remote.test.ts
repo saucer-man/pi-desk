@@ -76,6 +76,14 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   await assert.rejects(invoke("read",{path:"../outside"}),/\u8d85\u51fa/);await assert.rejects(invoke("write",{path:"/tmp/outside",content:"no"}),/\u8d85\u51fa/);
   assert.match(JSON.stringify(await invoke("find",{pattern:"*.txt"})),/hello.txt/);assert.match(JSON.stringify(await invoke("grep",{pattern:"HELLO"})),/hello.txt/);
   assert.ok((await runtime.remote.files(w,"nested/hello.txt") as any).text.includes("HELLO"));assert.ok((await runtime.remote.files(w,".") as any).entries.some((entry:any)=>entry.name==="nested"));
+  const {utils,write}=await import("xlsx"),book=utils.book_new();utils.book_append_sheet(book,utils.aoa_to_sheet([["远端数据"]]),"汇总");
+  const workbook:Buffer=write(book,{bookType:"xlsx",type:"buffer"});await writeFile(join(project,"remote.xlsx"),workbook);
+  const listing=await runtime.remote.files(w,"");assert.equal(listing.path,"");assert.ok(listing.entries?.some(entry=>entry.path==="remote.xlsx"));
+  for(const path of ["remote.xlsx",posix.join(remoteRoot,"remote.xlsx")])
+    assert.equal((await runtime.remote.files(w,path)).excel,workbook.toString("base64"));
+  await writeFile(join(home,"remote.xlsx"),workbook);
+  assert.equal((await runtime.remote.files({...w,path:remoteHome},"~/remote.xlsx")).excel,workbook.toString("base64"));
+  await assert.rejects(runtime.remote.files(w,"~/remote.xlsx"),/路径超出远端工作区/);
   assert.match(JSON.stringify(await invoke("bash",{command:"sleep 0.1; printf timeout-seconds-ok",timeout:2})),/timeout-seconds-ok/);
   const role={id:"Remote reviewer",name:"Remote reviewer",prompt:"SSH role preamble fixture"};
   runtime.saveRole(role.id,role);await runtime.selectRole(record.id,role.id);

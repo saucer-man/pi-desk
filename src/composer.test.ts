@@ -21,6 +21,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const goalObjective="核对发布准备\n确认构建结果";
   let releaseSwitch!:()=>void,startedSwitch!:()=>void;const switchGate=new Promise<void>(resolve=>releaseSwitch=resolve),switchStarted=new Promise<void>(resolve=>startedSwitch=resolve);t.after(()=>releaseSwitch());
   let releaseFork!:()=>void;const forkGate=new Promise<void>(resolve=>releaseFork=resolve);t.after(()=>releaseFork());
+  const forkUpdate=Promise.withResolvers<void>(),forkReturn=Promise.withResolvers<void>();
+  t.after(()=>{forkUpdate.resolve();forkReturn.resolve();});
   let releaseChild!:()=>void;const childGate=new Promise<void>(resolve=>releaseChild=resolve);t.after(()=>releaseChild());
   let retryAttempts=0,releaseRetry!:()=>void;const retryGate=new Promise<void>(resolve=>releaseRetry=resolve);t.after(()=>releaseRetry());
   let releaseTodo!:()=>void;const todoGate=new Promise<void>(resolve=>releaseTodo=resolve);t.after(()=>releaseTodo());
@@ -57,7 +59,14 @@ test("composer: project file search, references, file paste, reasoning sync and 
     if(todoToggle)await todoGate;
     if(goalId)await goalGate;
     res.writeHead(200,{"Content-Type":"text/event-stream"});
+    const streamText=(content:string)=>res.write(`data: ${JSON.stringify({choices:[{index:0,delta:{role:"assistant",content},finish_reason:null}]})}\n\n`);
+    if(userPrompt.includes("question-choice"))streamText("准备询问实现方式。");
     if(retry||last.role!=="tool"&&JSON.stringify(last).includes("live-fork")){
+      if(!retry){
+        streamText("Streaming paragraph.\n\n".repeat(60));await forkUpdate.promise;
+        streamText("Reading position fixture.\n\n");await forkReturn.promise;
+        streamText("More output.\n\n".repeat(12));
+      }
       res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",choices:[{index:0,delta:{role:"assistant",content:retry?"retry-streaming-fixture":"fork-streaming-fixture"},finish_reason:null}]})}\n\n`);
       await (retry?retryGate:forkGate);
     }
@@ -351,7 +360,21 @@ test("composer: project file search, references, file paste, reasoning sync and 
   // Fork persisted messages during a real stream; selecting a fork must leave the parent running.
   const parent=await request(`/sessions/${session.id}`),reply=parent.messages.find((m:any)=>m.role==="assistant"),user=parent.messages.find((m:any)=>m.role==="user");
   await request(`/sessions/${session.id}/prompt`,{text:"live-fork"});
+  const paragraph=page.getByText("Streaming paragraph.",{exact:true}).last();await paragraph.waitFor();
+  const viewport=await paragraph.evaluateHandle(node=>{let el=node.parentElement!;while(getComputedStyle(el).overflowY!=="auto")el=el.parentElement!;return el;});
+  const jump=page.getByRole("button",{name:"回到最新",exact:true});
+  await page.waitForFunction(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=1,viewport);
+  const height=await viewport.evaluate(el=>{el.scrollTop-=800;return el.clientHeight;});await jump.waitFor();
+  const reading=await viewport.evaluate(el=>el.scrollTop);forkUpdate.resolve();
+  await page.getByText("Reading position fixture.",{exact:true}).waitFor();
+  assert.deepEqual(await viewport.evaluate(el=>[el.scrollTop,el.clientHeight]),[reading,height],"streaming and the return button preserve the reading viewport");
+  const positions=await viewport.evaluateHandle(el=>{const samples:number[]=[];el.addEventListener("scroll",()=>samples.push(el.scrollTop),{signal:AbortSignal.timeout(1500)});return samples;});
+  await jump.click();forkReturn.resolve();
   const streamingReply=page.locator("article").filter({hasText:"fork-streaming-fixture"});await streamingReply.waitFor();
+  await page.waitForFunction(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=1,viewport);
+  assert.ok(await positions.evaluate(values=>new Set(values).size>2),"return to latest goes through intermediate scroll positions");
+  await page.emulateMedia({reducedMotion:"reduce"});await viewport.asElement()!.hover();await page.mouse.wheel(0,-800);await jump.click();
+  assert.ok(await viewport.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=1));await page.emulateMedia({reducedMotion:"no-preference"});
   assert.equal(await streamingReply.locator("xpath=ancestor::details").count(),0,"streamed prose is already in the answer area");
   await streamingReply.scrollIntoViewIfNeeded();
   await page.screenshot({path:join(reviewDir,"streaming-answer.png")});
@@ -490,6 +513,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await page.reload();await card.waitFor();await toolRows.waitFor();assert.equal(await toolRows.count(),1);
       assert.match(await toolRows.locator("summary").innerText(),/执行中/);assert.match(await toolRows.innerText(),/调用参数/);
       const runningRow=await toolRows.elementHandle();
+      const preamble=page.getByText("准备询问实现方式。",{exact:true}).first();
+      assert.ok(await preamble.evaluate((el,tool)=>Boolean(el.compareDocumentPosition(tool!)&Node.DOCUMENT_POSITION_FOLLOWING),runningRow),"the tool follows the earlier streamed text");
       await card.getByRole("button",{name:"最小修改",exact:true}).click();
       await page.waitForFunction(row=>row?.querySelector("summary")?.textContent?.includes("完成"),runningRow);
       assert.equal(await toolRows.count(),1,"completion updates the existing tool row without adding a result row");
@@ -550,7 +575,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   appendFailures(2,"Connection error.",true);appendFailures(1,"Request timeout.");appendFailures(1,"Connection error.",false,[{type:"text",text:"Partial answer before failure"}]);appendFailures(1);
   retryHistory.appendCompaction("Retry compaction boundary",interruptedUser,1000);appendFailures(1);
   const recoveredUser=retryHistory.appendMessage({role:"user",content:"Recovered retry round",timestamp:++retryTime});appendFailures(3,"Connection error.",true);
-  retryHistory.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,content:[thinking,{type:"text",text:"Retry recovered successfully"}],timestamp:++retryTime});
+  retryHistory.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,content:[{type:"text",text:"Before reasoning"},thinking,{type:"text",text:"Retry recovered successfully"}],timestamp:++retryTime});
   const failedAgainUser=retryHistory.appendMessage({role:"user",content:"Later failed retry round",timestamp:++retryTime});appendFailures(2);
   const retryPath=retryHistory.getSessionFile()!,retryBytes=await readFile(retryPath,"utf8"),discovered=await request("/discover",{});
   assert.equal(discovered.sessions.find((record:any)=>record.id===retryHistory.getSessionId())?.workspaceId,workspace.id);
@@ -566,6 +591,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const interrupted=retryConversation.locator(`[data-message-id="${interruptedUser}"]`);await interrupted.getByLabel(/展开或收起执行过程/).click();
   assert.equal(await interrupted.getByText("连续出现 2 次",{exact:false}).count(),2,"tool calls split repeated error groups");await interrupted.getByText("Request timeout.",{exact:true}).waitFor();await interrupted.getByText("Partial answer before failure",{exact:true}).waitFor();
   const recoveredTurn=retryConversation.locator(`[data-message-id="${recoveredUser}"]`);await recoveredTurn.getByText("Retry recovered successfully",{exact:true}).waitFor();assert.equal(await recoveredTurn.getByText("Connection error.",{exact:false}).count(),0);
+  await recoveredTurn.getByLabel(/展开或收起执行过程/).click();
+  assert.match(await recoveredTurn.innerText(),/Before reasoning[\s\S]*思考过程[\s\S]*Retry recovered successfully/);
   await retryConversation.locator(`[data-message-id="${failedAgainUser}"]`).getByText("连续出现 2 次",{exact:false}).waitFor();
   const retryFork=page.waitForResponse(r=>r.url().endsWith(`/sessions/${retryHistory.getSessionId()}/fork`));await firstRetryTurn.getByRole("button",{name:"fork",exact:true}).last().click();const retryBranch=await(await retryFork).json();
   assert.equal((await request(`/sessions/${retryBranch.id}`)).messages.at(-1).entryId,lastFailure,"merged actions target the final failed attempt");
@@ -622,6 +649,41 @@ test("composer: project file search, references, file paste, reasoning sync and 
       assert.equal(await pane.getByRole("alert").count(),0);
       await doc.click();fail=false;await pane.getByRole("button",{name:"重试"}).click();await pane.getByText("fixture content",{exact:true}).first().waitFor();
       assert.deepEqual(reads,["src/app.tsx","docs/app.tsx","docs/app.tsx"]);
+    }finally{await tab.close();}
+  });
+  await t.test("Excel previews show formatted values, formulas, merged cells and bounded worksheets",async()=>{
+    const {utils,write}=await import("xlsx"),book=utils.book_new();
+    utils.book_append_sheet(book,utils.aoa_to_sheet([["hidden data"]]),"内部");
+    const summary=utils.aoa_to_sheet([["销售汇总"],[45292,0.125,4]]);
+    summary.A2.z="yyyy-mm-dd";summary.B2.z="0.0%";summary.C2.f="2+2";
+    summary.D2={t:"n",f:"3+3"};summary["!ref"]="A1:D2";summary["!merges"]=[utils.decode_range("A1:B1")];
+    utils.book_append_sheet(book,summary,"汇总");
+    const detail=utils.aoa_to_sheet([["第一项"]]);detail.A201={t:"s",v:"outside row"};detail.AY1={t:"s",v:"outside column"};detail["!ref"]="A1:AY201";
+    utils.book_append_sheet(book,detail,"明细");utils.book_append_sheet(book,utils.aoa_to_sheet([]),"空表");utils.book_set_sheet_visibility(book,0,1);
+    for(const [path,bookType] of [["summary.xlsx","xlsx"],["legacy.xls","biff8"]] as const)
+      await writeFile(join(project,path),write(book,{type:"buffer",bookType}));
+    await writeFile(join(project,"broken.xlsx"),"this is not a workbook");
+    const tab=await context.newPage();
+    try{
+      await tab.addInitScript(id=>{
+        localStorage.setItem("pi-desk.inspector","true");
+        localStorage.setItem("pi-desk.layout."+id,JSON.stringify({paths:["summary.xlsx","legacy.xls","broken.xlsx"],active:"summary.xlsx"}));
+      },workspace.id);
+      await tab.goto(url+"/?sessionId="+session.id);
+      const pane=tab.getByRole("complementary",{name:"右侧文件与浏览器面板"}),grid=pane.getByRole("table",{name:"汇总"}),picker=pane.getByLabel("工作表",{exact:true});
+      await grid.getByRole("cell",{name:"=3+3",exact:true}).waitFor();
+      assert.deepEqual(await picker.locator("option").allTextContents(),["汇总","明细","空表"]);
+      assert.equal(await grid.getByRole("cell",{name:"销售汇总"}).getAttribute("colspan"),"2");
+      for(const value of ["2024-01-01","12.5%","4"])await grid.getByRole("cell",{name:value,exact:true}).waitFor();
+      await picker.selectOption({label:"明细"});const details=pane.getByRole("table",{name:"明细"});
+      await details.getByText("第一项").waitFor();await pane.getByText("仅预览前 200 行、50 列").waitFor();
+      assert.equal(await details.getByRole("row").count(),201);assert.equal(await details.getByRole("columnheader").count(),50);
+      assert.doesNotMatch(await details.textContent()??"",/outside row|outside column/);
+      await picker.selectOption({label:"空表"});await pane.getByText("空工作表",{exact:true}).waitFor();
+      await pane.getByRole("tab",{name:"legacy.xls",exact:true}).click();await grid.getByRole("cell",{name:"12.5%"}).waitFor();
+      await tab.setViewportSize({width:375,height:812});await pane.getByRole("tab",{name:"legacy.xls",exact:true}).click();
+      await grid.getByRole("cell",{name:"销售汇总"}).waitFor();
+      await pane.getByRole("tab",{name:"broken.xlsx",exact:true}).click();await pane.getByRole("alert").getByText("无法读取此 Excel 文件。").waitFor();
     }finally{await tab.close();}
   });
   await t.test("two windows preserve the current draft and recover a conflicting edit",async()=>{

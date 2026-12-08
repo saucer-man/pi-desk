@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { readFile, readdir, realpath, stat, mkdir, open, writeFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { homedir } from "node:os";
-import { resolve, join, basename, relative, extname } from "node:path";
+import { resolve, join, basename, relative } from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { execFile, spawn } from "node:child_process";
@@ -12,7 +12,7 @@ import { statSync } from "node:fs";
 import { Runtime, defaultPreamble } from "./runtime.ts";
 import { openExternal } from "./browser.ts";
 import { versions, sdkVersion, latestRelease } from "./maintenance.ts";
-import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
+import { agentDir, deskDir, directory, inside, safeError, binaryPreview } from "./storage.ts";
 import { git, delegate } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
 import { agentModes, maxRequestBytes } from "./types.ts";
@@ -147,10 +147,15 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if(path==="/api/applications" && method==="GET") { json(res,(await workspaceApplications()).map(({id,name,icon})=>({id,name,icon}))); return; }
   if(resource==="workspaces" && id && action==="open" && method==="POST") {
-    const w=workspace(runtime,id);if(w.remote)throw new Error("SSH 工作区请使用右侧文件面板；本地打开方式不适用于远端目录"); const data=await body(req); const app=(await workspaceApplications()).find(a=>a.id===data.applicationId); if(!app)throw new Error("应用未安装或不可用");
+    const w=workspace(runtime,id);if(w.remote)throw new Error("SSH 工作区请使用右侧文件面板；本地打开方式不适用于远端目录"); const data=await body(req);
+    const file=data.path!==undefined,win=process.platform==="win32";
+    const app=file&&data.applicationId==="default"
+      ? {id:"default",name:"默认应用",command:win?join(process.env.SystemRoot||"C:/Windows","System32/rundll32.exe"):process.platform==="darwin"?"/usr/bin/open":"xdg-open",prefix:win?["shell32.dll,ShellExec_RunDLL"]:[]}
+      : (await workspaceApplications()).find(a=>a.id===data.applicationId);
+    if(!app)throw new Error("应用未安装或不可用");
     const record=data.sessionId?runtime.store.record(text(data.sessionId,100)):undefined;if(record && record.workspaceId!==w.id)throw new Error("会话不属于当前工作区");
-    const file=data.path!==undefined;let cwd=await directory(record?.cwd||w.path),target=cwd;
-    if(file){if(!["file-manager","cursor","vscode"].includes(app.id))throw new Error("此应用不支持打开文件");target=await realpath(resolve(w.path,text(data.path).replace(/^~(?=[/\\]|$)/,homedir())));if(!(await stat(target)).isFile())throw new Error("仅支持打开普通文件");cwd=dirname(target);}
+    let cwd=await directory(record?.cwd||w.path),target=cwd;
+    if(file){if(!["default","file-manager","cursor","vscode"].includes(app.id))throw new Error("此应用不支持打开文件");target=await realpath(resolve(w.path,text(data.path).replace(/^~(?=[/\\]|$)/,homedir())));if(!(await stat(target)).isFile())throw new Error("仅支持打开普通文件");cwd=dirname(target);}
     const location=app.id==="file-manager"&&file?cwd:target;
     const args=[...("prefix" in app?app.prefix||[]:[]),...(app.id==="powershell"?[]:app.id==="gitbash"?[`--cd=${cwd}`]:app.id==="file-manager"&&file&&process.platform==="darwin"?["-R",target]:[location])];
     // Interactive applications must not inherit Electron's Node mode or a hidden window.
@@ -466,9 +471,8 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if(!info.isFile())throw new Error("仅支持普通文件预览");
     const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size};
     if (info.size > 2 * 1024 * 1024) {json(res,{...metadata,unsupported:"文件超过 2 MiB 预览上限"});return;}
-    const content = await readFile(path); const imageType = ({ ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" } as Record<string,string>)[extname(path).toLowerCase()];
-    if(imageType){json(res,{...metadata,image:`data:${imageType};base64,${content.toString("base64")}`});return;}
-    if(content.subarray(0,5).toString()==="%PDF-"){json(res,{...metadata,pdf:content.toString("base64")});return;}
+    const content=await readFile(path),binary=binaryPreview(path,content);
+    if(binary){json(res,{...metadata,...binary});return;}
     try{const text=new TextDecoder("utf-8",{fatal:true}).decode(content);if(text.includes("\0"))throw new Error();let html:string|undefined;if(/\.html?$/i.test(path)){const token=[...runtime.htmlPreviews].find(([,file])=>file===path)?.[0]||randomUUID();runtime.htmlPreviews.set(token,path);if(runtime.htmlPreviews.size>128)runtime.htmlPreviews.delete(runtime.htmlPreviews.keys().next().value!);html=`/preview/${token}/${encodeURIComponent(basename(path))}`;}json(res,{...metadata,text,html});}catch{json(res,{...metadata,unsupported:"此文件格式暂不支持预览"});}return;
   }
   if (resource === "git" && id && method === "GET") {

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, copyFileSync, cpSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve, join, relative, isAbsolute, dirname } from "node:path";
+import { resolve, join, relative, isAbsolute, dirname, extname } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import type { State, SessionRecord, DraftImage } from "./types.ts";
 
@@ -29,6 +29,13 @@ export function serial<T>(key: string, operation: () => Promise<T>, signal?: Abo
   });
 }
 export function inside(root: string, path: string) { const rel = relative(root, path); return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)); }
+export function binaryPreview(path:string, bytes:Buffer) {
+  const ext=extname(path).toLowerCase();
+  const imageType=({".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".gif":"image/gif"} as Record<string,string>)[ext];
+  if(imageType)return {image:`data:${imageType};base64,${bytes.toString("base64")}`};
+  if(bytes.subarray(0,5).toString()==="%PDF-")return {pdf:bytes.toString("base64")};
+  if(ext===".xlsx"||ext===".xls")return {excel:bytes.toString("base64")};
+}
 export function safeError(error: unknown) { if (error && typeof error === "object" && "error" in error) error = error.error; return String(error instanceof Error ? error.message : error).replace(/(?:\bsk-[\w-]+|Bearer\s+\S+)/g, "[redacted]").slice(0, 2000); }
 export async function directory(path: string) { const canonical = await realpath(resolve(path.replace(/^~(?=[/\\]|$)/, homedir()))); if (!(await stat(canonical)).isDirectory()) throw new Error("工作区必须是存在的目录"); return canonical; }
 

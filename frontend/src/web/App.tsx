@@ -8,6 +8,7 @@ import brandLogo from "./pi-desk.svg";
 import { version } from "../../../package.json";
 import { version as piVersion } from "../../../node_modules/@earendil-works/pi-coding-agent/package.json";
 import { renderMarkdown, resolveLink, markdownText, type LinkTarget } from "./lib/links";
+import type { SheetPreview } from "./excel.worker";
 import { api, connect, useApp, CODE_THEMES, type Catalog } from "./store";
 import { agentModes, modeIncludes, maxRequestBytes } from "../../../src/types";
 import type { AgentMode, ModeCatalog, BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftFile, DraftImage, Mode, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
@@ -92,7 +93,7 @@ function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};
 const Markdown=memo(function Markdown({text,base,sessionId}:{text:string;base?:string;sessionId?:string}) {
   const {workspace,folder}=useApp(state=>{const record=state.state?.sessions.find(r=>r.id===(sessionId||state.activeId)),workspace=state.state?.workspaces.find(w=>w.id===(record?.workspaceId||state.workspaceId));return {workspace,folder:base||record?.cwd||workspace?.path||"/"};}),host=useRef<HTMLDivElement>(null);
   const html=useMemo(()=>renderMarkdown(text,folder),[text,folder]);
-  const target=(element:Element)=>{const anchor=element.closest<HTMLAnchorElement>("a");if(!anchor||!host.current?.contains(anchor))return;return resolveLink(anchor.dataset.filePath||anchor.getAttribute("href")||"",folder);};
+  const target=(element:Element):LinkTarget|undefined=>{const anchor=element.closest<HTMLAnchorElement>("a");if(!anchor||!host.current?.contains(anchor))return;return anchor.dataset.filePath?{kind:"file",path:anchor.dataset.filePath}:resolveLink(anchor.getAttribute("href")||"",folder);};
   const click=(e:React.MouseEvent<HTMLDivElement>)=>{if(e.button>1)return;
     const button=(e.target as Element).closest<HTMLButtonElement>("button[data-copy-code]");
     if(button){const code=button.closest("figure")?.querySelector("pre code");if(code)void copyText(code.textContent||"").then(()=>{button.textContent=t("已复制");}).catch(useApp.getState().fail);return;}
@@ -286,10 +287,10 @@ function OpenWith({workspace,record,filePath,asMenu=false}:{workspace?:Workspace
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),5000);return()=>clearTimeout(timer);},[notice]);
   const selected=apps.find(app=>app.id===choice)||(file?apps.find(app=>app.id==="vscode")||apps.find(app=>app.id==="cursor"):undefined)||apps[0];
   const target=file?t("文件"):t("工作区"),label=file?t("用 {0} 打开", selected?.name||t("默认应用")):t("使用{0}打开工作区", selected?.name||t("默认应用")),remoteMessage=file?t("SSH 文件暂不支持用本机应用打开"):t("SSH 工作区请使用右侧文件面板");
-  const open=async(id:string)=>{if(!workspace||pending)return;const name=apps.find(app=>app.id===id)?.name||t("应用");setPending(true);setNotice(t("正在启动 {0}…", name));try{await api(`/workspaces/${workspace.id}/open`,{applicationId:id,sessionId:record?.id,...(filePath?{path:filePath}:{})});if(!asMenu){setChoice(id);localStorage.setItem(storageKey,id);}setNotice(t("已请求在 {0} 中打开{1}", name, target));}catch(error){setNotice("");useApp.getState().fail(error);void api<typeof apps>("/applications").then(value=>setApps(file?value.filter(app=>["file-manager","cursor","vscode"].includes(app.id)):value)).catch(()=>{});}finally{setPending(false);}};
+  const open=async(id:string)=>{if(!workspace||pending)return;const name=id==="default"?t("默认应用"):apps.find(app=>app.id===id)?.name||t("应用");setPending(true);setNotice(t("正在启动 {0}…", name));try{await api(`/workspaces/${workspace.id}/open`,{applicationId:id,sessionId:record?.id,...(filePath?{path:filePath}:{})});if(!asMenu){setChoice(id);localStorage.setItem(storageKey,id);}setNotice(t("已请求在 {0} 中打开{1}", name, target));}catch(error){setNotice("");useApp.getState().fail(error);void api<typeof apps>("/applications").then(value=>setApps(file?value.filter(app=>["file-manager","cursor","vscode"].includes(app.id)):value)).catch(()=>{});}finally{setPending(false);}};
   const image=(app?:typeof selected)=>app?.icon?<img src={app.icon} width={18} height={18} alt=""/>:app?.id==="powershell"?<TerminalSquare size={18}/>:<FolderOpen size={18}/>;
   if(asMenu)return <>
-    <MenuItem disabled={!selected} onClick={()=>selected&&void open(selected.id)}>{t("用默认应用打开")}</MenuItem>
+    <MenuItem disabled={pending} onClick={()=>void open("default")}>{t("用默认应用打开")}</MenuItem>
     <MenuItem disabled={!apps.some(app=>app.id==="file-manager")} onClick={()=>void open("file-manager")}>{t("在资源管理器打开")}</MenuItem>
   </>;
   return <div className={css["open-with-container"]}><div className={css["open-with"]} role="group" aria-label={t("打开方式")}><button aria-label={label} title={workspace?.remote?remoteMessage:label} disabled={pending||!selected||!workspace||Boolean(workspace.remote)} onClick={()=>selected&&void open(selected.id)}>{pending?<LoaderCircle size={16} className={css.spin}/>:image(selected)}</button><Menu label={t("选择打开方式")} className={css["open-with-menu"]} trigger={<ChevronDown size={12}/>}>{apps.map(app=><MenuItem key={app.id} disabled={pending||!workspace||Boolean(workspace.remote)} title={workspace?.remote?remoteMessage:undefined} selected={selected?.id===app.id} onClick={()=>void open(app.id)}>{image(app)}{app.name}{selected?.id===app.id?t("（默认）"):""}</MenuItem>)}{!apps.length&&<MenuLabel>{t("未检测到可用应用")}</MenuLabel>}</Menu></div>{notice&&<span className={css["open-with-status"]} role="status">{notice}</span>}</div>;
@@ -475,8 +476,32 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   const [conflict,setConflict]=useState(false);
   const [model, setModel] = useState("");const [thinking,setThinking]=useState<string>();const [changing,setChanging]=useState(false);
   const composerArea = useRef<HTMLDivElement>(null);
-  const scroll = useRef<HTMLDivElement>(null); const follow = useRef(true); const navigatingUntil=useRef(0); const attach = useRef<HTMLInputElement>(null); const insertFiles=useRef<((files:File[])=>void)|null>(null); const draftRef = useRef(""); const pendingNew = useRef<string | undefined>(undefined);
+  const scroll = useRef<HTMLDivElement>(null); const follow = useRef(true),lastTop=useRef(0),returnFrame=useRef(0); const attach = useRef<HTMLInputElement>(null); const insertFiles=useRef<((files:File[])=>void)|null>(null); const draftRef = useRef(""); const pendingNew = useRef<string | undefined>(undefined);
   const [atBottom,setAtBottom]=useState(true);
+  const pauseFollow=()=>{
+    cancelAnimationFrame(returnFrame.current);returnFrame.current=0;follow.current=false;
+    const el=scroll.current;if(el)setAtBottom(el.scrollHeight-el.scrollTop-el.clientHeight<100);
+  };
+  const interruptReturn=()=>{if(returnFrame.current)pauseFollow();};
+  const backToLatest=()=>{
+    const el=scroll.current;if(!el)return;
+    follow.current=true;setAtBottom(true);
+    const start=el.scrollTop,started=performance.now();
+    const move=(now:number)=>{
+      const progress=Math.max(0,Math.min(1,(now-started)/320)),bottom=el.scrollHeight-el.clientHeight;
+      el.scrollTop=start+(bottom-start)*(1-(1-progress)**3);
+      const reached=Math.abs(bottom-el.scrollTop)<=1;
+      if(reached)el.scrollTop=bottom;
+      lastTop.current=el.scrollTop;
+      returnFrame.current=progress<1&&!reached?requestAnimationFrame(move):0;
+    };
+    if(matchMedia("(prefers-reduced-motion: reduce)").matches){el.scrollTop=el.scrollHeight;lastTop.current=el.scrollTop;}
+    else returnFrame.current=requestAnimationFrame(move);
+  };
+  useLayoutEffect(()=>{
+    follow.current=true;lastTop.current=0;setAtBottom(true);
+    return ()=>{cancelAnimationFrame(returnFrame.current);returnFrame.current=0;};
+  },[record?.id]);
   useEffect(() => {
     setQueueDrag(undefined);
     const id = record?.id;
@@ -491,7 +516,7 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
       const empty={text:"",images:[],files:[]}; draftBuffers.set(id,{value:empty,saved:draftKey(empty),version:0}); setComposerReady(id); return flush;
     }
     const controller=new AbortController();
-    setComposerReady(""); follow.current=true;
+    setComposerReady("");
     void api<ComposerDraft & {version:number}>(`/sessions/${id}/composer`,undefined,"GET",controller.signal).then(remote=>{
       if(controller.signal.aborted)return;
       const local=draftBuffers.get(id);
@@ -528,9 +553,13 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   };
   useEffect(()=>{
     const el=scroll.current,content=el?.firstElementChild;if(!el||!content)return;
-    const observer=new ResizeObserver(()=>{if(follow.current)el.scrollTop=el.scrollHeight;setAtBottom(el.scrollHeight-el.scrollTop-el.clientHeight<100);});
+    const observer=new ResizeObserver(()=>{
+      if(returnFrame.current)return;
+      if(follow.current){el.scrollTop=el.scrollHeight;lastTop.current=el.scrollTop;}
+      setAtBottom(follow.current||el.scrollHeight-el.scrollTop-el.clientHeight<100);
+    });
     observer.observe(el);observer.observe(content);return()=>observer.disconnect();
-  },[app.loading,Boolean(snapshot?.messages.length||app.history?.length)]);
+  },[record?.id,app.loading,Boolean(snapshot?.messages.length||app.history?.length)]);
   const childRecords = record ? app.state?.sessions.filter(s => s.parentId === record.id && s.status === "running") || [] : [];
   const questions = record ? app.requests.filter(request => questionSessions(request, app.state?.sessions).some(r => r.id === record.id)) : [];
   const question = questions.find(request => request.id === questionTarget?.id) ?? questions[0];
@@ -646,31 +675,38 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   },[messages]);
   return <section id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench" className={classes("conversation")} hidden={app.page!=="workbench"}>
     <div className={css["message-stage"]}>
-    {!loadingHistory&&<ConversationOutline key={record?.id} messages={messages} scroll={scroll} onNavigate={()=>{follow.current=false;navigatingUntil.current=performance.now()+1000;}}/>}
-    <div className={classes("messages")} ref={scroll} onScroll={() => { const el = scroll.current!,bottom=el.scrollHeight-el.scrollTop-el.clientHeight<100;setAtBottom(bottom);if(performance.now()>=navigatingUntil.current)follow.current=bottom; }}>
+    {!loadingHistory&&<ConversationOutline key={record?.id} messages={messages} scroll={scroll} onNavigate={pauseFollow}/>}
+    <div className={classes("messages")} ref={scroll} data-at-bottom={atBottom||undefined} onWheel={interruptReturn} onPointerDown={interruptReturn} onKeyDown={interruptReturn} onScroll={e=>{
+      const el=e.currentTarget,gap=el.scrollHeight-el.scrollTop-el.clientHeight;
+      if(!returnFrame.current){
+        if(gap<=1)follow.current=true;
+        else if(el.scrollTop<lastTop.current)follow.current=false;
+        setAtBottom(follow.current||gap<100);
+      }
+      lastTop.current=el.scrollTop;
+    }}>
       {loadingHistory ? <Empty icon={LoaderCircle} title={t("正在加载会话…")} /> : !messages.length ? <div className={classes("welcome")}><h1>{t("从想法，到实现")}</h1>{!record&&workspace&&<section className={css["workspace-history"]} aria-label={t("{0} 的历史会话", workspace.name)}><header><h2>{t("历史会话")}</h2><span>{history.length} {t("个")}</span></header>{history.length?<><div className={css["workspace-history-list"]} role="radiogroup" aria-label={t("选择历史会话")}>{history.slice(0,historyLimit).map(session=><label key={session.id} title={session.title}><input type="radio" name="workspace-history" aria-label={t("打开会话：{0}", session.title)} checked={app.activeId===session.id} onChange={()=>void app.select(session.id)}/><span>{session.title}</span><small>{relativeTime(session.updatedAt)}</small></label>)}</div>{history.length>historyLimit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多历史会话", workspace.name)} onClick={()=>onHistoryLimitChange(historyLimit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {history.length-historyLimit} {t("条）")}</Button>}{historyLimit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的历史会话", workspace.name)} onClick={()=>onHistoryLimitChange(10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>:<p>{t("这个工作区还没有历史会话。")}</p>}</section>}</div> : <div className={classes("message-column")}>{rounds.map((round,index)=>{
         if(round[0].role==="compactionSummary")return <Message key={round[0].entryId||round[0].timestamp} message={round[0]} calls={calls} results={results}/>;
         const last=round.findLast(m=>m.role==="assistant"),finished=index<rounds.length-1||!busy;
-        const replies:DisplayMessage[]=[],process:DisplayMessage[]=[];
-        for(const message of round){
-          if(message.role==="user")continue;
-          if(message.role!=="assistant"){process.push(message);continue;}
-          const parts=typeof message.content==="string"?[{type:"text",text:message.content}]:message.content;
-          if(message!==last && message.errorMessage && parts.every(p=>p.type==="text"&&!p.text?.trim())){process.push(message);continue;}
-          const body=parts.filter(p=>p.type==="image"||p.type==="text"&&p.text?.trim());
-          const activity=parts.filter(p=>p.type!=="text"&&p.type!=="image");
-          if(body.length||message.errorMessage)replies.push({...message,content:body});
-          if(activity.length)process.push({...message,content:activity,errorMessage:undefined,manuallyExcluded:body.length||message.errorMessage?undefined:message.manuallyExcluded});
-        }
+        const output=round.filter(m=>m.role!=="user").map(message=>{
+          const parts=traceParts(message),activity=parts.some(p=>p.type!=="text"&&p.type!=="image");
+          const reply=message.role==="assistant"&&(parts.some(p=>p.type==="image"||p.type==="text"&&p.text?.trim())||Boolean(message.errorMessage&&(message===last||activity)));
+          return {message,reply,activity:activity||!reply};
+        });
         const status=!finished?t("正在处理"):last?.stopReason==="aborted"||record?.status==="paused"&&index===rounds.length-1?t("已暂停"):(last?.stopReason==="length"||index===rounds.length-1&&record?.outcome==="truncated")?t("达到输出上限"):last?.errorMessage||record?.status==="error"&&index===rounds.length-1?t("需要处理"):t("已完成");
         const start=(round[0].role==="user"?round[0]:messages.slice(0,messages.indexOf(round[0])).findLast(m=>m.role==="user"))?.timestamp,end=last?.completedAt??(last?.timestamp!==undefined&&last.durationMs!==undefined?last.timestamp+last.durationMs:undefined);
         const elapsed=index===rounds.length-1&&snapshot?.metrics.durationMs!==undefined&&end!==undefined&&Date.parse(snapshot.metrics.endedAt||"")>=end?snapshot.metrics.durationMs:start!==undefined&&end!==undefined&&end>=start?end-start:undefined;
         const duration=elapsed===undefined?"":elapsed<60000?t("{0} 秒", Math.max(1,Math.round(elapsed/1000))):t("{0} 分 {1} 秒", Math.floor(elapsed/60000), Math.floor(elapsed%60000/1000));
         const label=`${status}${finished&&duration?t("，用时 {0}", duration):""}`;
-        const render=(message:ChatMessage,i:number,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} footer={footer} busy={busy} calls={calls} results={results}/>;
-        return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>{round.filter(m=>m.role==="user").map((m,i)=>render(m,i))}{process.length>0?<details className={css["turn-process"]} open={!finished}><summary className={css["turn-status"]} aria-label={t("{0}，展开或收起执行过程", label)}>{label}<ChevronDown size={12}/></summary><div className={css["turn-process-body"]}>{process.map((m,i)=>render(m,i))}</div></details>:replies.length>0&&<div className={css["turn-status"]}>{label}</div>}{replies.map((reply,i)=>render(reply,i,finished&&i===replies.length-1&&last?.timestamp===reply.timestamp?round:undefined))}</div>;
+        const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
+        return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>
+          {round[0].role==="user"&&render(round[0],0)}
+          {output.length>0&&<TurnOutput label={label} finished={finished} hasActivity={output.some(item=>item.activity)}>
+            {output.map(({message,reply},i)=>render(message,i,!reply,finished&&reply&&message===last?round:undefined))}
+          </TurnOutput>}
+        </div>;
       })}{busy && (snapshot?.execution?.retry || !rounds.at(-1)?.some(m=>m.role==="assistant" && (m.errorMessage || m.content?.length))) && <RunningIndicator retry={snapshot?.execution?.retry}/>}</div>}
-    </div>{!atBottom&&messages.length>0&&<Button className={css["jump-latest"]} variant="outline" size="sm" onClick={()=>{follow.current=true;navigatingUntil.current=0;scroll.current!.scrollTop=scroll.current!.scrollHeight;setAtBottom(true);}}><ChevronDown size={14}/>{t("回到最新")}</Button>}</div>
+    </div>{messages.length>0&&<Button className={css["jump-latest"]} data-visible={!atBottom||undefined} disabled={atBottom} variant="outline" size="sm" onClick={backToLatest}><ChevronDown size={14}/>{t("回到最新")}</Button>}</div>
     {childRecords.length > 0 && <div className={classes("child-strip")}><GitFork size={14} /><span>{t("子任务")}</span>{childRecords.map(child => <SubagentEntry key={child.id} child={child} compact/>)}</div>}
     <div ref={composerArea} className={classes("composer-area")}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label={t("任务项目、运行模式与角色")}><Menu label={t("选择工作区")} buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||t("选择工作区")}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>{t("切换项目以新建任务")}</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>{t("添加工作区")}</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)openWorkspace(w.id);}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label={t("选择角色")} buttonProps={{disabled:busy||sending||changingRole,title:busy?t("等待当前运行结束后切换角色"):role?.name}} trigger={<><span>{role ? t("角色：{0}", role.id==="default"?defaultRoleName:role.name) : defaultRoleName}</span><ChevronDown size={12}/></>}>
       <MenuItem selected={!role} onClick={()=>void changeRole()}>{defaultRoleName}</MenuItem>
@@ -765,7 +801,13 @@ function ToolCall({call,result,running}:{call?:Content;result?:ChatMessage;runni
     {result&&<><pre>{t("执行结果")}{"\n"}{parts.map(p=>p.text||"").join("\n")||t("（无文本输出）")}</pre>{parts.filter(p=>p.type==="image").map((p,i)=><ImagePreview key={i} src={`data:${p.mimeType};base64,${p.data}`} alt={t("工具返回图片")}/>)}</>}
   </details>;
 }
-function Message({message,execution,footer,busy,calls,results,sessionId,readOnly,canResend}:{message:DisplayMessage;execution?:ExecutionState;footer?:ChatMessage[];busy?:boolean;calls:Map<string,Content>;results:Map<string,ChatMessage>;sessionId?:string;readOnly?:boolean;canResend?:boolean}) {
+function TurnOutput({label,finished,hasActivity,children}:{label:string;finished:boolean;hasActivity:boolean;children:ReactNode}) {
+  const id=useId(),[expanded,setExpanded]=useState(!finished);
+  useLayoutEffect(()=>setExpanded(!finished),[finished]);
+  return <>{hasActivity?<button type="button" className={css["turn-status"]} aria-expanded={expanded} aria-controls={id} aria-label={t("{0}，展开或收起执行过程",label)} onClick={()=>setExpanded(!expanded)}>{label}<ChevronDown size={12}/></button>:<div className={css["turn-status"]}>{label}</div>}
+    <div id={id} className={css["turn-output"]} data-collapsed={!expanded||undefined}>{children}</div></>;
+}
+function Message({message,execution,footer,busy,calls,results,sessionId,readOnly,canResend,activityOnly}:{message:DisplayMessage;execution?:ExecutionState;footer?:ChatMessage[];busy?:boolean;calls:Map<string,Content>;results:Map<string,ChatMessage>;sessionId?:string;readOnly?:boolean;canResend?:boolean;activityOnly?:boolean}) {
   const [copied,setCopied]=useState(false);const [action,setAction]=useState<"edit"|"delete"|"exclude">();const [text,setText]=useState("");const [pending,setPending]=useState(false);const [error,setError]=useState("");
   const parts:Content[]=typeof message.content==="string"?[{type:"text",text:message.content}]:message.content||[];
   const streaming=execution?.streaming?.timestamp===message.timestamp?execution?.streaming:undefined;
@@ -774,7 +816,7 @@ function Message({message,execution,footer,busy,calls,results,sessionId,readOnly
   const mutate=async(resend=false)=>{const app=useApp.getState();if(!action||!message.entryId||pending)return;setPending(true);setError("");try{await api(`/sessions/${app.activeId}/message`,{operation:resend?"resend":action,entryId:message.entryId,text:action==="edit"?text:undefined});setAction(undefined);await app.refresh();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   if(message.role==="compactionSummary")return <details className={css["compaction-divider"]} data-message-role={message.role} data-message-id={message.entryId}><summary aria-label={t("上下文已压缩，展开或收起压缩摘要")}><span className={css["compaction-label"]}><ChevronRight size={14}/><strong>{t("上下文已压缩")}</strong>{message.tokensBefore!==undefined&&<span>{t("· 压缩前")} {message.tokensBefore.toLocaleString(document.documentElement.lang)}</span>}{message.estimatedTokensAfter!==undefined&&<span>{t("· 压缩后约")} {message.estimatedTokensAfter.toLocaleString(document.documentElement.lang)}</span>}{message.timestamp!==undefined&&<time dateTime={new Date(message.timestamp).toISOString()}>· {new Date(message.timestamp).toLocaleString(document.documentElement.lang,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})}</time>}</span></summary><div className={css["compaction-summary"]}><Markdown text={message.summary||""}/></div></details>;
   if(message.role==="toolResult")return calls.has(message.toolCallId||"")?null:<ToolCall result={message}/>;
-  return <article className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>{t("思考过程")}<ChevronDown size={12}/></summary><Markdown text={part.thinking||""} sessionId={sessionId}/></details>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt={t("消息附件")}/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> {t("· 连续出现")} {message.errorCount} {t("次")}</small>}</p>}</div>
+  return <article data-activity-only={activityOnly||undefined} className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>{t("思考过程")}<ChevronDown size={12}/></summary><Markdown text={part.thinking||""} sessionId={sessionId}/></details>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt={t("消息附件")}/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> {t("· 连续出现")} {message.errorCount} {t("次")}</small>}</p>}</div>
     {message.manuallyExcluded&&<p className={css["excluded-note"]}>{t("已从上下文排除")}</p>}
     {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?t("用户消息操作"):t("回复操作")}><IconButton icon={copied?Check:Copy} label={copied?t("已复制"):t("复制")} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label={t("编辑")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label={t("删除")} disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label={t("从上下文中排除")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={t("从此{0}创建分支", noun)} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{new Date(message.timestamp).toLocaleString(document.documentElement.lang,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false})}</time>}</span></div>}
     <Dialog open={Boolean(action)} onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?t("编辑{0}", noun):action==="delete"?t("删除{0}", noun):t("从上下文中排除")}</DialogTitle><DialogDescription>{action==="edit"?canResend?t("保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。"):t("保存后，后续轮次将使用修改后的内容，不会自动重新执行。"):action==="delete"?t("从当前对话及后续上下文移除这条{0}。Pi 原始历史记录仍会保留。", noun):t("保留这条{0}在页面中的显示，后续模型请求不再使用它。", noun)}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={t("{0}内容", noun)} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>{t("取消")}</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?t("正在保存…"):action==="edit"?t("保存修改"):action==="delete"?t("确认删除"):t("确认排除")}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>{t("保存并重发")}</Button>}</DialogFooter></DialogContent></Dialog>
@@ -853,7 +895,7 @@ function Trajectory() {
   const close=()=>{setSelectedId(undefined);requestAnimationFrame(()=>{if(anchor.current?.isConnected)anchor.current.focus({preventScroll:true});});};
   return <section id="panel-trajectory" role="tabpanel" aria-labelledby="tab-trajectory" className={classes("trajectory")} aria-label={t("轨迹")}><div className={css["trace-controls"]}><span>{search?`${filtered.length} / ${rows.length}`:rows.length} {t("条记录")}</span><div className={css["trace-search"]}><Search size={14}/><Input aria-label={t("搜索轨迹")} placeholder={t("搜索")} value={search} onChange={e=>setSearch(e.target.value)}/></div></div><div className={css["trace-body"]} ref={bodyRef}><div className={css["trace-rows"]} role="list" aria-label={t("轨迹记录")}>{!filtered.length&&<Empty icon={Workflow} title={search?t("没有匹配的记录"):t("当前会话暂无轨迹")}><p>{t("发送任务后，可在这里检查模型消息与工具调用。")}</p></Empty>}{filtered.slice(0,visible).map(row=><div className={css["trace-row"]} role="listitem" key={row.id}><button type="button" data-trace-id={row.id} className={selected?.id===row.id?css["trace-selected"]:undefined} aria-expanded={selected?.id===row.id} title={row.label.slice(0,1000)} onClick={e=>{anchor.current=e.currentTarget;if(selected?.id===row.id)close();else setSelectedId(row.id);}}><small className={css["trace-round"]}>{row.round?t("第 {0} 轮", row.round):""}</small><span className={classes(`trace-kind kind-${row.kind}`)}>{row.kind}</span><span className={css["trace-label"]}>{row.label}</span>{measured(row.duration)&&<small className={css["trace-duration"]}>{time(row.duration)}</small>}</button></div>)}{filtered.length>visible&&<Button variant="ghost" onClick={()=>setVisible(n=>n+200)}>{t("加载更多（剩余")} {filtered.length-visible} {t("条）")}</Button>}</div>{selected&&wide&&<><ResizeHandle label={t("调整轨迹详情宽度")} value={detailWidth} min={280} max={640} direction={-1} onChange={setDetailWidth}/><aside className={css["trace-detail"]} style={{width:detailWidth}} ref={detailRef} tabIndex={-1} aria-label={t("轨迹详情")} onKeyDown={e=>{if(e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();close();}}}><TraceDetail key={selected.id} row={selected} onClose={close}/></aside></>}</div><Dialog open={Boolean(selected&&!wide)} onOpenChange={open=>{if(!open)close();}}><DialogContent className={css["trace-detail-dialog"]}><DialogHeader><DialogTitle>{t("轨迹详情")}</DialogTitle><DialogDescription>{t("已保存的 Pi 消息与运行事件")}</DialogDescription></DialogHeader>{selected&&<TraceDetail key={selected.id} row={selected}/>}</DialogContent></Dialog></section>;
 }
-type FileData={path:string;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdf?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
+type FileData={path:string;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdf?:string;excel?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
 function inspectorLayout(id?:string){try{const saved=JSON.parse(localStorage.getItem("pi-desk.layout."+id)||"{}");return {paths:Array.isArray(saved.paths)?saved.paths.filter((p:unknown)=>typeof p==="string").slice(0,20) as string[]:[],active:typeof saved.active==="string"&&(!saved.tab||saved.tab==="files")?saved.active:"",view:saved.view==="source"?"source":"preview",expanded:Array.isArray(saved.expanded)?saved.expanded.filter((p:unknown)=>typeof p==="string").slice(0,100) as string[]:[]};}catch{return {paths:[] as string[],active:"",view:"preview",expanded:[] as string[]};}}
 const normalizeFile=(file:FileData)=>({...file,path:file.path.replace(/\\/g,"/"),entries:file.entries?.map(entry=>({...entry,path:entry.path.replace(/\\/g,"/")}))});
 function PdfPreview({base64}:{base64:string}){
@@ -861,6 +903,32 @@ function PdfPreview({base64}:{base64:string}){
   return url?<iframe className={css["pdf-preview"]} title={t("PDF 文件预览")} src={url}/>:null;
 }
 interface BrowserTab {id:string;title:string;url:string;requestedUrl?:string}
+function ExcelPreview({base64}:{base64:string}) {
+  const [index,setIndex]=useState<number>(),[sheet,setSheet]=useState<SheetPreview>(),[error,setError]=useState("");
+  useEffect(()=>{
+    const worker=new Worker(new URL("./excel.worker.ts",import.meta.url),{type:"module"});
+    const stop=()=>{clearTimeout(timer);worker.onmessage=null;worker.onerror=null;worker.terminate();};
+    const timer=setTimeout(()=>{stop();setError("工作簿解析超时。");},10000);
+    worker.onmessage=({data}:MessageEvent<SheetPreview|{error:string}>)=>{
+      stop();if("error" in data)setError(data.error);else setSheet(data);
+    };
+    worker.onerror=event=>{event.preventDefault();stop();setError("无法读取此 Excel 文件。");};
+    worker.postMessage({base64,index:index??0});
+    return stop;
+  },[base64,index]);
+  const loading=!sheet||index!==undefined&&sheet.index!==index;
+  return <div className={css["excel-preview"]}>
+    <div key={index} className={css["excel-grid"]}>{error?<p className={css["file-error"]} role="alert">{t(error)}</p>:
+      loading?<p className={css["file-loading"]} role="status">{t("正在读取…")}</p>:
+      !sheet.rows.length?<p className={css["file-loading"]}>{t("空工作表")}</p>:
+      <table aria-label={sheet.sheets.find(s=>s.index===sheet.index)?.name}><thead><tr><td/>{sheet.columns.map(col=><th scope="col" key={col}>{col}</th>)}</tr></thead>
+        <tbody>{sheet.rows.map((row,r)=><tr key={r}><th scope="row">{r+1}</th>{row.map((cell,c)=>cell&&<td key={c} rowSpan={cell.rowSpan} colSpan={cell.colSpan}>{cell.text}</td>)}</tr>)}</tbody></table>}
+    </div>
+    {sheet&&<footer><label>{t("工作表")} <select aria-label={t("工作表")} value={index??sheet.index} onChange={e=>{setError("");setIndex(Number(e.target.value));}}>
+      {sheet.sheets.map(s=><option key={s.index} value={s.index}>{s.name}</option>)}</select></label>
+      {!error&&!loading&&sheet.truncated&&<small>{t("仅预览前 200 行、50 列")}</small>}</footer>}
+  </div>;
+}
 function BrowserPanel({tab,onTabs,onCapture}:{tab:BrowserTab;onTabs:(tabs:BrowserTab[])=>void;onCapture:(capture:ComposerCapture)=>void}) {
   const selected=tab.id;const [address,setAddress]=useState(""),[available,setAvailable]=useState(true),[error,setError]=useState(""),[pending,setPending]=useState(false);
   const [frame,setFrame]=useState<{id:string;url:string;image:string;width:number;height:number}>();
@@ -928,7 +996,8 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   const app=useApp(),browserEnabled=app.state?.preferences.pluginOverrides?.["builtin:browser"]!==false;
   const [selectedPanel,setPanel]=useState("start"),[filesOpen,setFilesOpen]=useState(false),[browsers,setBrowsers]=useState<BrowserTab[]>([]);
   const [files,setFiles]=useState<(FileData&{id:string;version:number})[]>([]),[active,setActive]=useState(""),[directories,setDirectories]=useState<Record<string,FileData>>({}),[expanded,setExpanded]=useState<string[]>([]),[fileView,setFileView]=useState("preview"),[error,setError]=useState(""),[pending,setPending]=useState(false),[loadingDirs,setLoadingDirs]=useState<string[]>([]),[ready,setReady]=useState("");
-  const openingFile=request?.path&&workspace?.id===request.workspaceId&&(!workspace.remote||workspace.remote.connected);
+  const connected=!workspace?.remote||workspace.remote.connected;
+  const openingFile=request?.path&&workspace?.id===request.workspaceId;
   const lastBrowser=browserEnabled?browsers.at(-1):undefined;
   const defaultPanel=openingFile||files.length?"file":filesOpen?"files":lastBrowser?`browser:${lastBrowser.id}`:"start";
   const panel=selectedPanel==="start"?defaultPanel:selectedPanel;
@@ -990,28 +1059,38 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   useEffect(()=>{
     ++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);setDirectories({});setError("");setLoadingDirs([]);setPending(false);
     if(!workspace)return;
-    if(workspace.remote&&!workspace.remote.connected){setError(t("SSH 未连接，连接后可浏览远端文件。"));return;}
     const saved=inspectorLayout(workspace.id),tabs=saved.paths.map(p=>({path:p.replace(/\\/g,"/"),id:localId(),version:0}));
     setFiles(tabs);setActive((tabs.find(f=>f.path===saved.active.replace(/\\/g,"/"))||tabs.at(-1))?.id||"");
     setFileView(saved.view);setExpanded(saved.expanded);setReady(workspace.id);
     return()=>{epoch.current++;};
-  },[workspace?.id,workspace?.remote?.connected]);
+  },[workspace?.id]);
   useEffect(()=>{
     if(ready!==workspace?.id||request)return;
-    if(!pending && panel==="file"&&file?.version===0)void open(file.path);
-  },[panel,active,ready,request,file?.version,pending]);
+    if(connected&&!pending&&panel==="file"&&file?.version===0)void open(file.path);
+  },[panel,active,ready,request,file?.version,pending,connected]);
   useEffect(()=>{
-    if(ready && ready===workspace?.id && (panel==="files" || panel==="file"&&showTree)){
+    if(connected&&!pending&&ready && ready===workspace?.id && (panel==="files" || panel==="file"&&showTree)){
       for(const dir of ["",...expanded.filter(Boolean)])if(!directories[dir]&&!loadingDirs.includes(dir))void loadDirectory(dir);
     }
-  },[panel,showTree,ready,expanded]);
-  useEffect(()=>{if(workspace&&ready===workspace.id)localStorage.setItem("pi-desk.layout."+workspace.id,JSON.stringify({tab:"files",paths:files.map(f=>f.path).slice(-20),active:path,view:fileView,expanded}));},[workspace?.id,ready,files,active,fileView,expanded]);
+  },[panel,showTree,ready,expanded,connected,pending]);
+  const saveLayout=(tabs=files,selectedPath=path)=>{if(workspace&&ready===workspace.id)localStorage.setItem("pi-desk.layout."+workspace.id,JSON.stringify({tab:"files",paths:tabs.map(f=>f.path).slice(-20),active:selectedPath,view:fileView,expanded}));};
+  useEffect(()=>saveLayout(),[workspace?.id,ready,files,active,fileView,expanded]);
   useEffect(()=>{if(request&&request.workspaceId===workspace?.id&&ready===workspace.id){if(!request.path){setFilesOpen(true);setPanel("files");}void open(request.path);onRequestHandled?.();}},[request,ready,workspace?.id]);
   const absolute=path&&workspace?(resolveLink(path,workspace.path) as {path?:string})?.path||path:workspace?.path||"";
   const shownPath=workspace?.path.includes("\\")?absolute.replace(/\//g,"\\"):absolute;
-  const closeFile=(id:string)=>{selection.current++;setPending(false);setError("");setFiles(value=>value.filter(f=>f.id!==id));if(id===active){const index=files.findIndex(f=>f.id===id);const next=files[index-1]?.id||files[index+1]?.id||"";setActive(next);if(!next&&panel==="file")setPanel("start");}};
-  const select=(id:string)=>{if(app.agentTab)useApp.setState({followBrowser:false});if(id)setActive(id);else setFilesOpen(true);setPanel(id?"file":"files");selection.current++;setPending(false);setError("");};
-  const tree=(directory:string):ReactNode=><ul className={css["file-tree"]}>{directories[directory]?.entries?.map(entry=><li key={entry.path}><button className={classes(`file-row ${entry.path===path?"file-row-active":""}`)} title={entry.path} data-resource-path={entry.directory?undefined:entry.path} aria-current={entry.path===path?"true":undefined} aria-expanded={entry.directory?expanded.includes(entry.path):undefined} aria-busy={loadingDirs.includes(entry.path)} onClick={()=>{setError("");if(entry.directory){setExpanded(value=>value.includes(entry.path)?value.filter(p=>p!==entry.path):[...value,entry.path]);}else void open(entry.path);}}>{entry.directory&&<ChevronRight size={12} className={css["folder-chevron"]}/>} {loadingDirs.includes(entry.path)?<LoaderCircle size={16} className={css.spin}/>:entry.directory?(expanded.includes(entry.path)?<FolderOpen size={16}/>:<Folder size={16}/>):<File size={16}/>}<span>{entry.name}</span></button>{entry.directory&&expanded.includes(entry.path)&&(directories[entry.path]?tree(entry.path):!loadingDirs.includes(entry.path)&&<p className={css["file-tree-note"]}>{t("无法读取目录，请刷新后重试。")}</p>)}</li>)}{directories[directory]?.entries?.length===0&&<li className={css["file-tree-note"]}>{t("空文件夹")}</li>}</ul>;
+  const closeFile=(id:string)=>{
+    if(files.length===1&&!filesOpen&&!lastBrowser&&onClose){saveLayout([],"");onClose();return;}
+    selection.current++;setPending(false);setError("");setFiles(value=>value.filter(f=>f.id!==id));
+    if(id===active){const index=files.findIndex(f=>f.id===id);const next=files[index-1]?.id||files[index+1]?.id||"";setActive(next);if(!next&&panel==="file")setPanel("start");}
+  };
+  const select=(id:string)=>{
+    if(app.agentTab)useApp.setState({followBrowser:false});if(id)setActive(id);else setFilesOpen(true);
+    setPanel(id?"file":"files");selection.current++;setPending(false);setError("");
+    const tab=files.find(f=>f.id===id);
+    if(!connected&&(!id||tab?.version===0))void open(tab?.path||"");
+  };
+  const previewError=error||(panel==="file"&&(file?.error||(!connected&&!pending&&file?.version===0&&t("SSH 未连接，连接后可浏览远端文件。"))));
+  const tree=(directory:string):ReactNode=><ul className={css["file-tree"]}>{directories[directory]?.entries?.map(entry=><li key={entry.path}><button className={classes(`file-row ${entry.path===path?"file-row-active":""}`)} title={entry.path} data-resource-path={entry.directory?undefined:entry.path} aria-current={entry.path===path?"true":undefined} aria-expanded={entry.directory?expanded.includes(entry.path):undefined} aria-busy={loadingDirs.includes(entry.path)} onClick={()=>{setError("");if(entry.directory){if(!connected&&!expanded.includes(entry.path)&&!directories[entry.path])void loadDirectory(entry.path);setExpanded(value=>value.includes(entry.path)?value.filter(p=>p!==entry.path):[...value,entry.path]);}else void open(entry.path);}}>{entry.directory&&<ChevronRight size={12} className={css["folder-chevron"]}/>} {loadingDirs.includes(entry.path)?<LoaderCircle size={16} className={css.spin}/>:entry.directory?(expanded.includes(entry.path)?<FolderOpen size={16}/>:<Folder size={16}/>):<File size={16}/>}<span>{entry.name}</span></button>{entry.directory&&expanded.includes(entry.path)&&(directories[entry.path]?tree(entry.path):!loadingDirs.includes(entry.path)&&<p className={css["file-tree-note"]}>{t("无法读取目录，请刷新后重试。")}</p>)}</li>)}{directories[directory]?.entries?.length===0&&<li className={css["file-tree-note"]}>{t("空文件夹")}</li>}</ul>;
   return <aside ref={inspectorRef} className={css.inspector} aria-label={t("右侧文件与浏览器面板")} onKeyDown={e=>{if(e.key==="Escape"&&panel==="file"&&showTree){e.preventDefault();e.stopPropagation();setShowTree(false);document.getElementById(treeId+"-toggle")?.focus();}}}><div className={css["document-header"]}><div className={css["document-tabs"]} ref={tabList} role="tablist" aria-label={t("工具标签")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const tabs=[...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')],index=tabs.indexOf(e.target as HTMLButtonElement),next=e.key==="Home"?0:e.key==="End"?tabs.length-1:(index+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].click();tabs[next].focus();}}>
     {panel==="start"&&<div className={css.active}><button role="tab" aria-selected="true"><Activity size={16}/><span>{t("开始")}</span></button><IconButton icon={X} label={t("关闭开始页")} onClick={onClose}/></div>}
     {filesOpen&&<div className={panel==="files"?css.active:""}><button role="tab" aria-selected={panel==="files"} tabIndex={panel==="files"?0:-1} onClick={()=>select("")}><Folder size={16}/><span>{t("工作区文件")}</span></button><IconButton icon={X} label={t("关闭工作区文件")} onClick={()=>{setFilesOpen(false);if(panel==="files")setPanel("start");}}/></div>}
@@ -1019,8 +1098,8 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     {browserEnabled&&browsers.map(tab=><div key={tab.id} className={browser?.id===tab.id?css.active:""}><button role="tab" aria-selected={browser?.id===tab.id} tabIndex={browser?.id===tab.id?0:-1} title={tab.url} onClick={()=>{useApp.setState({followBrowser:tab.id===app.agentTab});setPanel(`browser:${tab.id}`);}}><LayoutPanelLeft size={15}/><span>{tab.title||t("新建浏览器")}</span></button><IconButton icon={X} label={t("关闭浏览器：{0}", tab.title||t("新建浏览器"))} onClick={()=>void closeBrowser(tab.id)}/></div>)}
     </div><Menu label={t("打开工具")} className={css["document-add"]} trigger={<Plus size={16}/>}>{app.agentTab&&browserEnabled&&<MenuItem selected={app.followBrowser!==false} onClick={()=>useApp.setState({followBrowser:true,browserRequest:{id:app.agentTab,version:Date.now()}})}>{t("跟随 Agent 浏览器")}</MenuItem>}<MenuItem disabled={!workspace} onClick={()=>select("")}><FolderOpen size={16}/>{t("工作区文件")}</MenuItem>{browserEnabled&&<MenuItem disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={16}/>{t("新建浏览器")}</MenuItem>}</Menu><div className={css["document-actions"]}>{onExpand&&<IconButton icon={Expand} label={full?t("还原右侧面板"):t("最大化右侧面板")} onClick={onExpand}/>} {onClose&&<IconButton icon={PanelRightClose} label={t("收起右侧面板")} onClick={onClose}/>}</div></div>
     {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label={t("开始")}><div className={css["inspector-start-actions"]}><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>{t("工作区文件")}</strong><small>{t("浏览会话工作区的文件")}</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>{t("新建浏览器")}</strong><small>{t("打开网页，与 Agent 协同操作")}</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers} onCapture={onBrowserCapture}/>:!workspace?<Empty icon={FolderOpen} title={t("尚未选择工作区")}/>:<>
-    <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.name:path}</span>{panel==="file"&&path&&<small>{file?.pdf?"PDF":file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>}<IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?t("隐藏目录树"):t("显示目录树")} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>setShowTree(!showTree)}/></>}</div>
-    <div className={css["file-preview-body"]}>{(error||panel==="file"&&file?.error)?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{error||file?.error}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current)}>{t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
+    <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.name:path}</span>{panel==="file"&&path&&<small>{file?.pdf?"PDF":file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>}<IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?t("隐藏目录树"):t("显示目录树")} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>{if(!connected&&!showTree&&!directories[""])void loadDirectory("");setShowTree(!showTree);}}/></>}</div>
+    <div className={css["file-preview-body"]}>{previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
     {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label={t("目录树")}>{tree("")}</aside>}</div>
     </>}<ResourceMenu host={inspectorRef} workspace={workspace} resolve={event=>{const row=(event.target as Element).closest<HTMLElement>("[data-resource-path]");return row&&workspace?resolveLink(row.dataset.resourcePath!,workspace.path):undefined;}}/></aside>;
 }

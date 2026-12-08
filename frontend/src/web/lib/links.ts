@@ -20,7 +20,7 @@ export function resolveLink(value: string, base: string): LinkTarget | undefined
 const markdown=new MarkdownIt({html:false,linkify:true,breaks:true});
 const escape=markdown.utils.escapeHtml;
 const fileAnchor=(path:string,label:string)=>'<a href="#" role="button" data-file-path="'+escape(path)+'" title="'+escape(path)+'">'+label+"</a>";
-const isFile=(value:string)=>/^(?:file:|[a-z]:[/\\]|[/\\]|~[/\\]|\.{1,2}[/\\])|\.(?:txt|md|markdown|mdown|html?|css|scss|less|[cm]?jsx?|tsx?|jsonc?|ya?ml|toml|ini|conf|xml|csv|tsv|py|go|rs|java|[ch]|[ch]pp|cs|rb|php|sh|bash|zsh|ps1|bat|cmd|sql|vue|svelte|png|jpe?g|webp|gif|svg|ico|pdf|docx|xlsx|pptx|zip)(?:#L\d+|:\d+(?::\d+)?)?$/i.test(value)||/^(?:README|LICENSE|Dockerfile|Makefile)$/i.test(value);
+const isFile=(value:string)=>/^(?:file:|[a-z]:[/\\]|[/\\]|~[/\\]|\.{1,2}[/\\])|\.(?:txt|md|markdown|mdown|html?|css|scss|less|[cm]?jsx?|tsx?|jsonc?|ya?ml|toml|ini|conf|xml|csv|tsv|py|go|rs|java|[ch]|[ch]pp|cs|rb|php|sh|bash|zsh|ps1|bat|cmd|sql|vue|svelte|png|jpe?g|webp|gif|svg|ico|pdf|docx|xlsx?|pptx|zip)(?:#L\d+|:\d+(?::\d+)?)?$/i.test(value)||/^(?:README|LICENSE|Dockerfile|Makefile)$/i.test(value);
 const nativePaths=/(?<![\w])(?:file:\/\/[^\s<>"\x60]+|[a-z]:[/\\][^\r\n<>"\x60]*?\.[a-z\d]{1,12}|\/(?:[\w.~%-]+\/)+[^\s<>"\x60]*\.[a-z\d]{1,12})(?=$|[\s，。；、"'\x60),;])/gi;
 markdown.inline.ruler.before("text","native_path",(state,silent)=>{
   if(state.linkLevel)return false;nativePaths.lastIndex=0;const match=nativePaths.exec(state.src.slice(state.pos));if(!match)return false;

@@ -11,7 +11,7 @@ import {StringDecoder} from "node:string_decoder";
 import type {WebSocket} from "ws";
 import type {Runtime} from "./runtime.ts";
 import type {Workspace} from "./types.ts";
-import {deskDir,safeError} from "./storage.ts";
+import {binaryPreview,deskDir,safeError} from "./storage.ts";
 import {importRemoteHistory} from "./remote-history.ts";
 
 export const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
@@ -212,16 +212,19 @@ export class RemoteManager {
       const words=query.toLowerCase().split(/\s+/).filter(Boolean),matches=result.value.paths.filter((path:string)=>words.every(word=>{let index=0;for(const char of path.toLowerCase())if(char===word[index])index++;return index===word.length;}));
       return {matches:matches.slice(0,100),scanned:result.value.paths.length,truncated:result.value.budgetReached||matches.length>100};
     }
-    const path=this.logical(w.path,requested),info=(await this.operation(w,"file.stat",{path})).value;
+    if(requested.startsWith("~/")){
+      await this.connect(w);
+      requested=posix.join(this.homes.get(w.id)!,requested.slice(2));
+    }
+    const path=this.logical(w.path,requested||"."),info=(await this.operation(w,"file.stat",{path})).value;
     if(info.kind==="directory"){
       const listing=(await this.operation(w,"file.list",{path})).value;
       return {path:path==="."?"":path,entries:listing.entries.filter((entry:any)=>entry.kind!=="symlink").map((entry:any)=>({name:posix.basename(entry.path),directory:entry.kind==="directory",path:entry.path})).sort((a:any,b:any)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name)),truncated:listing.truncated};
     }
     if(info.kind!=="file")throw Error("仅支持远端普通文件预览");
     const metadata={path,name:posix.basename(path),size:info.size};if(info.size>2*1024*1024)return {...metadata,unsupported:"文件超过 2 MiB 预览上限"};
-    const bytes=await this.content(w,path),imageType=({".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".gif":"image/gif"} as Record<string,string>)[posix.extname(path).toLowerCase()];
-    if(imageType)return {...metadata,image:`data:${imageType};base64,${bytes.toString("base64")}`};
-    if(bytes.subarray(0,5).toString()==="%PDF-")return {...metadata,pdf:bytes.toString("base64")};
+    const bytes=await this.content(w,path),binary=binaryPreview(path,bytes);
+    if(binary)return {...metadata,...binary};
     try{const text=new TextDecoder("utf-8",{fatal:true}).decode(bytes);if(text.includes("\0"))throw Error();return {...metadata,text};}catch{return {...metadata,unsupported:"此文件格式暂不支持预览"};}
   }
   async terminal(w:Workspace,socket:WebSocket){
