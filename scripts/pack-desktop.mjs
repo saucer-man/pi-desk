@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { createRequire } from "node:module";
@@ -29,7 +29,8 @@ try {
   const archive = join(stage, "web.asar");
   if (windows) {
     // Keep every public entry and share its modules so extensions see the same TypeBox registries.
-    const typebox = join(modules, "typebox");
+    // The runner's 8.3 TEMP alias and Vite's resolved imports must identify the same modules.
+    const typebox = await realpath(join(modules, "typebox"));
     const { exports } = JSON.parse(await readFile(join(typebox, "package.json"), "utf8"));
     const entry = Object.fromEntries(Object.values(exports).map(({ import: file }) => [
       file.replace(/^\.\/build\/|\.mjs$/g, ""), resolve(typebox, file)
