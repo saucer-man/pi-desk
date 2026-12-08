@@ -80,7 +80,7 @@ async function smoke() {
       env.APPDATA = home;
       const appDir = join(home, "portable");
       await mkdir(appDir);
-      execFileSync("tar.exe", ["-xf", installer, "-C", appDir]);
+      execFileSync(join(process.env.SystemRoot, "System32", "tar.exe"), ["-xf", installer, "-C", appDir]);
       executablePath = join(appDir, "Pi Desk.exe");
       const files = (await readdir(appDir, { recursive:true, withFileTypes:true })).filter(entry => entry.isFile());
       assert.ok(files.length < 500, `Portable ZIP expanded to ${files.length} files`);
