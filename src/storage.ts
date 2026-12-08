@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, copyFileSync, cpSync } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { mkdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve, join, relative, isAbsolute, dirname, extname } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
@@ -37,7 +37,17 @@ export function binaryPreview(path:string, bytes:Buffer) {
   if(ext===".xlsx"||ext===".xls")return {excel:bytes.toString("base64")};
 }
 export function safeError(error: unknown) { if (error && typeof error === "object" && "error" in error) error = error.error; return String(error instanceof Error ? error.message : error).replace(/(?:\bsk-[\w-]+|Bearer\s+\S+)/g, "[redacted]").slice(0, 2000); }
-export async function directory(path: string) { const canonical = await realpath(resolve(path.replace(/^~(?=[/\\]|$)/, homedir()))); if (!(await stat(canonical)).isDirectory()) throw new Error("工作区必须是存在的目录"); return canonical; }
+export async function directory(path: string, create = false) {
+  if (!path.trim()) throw new Error("请输入项目路径");
+  const target = resolve(path.replace(/^~(?=[/\\]|$)/, homedir()));
+  const canonical = await realpath(target).catch(async error => {
+    if (!create || error.code !== "ENOENT") throw error;
+    await mkdir(target, { recursive: true });
+    return realpath(target);
+  });
+  if (!(await stat(canonical)).isDirectory()) throw new Error("工作区必须是目录");
+  return canonical;
+}
 
 export class Store {
   state: State;

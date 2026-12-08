@@ -157,7 +157,7 @@ export default function App() {
   const [sidebarWidth,setSidebarWidth]=useState(()=>Number(localStorage.getItem("pi-desk.sidebar-width"))||260);const [viewport,setViewport]=useState(innerWidth);
   const [inspector,setInspector]=useState(()=>matchMedia("(min-width: 1100px)").matches&&localStorage.getItem("pi-desk.inspector")==="true");const [wide,setWide]=useState(matchMedia("(min-width: 1100px)").matches);const [panelWidth,setPanelWidth]=useState(()=>Number(localStorage.getItem("pi-desk.inspector-width"))||440);const [panelFull,setPanelFull]=useState(false);
   const active=app.state?.sessions.find(r=>r.id===app.activeId);const workspace=app.state?.workspaces.find(w=>w.id===(active?.workspaceId||app.workspaceId));
-  const listedWorkspaces=(app.state?.workspaces||[]).filter(w=>!w.hidden);const actionWorkspace=app.state?.workspaces.find(w=>w.id===workspaceAction?.id);
+  const actionWorkspace=app.state?.workspaces.find(w=>w.id===workspaceAction?.id);
   useEffect(()=>{setSshInfo(undefined);setWorkspaceError("");if(workspaceAction?.kind!=="info")return;const controller=new AbortController();void api<NonNullable<typeof sshInfo>>(`/workspaces/${workspaceAction.id}/ssh-info`,undefined,"GET",controller.signal).then(setSshInfo).catch(e=>{if(!controller.signal.aborted)setWorkspaceError(e.message);});return()=>controller.abort();},[workspaceAction]);
   useEffect(connect,[]);
   useEffect(()=>{sessionStorage.removeItem("pi-desk.language-settings");return window.piDeskWindows?.onSelect(id=>{useApp.getState().setPage("workbench");void useApp.getState().select(id);});},[]);
@@ -213,6 +213,8 @@ export default function App() {
   },[query]);
   const sessions=(app.state?.sessions||[]).filter(r=>!r.parentId&&(archiveFilter==="all"||(archiveFilter==="only"?r.archived:!r.archived))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
   const terms=query.split(/\s+/),matchesNames=(...names:string[])=>{const text=names.map(name=>name.toLowerCase());return terms.every(term=>text.some(name=>name.includes(term)));};
+  const matchingIds=new Set(sessions.map(r=>r.workspaceId));
+  const listedWorkspaces=(app.state?.workspaces||[]).filter(w=>!w.hidden&&(archiveFilter==="all"||matchingIds.has(w.id)));
   const workspaceNames=new Map(listedWorkspaces.map(w=>[w.id,w.name]));
   const matchingWorkspaces=query?listedWorkspaces.filter(w=>matchesNames(w.name)):[];
   const nameMatches=query?sessions.filter(r=>matchesNames(workspaceNames.get(r.workspaceId)||"",r.title)):[];
@@ -262,7 +264,7 @@ export default function App() {
       {matchingWorkspaces.map(w=><div key={w.id} className={css["workspace-group-row"]}><button type="button" className={css["workspace-row"]} aria-label={t("打开工作区 {0}", w.name)} onClick={()=>openSearchWorkspace(w.id)}><Folder size={18}/><span>{w.name}</span></button></div>)}
       {nameMatches.map(row)}{bodyMatches.map(row)}
       {!result?<p className={css["sidebar-empty"]} role="status">{t("正在搜索正文…")}</p>:result.error?<p className={css["sidebar-empty"]} role="alert">{result.error}</p>:!matchingWorkspaces.length&&!nameMatches.length&&!bodyMatches.length&&<p className={css["sidebar-empty"]}>{t("没有匹配的工作区或会话。")}</p>}
-    </>:group==="flat"?unpinned.map(r=>row(r)):<>{listedWorkspaces.map(w=>{const workspaceSessions=unpinned.filter(r=>r.workspaceId===w.id),limit=sessionLimits[w.id]||10,expanded=expandedWorkspaces.includes(w.id);const running=app.state?.sessions.some(r=>r.workspaceId===w.id&&r.status==="running")||app.state?.schedules?.some(task=>task.workspaceId===w.id&&task.lastStatus==="running");return <section key={w.id}><div className={classes(`workspace-group-row ${w.id===workspace?.id?"active":""}`)}><button className={classes(`workspace-row ${w.id===workspace?.id?"active":""}`)} title={w.remote?`${w.remote.target}:${w.path}`:w.path} aria-label={t("{0}工作区 {1}", expanded?t("折叠"):t("展开"), w.name)} aria-expanded={expanded} onClick={()=>setExpandedWorkspaces(ids=>ids.includes(w.id)?ids.filter(id=>id!==w.id):[...ids,w.id])}>{expanded?<FolderOpen size={18}/>:<Folder size={18}/>}<span>{w.name}</span>{w.pinned&&<Pin size={12} role="img" aria-hidden={false} aria-label={t("已置顶")}/>}</button>{w.remote&&(workspacePending===w.id?<span role="status" aria-label={t("SSH 正在处理")}><LoaderCircle size={14} className={css.spin}/></span>:<span role="img" aria-label={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} title={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} className={classes(`workspace-status ${w.remote.connected?"connected":"disconnected"}`)}/>)}<Menu contextMenu label={t("工作区操作：{0}", w.name)} className={css["workspace-more"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:Boolean(workspacePending)}}><MenuItem onClick={()=>void api(`/workspaces/${w.id}`,{pinned:!w.pinned},"PATCH").catch(app.fail)}><Pin size={16}/>{w.pinned?t("取消置顶"):t("置顶工作区")}</MenuItem>{w.remote&&<><MenuItem disabled={Boolean(running&&w.remote.connected)} title={running&&w.remote.connected?t("请先停止此工作区中的任务"):undefined} onClick={()=>void toggleSsh(w)}>{w.remote.connected?<X size={16}/>:<TerminalSquare size={16}/>} {w.remote.connected?t("断开 SSH 连接"):t("连接 SSH")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"info")}><FileCode2 size={16}/>{t("查看 SSH 连接信息")}</MenuItem><MenuSeparator/></>}<MenuItem onClick={()=>void createSession("standard",w)}><Plus size={16}/>{t("新建会话")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"rename")}><Edit size={16}/>{t("重命名")}</MenuItem><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>openWorkspaceAction(w,"delete")}><Trash2 size={16}/>{t("删除工作区")}</MenuItem></Menu></div>{expanded&&<>{workspaceSessions.slice(0,limit).map(row)}{workspaceSessions.length>limit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多会话", w.name)} onClick={()=>changeSessionLimit(w.id,limit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {workspaceSessions.length-limit} {t("条）")}</Button>}{limit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的会话", w.name)} onClick={()=>changeSessionLimit(w.id,10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>}</section>;})}{unpinned.some(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId))&&<section aria-label={t("未分组会话")}><div className={css["workspace-heading"]}>{t("未分组")}</div>{unpinned.filter(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId)).map(row)}</section>}</>}{!query&&!listedWorkspaces.length&&!unpinned.length&&<p className={css["sidebar-empty"]}>{t("添加工作区，开始新的对话。")}</p>}</div>
+    </>:group==="flat"?unpinned.map(r=>row(r)):<>{listedWorkspaces.map(w=>{const workspaceSessions=unpinned.filter(r=>r.workspaceId===w.id),limit=sessionLimits[w.id]||10,expanded=expandedWorkspaces.includes(w.id);const running=app.state?.sessions.some(r=>r.workspaceId===w.id&&r.status==="running")||app.state?.schedules?.some(task=>task.workspaceId===w.id&&task.lastStatus==="running");return <section key={w.id}><div className={classes(`workspace-group-row ${w.id===workspace?.id?"active":""}`)}><button className={classes(`workspace-row ${w.id===workspace?.id?"active":""}`)} title={w.remote?`${w.remote.target}:${w.path}`:w.path} aria-label={t("{0}工作区 {1}", expanded?t("折叠"):t("展开"), w.name)} aria-expanded={expanded} onClick={()=>setExpandedWorkspaces(ids=>ids.includes(w.id)?ids.filter(id=>id!==w.id):[...ids,w.id])}>{expanded?<FolderOpen size={18}/>:<Folder size={18}/>}<span>{w.name}</span>{w.pinned&&<Pin size={12} role="img" aria-hidden={false} aria-label={t("已置顶")}/>}</button>{w.remote&&(workspacePending===w.id?<span role="status" aria-label={t("SSH 正在处理")}><LoaderCircle size={14} className={css.spin}/></span>:<span role="img" aria-label={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} title={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} className={classes(`workspace-status ${w.remote.connected?"connected":"disconnected"}`)}/>)}<Menu contextMenu label={t("工作区操作：{0}", w.name)} className={css["workspace-more"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:Boolean(workspacePending)}}><MenuItem onClick={()=>void api(`/workspaces/${w.id}`,{pinned:!w.pinned},"PATCH").catch(app.fail)}><Pin size={16}/>{w.pinned?t("取消置顶"):t("置顶工作区")}</MenuItem>{w.remote&&<><MenuItem disabled={Boolean(running&&w.remote.connected)} title={running&&w.remote.connected?t("请先停止此工作区中的任务"):undefined} onClick={()=>void toggleSsh(w)}>{w.remote.connected?<X size={16}/>:<TerminalSquare size={16}/>} {w.remote.connected?t("断开 SSH 连接"):t("连接 SSH")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"info")}><FileCode2 size={16}/>{t("查看 SSH 连接信息")}</MenuItem><MenuSeparator/></>}<MenuItem onClick={()=>void createSession("standard",w)}><Plus size={16}/>{t("新建会话")}</MenuItem><MenuItem disabled={!w.archived&&running} title={!w.archived&&running?t("请先停止此工作区中的任务"):undefined} onClick={()=>void api(`/workspaces/${w.id}`,{archived:!w.archived},"PATCH").then(()=>app.refresh()).catch(app.fail)}>{w.archived?<ArchiveOff size={16}/>:<Archive size={16}/>} {w.archived?t("恢复工作区及全部会话"):t("归档工作区及全部会话")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"rename")}><Edit size={16}/>{t("重命名")}</MenuItem><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>openWorkspaceAction(w,"delete")}><Trash2 size={16}/>{t("删除工作区")}</MenuItem></Menu></div>{expanded&&<>{workspaceSessions.slice(0,limit).map(row)}{workspaceSessions.length>limit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多会话", w.name)} onClick={()=>changeSessionLimit(w.id,limit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {workspaceSessions.length-limit} {t("条）")}</Button>}{limit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的会话", w.name)} onClick={()=>changeSessionLimit(w.id,10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>}</section>;})}{unpinned.some(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId))&&<section aria-label={t("未分组会话")}><div className={css["workspace-heading"]}>{t("未分组")}</div>{unpinned.filter(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId)).map(row)}</section>}</>}{!query&&!listedWorkspaces.length&&!sessions.length&&<p className={css["sidebar-empty"]}>{app.state?.workspaces.some(w=>!w.hidden)?t("当前筛选下没有会话。"):t("添加工作区，开始新的对话。")}</p>}</div>
       </section>
     </div>
     <footer className={css["sidebar-footer"]}><Button variant="ghost" size="sm" onClick={()=>openSettings()}><Settings2 size={18}/>{t("设置")}</Button><span className={css.version} aria-label={t("版本 {0}", version)}>v{version}</span></footer></aside>
@@ -1154,22 +1156,34 @@ function openWorkspace(workspaceId:string) {
 function WorkspaceDialog({onOpenChange}:{onOpenChange:(value:boolean)=>void}) {
   const [path,setPath]=useState(""), [remote,setRemote]=useState(false), [target,setTarget]=useState(""), [port,setPort]=useState("");
   const [listing,setListing]=useState<{path:string;parent:string;drives?:string[];entries:{name:string;path:string}[]}>();
+  const [choosing,setChoosing]=useState(false), [addError,setAddError]=useState("");
   const [error,setError]=useState(""), [pending,setPending]=useState(false), [loading,setLoading]=useState(false);
   const browsing=useRef<AbortController>(), opened=useRef(true);
   const changePath=(value:string)=>{
     browsing.current?.abort();setPath(value);setListing(undefined);setError("");setLoading(false);
   };
   const browse=async(value:string)=>{
-    changePath(value);setLoading(true);
+    browsing.current?.abort();setLoading(true);setError("");
     const controller=browsing.current=new AbortController();
     try {
       const data=await api<NonNullable<typeof listing>>(`/browse?path=${encodeURIComponent(value)}`,undefined,"GET",controller.signal);
-      if(!controller.signal.aborted){setListing(data);setPath(data.path);}
+      if(!controller.signal.aborted)setListing(data);
+    } catch(e){if(!controller.signal.aborted)setError((e as Error).message);}
+    finally{if(!controller.signal.aborted)setLoading(false);}
+  };
+  const chooseDirectory=async()=>{
+    const controller=browsing.current=new AbortController();
+    setLoading(true);setError("");
+    try {
+      const result=window.piDeskChooseDirectory?{path:await window.piDeskChooseDirectory(path)}:await api<{path?:string|null;fallback?:boolean;start?:string}>("/browse",{path},"POST",controller.signal);
+      if(controller.signal.aborted)return;
+      if(result.path)changePath(result.path);
+      else if(result.fallback){setChoosing(true);await browse(result.start || "");}
     } catch(e){if(!controller.signal.aborted)setError((e as Error).message);}
     finally{if(!controller.signal.aborted)setLoading(false);}
   };
   useEffect(()=>{
-    opened.current=true;void browse("");
+    opened.current=true;
     return ()=>{opened.current=false;browsing.current?.abort();};
   },[]);
   const add=async(selected:string)=>{
@@ -1178,30 +1192,35 @@ function WorkspaceDialog({onOpenChange}:{onOpenChange:(value:boolean)=>void}) {
     try {
       const w=await api<Workspace>("/workspaces",{path:selected,remote,target,port:port?Number(port):undefined});
       if(opened.current){openWorkspace(w.id);onOpenChange(false);}
-    } catch(e){if(opened.current)setError((e as Error).message);}
+    } catch(e){if(opened.current)setAddError((e as Error).message);}
     finally{if(opened.current)setPending(false);}
   };
-  return <Dialog open onOpenChange={onOpenChange}><DialogContent className={css["workspace-dialog"]}>
-    <DialogHeader><DialogTitle>{t("添加工作区")}</DialogTitle><DialogDescription>{remote?t("使用已有 SSH 配置、密钥和 known_hosts 校验连接；首次连接会上传独立 Go helper；Pi、模型认证与会话历史在本机运行，远端无需 Node。"):t("输入服务主机上的项目路径，或从下方选择目录。")}</DialogDescription></DialogHeader>
+  return <><Dialog open onOpenChange={onOpenChange}><DialogContent className={css["workspace-dialog"]}>
+    <DialogHeader><DialogTitle>{t("添加工作区")}</DialogTitle><DialogDescription>{remote?t("使用已有 SSH 配置、密钥和 known_hosts 校验连接；首次连接会上传独立 Go helper；Pi、模型认证与会话历史在本机运行，远端无需 Node。"):t("输入项目路径，或点击「浏览」选择文件夹。缺少的目录会在添加时创建。")}</DialogDescription></DialogHeader>
     <form onSubmit={e=>{e.preventDefault();void add(path);}}>
-      <label className={css["field-label"]}>{t("工作区类型")}<Select aria-label={t("工作区类型")} value={remote?"ssh":"local"} disabled={pending} onValueChange={value=>{setRemote(value==="ssh");if(value==="local")void browse("");else changePath("");}}><option value="local">{t("本地")}</option><option value="ssh">SSH</option></Select></label>
+      <label className={css["field-label"]}>{t("工作区类型")}<Select aria-label={t("工作区类型")} value={remote?"ssh":"local"} disabled={pending} onValueChange={value=>{setRemote(value==="ssh");changePath("");}}><option value="local">{t("本地")}</option><option value="ssh">SSH</option></Select></label>
       {remote&&<><label className={css["field-label"]}>{t("SSH 主机别名")}<Input aria-label={t("SSH 主机别名")} value={target} onChange={e=>setTarget(e.target.value)} disabled={pending} placeholder={t("~/.ssh/config 中的 Host")}/></label><label className={css["field-label"]}>{t("端口（留空使用 SSH 配置）")}<Input aria-label={t("SSH 端口")} type="number" min={1} max={65535} value={port} onChange={e=>setPort(e.target.value)} disabled={pending}/></label></>}
       <label className={css["field-label"]} htmlFor="workspace-path">{remote?t("远端项目绝对路径"):t("项目路径")}</label>
-      <div className={css["input-action"]}><Input id="workspace-path" value={path} disabled={pending} placeholder={remote?"/home/user/project":undefined} onChange={e=>changePath(e.target.value)}/>{!remote&&<Button variant="outline" disabled={pending} onClick={()=>void browse(path)}>{t("浏览")}</Button>}</div>
+      <div className={css["input-action"]}><Input id="workspace-path" value={path} disabled={pending} placeholder={remote?"/home/user/project":undefined} onChange={e=>changePath(e.target.value)}/>{!remote&&<Button variant="outline" disabled={pending||loading} onClick={()=>void chooseDirectory()}>{t("浏览")}</Button>}</div>
       {loading&&<p role="status" className={css.muted}>{t("正在读取目录…")}</p>}
-      {!remote&&listing&&<div className={css["directory-browser"]}>
+      {error&&!choosing&&<p role="alert" className={css["inline-error"]}>{error}</p>}
+      {pending&&remote&&<p role="status">{t("正在连接并准备远端环境。关闭窗口后，连接仍会继续。")}</p>}
+      <DialogFooter><Button variant="outline" onClick={()=>onOpenChange(false)}>{t("取消")}</Button><Button type="submit" disabled={!path.trim()||loading||pending||remote&&!target.trim()}>{pending&&<LoaderCircle size={14} className={css.spin}/>}{t("添加工作区")}</Button></DialogFooter>
+    </form></DialogContent></Dialog>
+    <Dialog open={choosing} onOpenChange={()=>{setChoosing(false);changePath(path);}}><DialogContent>
+      <DialogHeader><DialogTitle>{t("选择项目目录")}</DialogTitle><DialogDescription>{listing?.path}</DialogDescription></DialogHeader>
+      {listing&&<div className={css["directory-browser"]}>
         <button type="button" disabled={pending||listing.parent===listing.path} onClick={()=>void browse(listing.parent)}><ArrowLeft size={14}/>{t("上级目录")}</button>
         {listing.drives?.map(drive=><button type="button" key={drive} disabled={pending} onClick={()=>void browse(drive)}><Folder size={15}/>{drive}</button>)}
         {listing.entries.map(entry=><div key={entry.path}>
           <button type="button" disabled={pending} aria-label={t("进入 {0}", entry.name)} onClick={()=>void browse(entry.path)}><Folder size={15}/><span>{entry.name}</span><ChevronRight size={14}/></button>
-          <IconButton icon={Plus} label={t("添加 {0} 为工作区", entry.name)} disabled={pending} onClick={()=>void add(entry.path)}/>
         </div>)}
         {!listing.entries.length&&<p>{t("此目录没有子目录，可直接添加为工作区。")}</p>}
       </div>}
       {error&&<p role="alert" className={css["inline-error"]}>{error}</p>}
-      {pending&&remote&&<p role="status">{t("正在连接并准备远端环境。关闭窗口后，连接仍会继续。")}</p>}
-      <DialogFooter><Button variant="outline" onClick={()=>onOpenChange(false)}>{t("取消")}</Button><Button type="submit" disabled={!path.trim()||pending||remote&&!target.trim()}>{pending&&<LoaderCircle size={14} className={css.spin}/>}{t("添加工作区")}</Button></DialogFooter>
-    </form></DialogContent></Dialog>;
+      <DialogFooter><Button variant="outline" onClick={()=>{setChoosing(false);changePath(path);}}>{t("取消")}</Button><Button disabled={!listing||loading||Boolean(error)} onClick={()=>{if(listing)changePath(listing.path);setChoosing(false);}}>{t("选择此目录")}</Button></DialogFooter>
+    </DialogContent></Dialog>
+    <Dialog open={Boolean(addError)} onOpenChange={()=>setAddError("")}><DialogContent><DialogHeader><DialogTitle>{t("无法添加工作区")}</DialogTitle><DialogDescription role="alert">{addError}</DialogDescription></DialogHeader><DialogFooter><Button onClick={()=>setAddError("")}>{t("关闭")}</Button></DialogFooter></DialogContent></Dialog></>;
 }
 
 type UpdateAction = "check" | "download" | "install";

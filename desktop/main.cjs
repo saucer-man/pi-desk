@@ -1,5 +1,4 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, shell, Tray } = require("electron");
-const { autoUpdater } = require("electron-updater");
 const { fork } = require("node:child_process");
 const { once } = require("node:events");
 const { homedir } = require("node:os");
@@ -8,8 +7,7 @@ const { mkdtemp, rm } = require("node:fs/promises");
 const { readFileSync } = require("node:fs");
 const windows = process.platform === "win32";
 const icon = join(__dirname, "pi-desk.ico");
-let tray, balloonSession, english = false, trayHint = true, portableDir;
-if (windows) autoUpdater.setFeedURL({provider:"github", owner:"saucer-man", repo:"pi-desk", channel:"portable"});
+let tray, balloonSession, english = false, trayHint = true, portableDir, autoUpdater;
 
 function showWindow() {
   if (!window || quitting) return;
@@ -32,16 +30,6 @@ function trusted(event) {
   const url = new URL(frame.url);
   return url.origin === origin && url.pathname === "/";
 }
-
-autoUpdater.autoDownload = false;
-autoUpdater.autoInstallOnAppQuit = false;
-autoUpdater.on("error", error => {
-  console.error("Pi Desk update:", error);
-  if (installing) {
-    dialog.showErrorBox("Pi Desk", "无法启动更新安装程序。请重新打开应用后重试。");
-    app.quit();
-  }
-});
 
 let window, origin, host, hostClosed;
 let quitting = false, allowQuit = false, installing = false;
@@ -66,22 +54,10 @@ async function exit(install = false) {
   } else app.quit();
 }
 
-async function start() {
-  const root = app.isPackaged ? join(process.resourcesPath, "web") : join(__dirname, "..");
-  host = fork(join(root, "dist", "server.js"), ["web", "--desktop", "--host", "127.0.0.1", "--port", "0", "--no-open"], {
-    cwd: homedir(), execPath: process.execPath, execArgv: [],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    stdio: ["ignore", "inherit", "inherit", "ipc"]
-  });
-  hostClosed = new Promise(resolve => host.once("close", resolve));
-  const [ready] = await Promise.race([
-    once(host, "message", { signal: AbortSignal.timeout(30000) }),
-    hostClosed.then(() => { throw new Error("Pi Desk 服务在启动时退出。"); })
-  ]);
+async function openWindow() {
   if (quitting) return;
-  origin = ready.origin;
   window = new BrowserWindow({
-    title: "Pi Desk", width: 1280, height: 850, show: false,
+    title: "Pi Desk", width: 1280, height: 850,
     ...(windows ? {icon, autoHideMenuBar:true} : {}),
     webPreferences: { preload: join(__dirname, "preload.cjs"), partition: "pi-desk", sandbox: true, contextIsolation: true, nodeIntegration: false }
   });
@@ -107,6 +83,39 @@ async function start() {
     });
   }
   window.once("closed", () => { window = undefined; });
+  const loading = app.getLocale().startsWith("zh") ? "正在启动 Pi Desk…" : "Starting Pi Desk…";
+  await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(
+    `<title>Pi Desk</title><body style="margin:0;display:grid;place-items:center;height:100vh;font:16px system-ui;color:#444">${loading}</body>`
+  ));
+  autoUpdater = require("electron-updater").autoUpdater;
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = false;
+  if (windows) autoUpdater.setFeedURL({provider:"github", owner:"saucer-man", repo:"pi-desk", channel:"portable-zip"});
+  autoUpdater.on("error", error => {
+    console.error("Pi Desk update:", error);
+    if (installing) {
+      dialog.showErrorBox("Pi Desk", "无法启动更新安装程序。请重新打开应用后重试。");
+      app.quit();
+    }
+  });
+}
+
+async function start() {
+  const root = app.isPackaged ? join(process.resourcesPath, windows ? "web.asar" : "web") : join(__dirname, "..");
+  host = fork(join(root, "dist", "server.js"), ["web", "--desktop", "--host", "127.0.0.1", "--port", "0", "--no-open"], {
+    cwd: homedir(), execPath: process.execPath, execArgv: [],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    stdio: ["ignore", "inherit", "inherit", "ipc"]
+  });
+  hostClosed = new Promise(resolve => host.once("close", resolve));
+  const hostReady = Promise.race([
+    once(host, "message", { signal: AbortSignal.timeout(30000) }),
+    hostClosed.then(() => { throw new Error("Pi Desk 服务在启动时退出。"); })
+  ]);
+  const [[ready]] = await Promise.all([hostReady, app.whenReady().then(openWindow)]);
+  if (quitting) return;
+  if (!host.connected) throw new Error("Pi Desk 服务在启动时退出。");
+  origin = ready.origin;
   hostClosed.then(() => {
     if (!quitting) {
       dialog.showErrorBox("Pi Desk", "Pi Desk 服务已退出，请重新启动应用。");
@@ -126,9 +135,14 @@ async function start() {
   });
   await contents.session.cookies.set({ url: origin, name: "pi-desk-" + new URL(origin).port, value: ready.cookie, httpOnly: true, sameSite: "lax" });
   if (quitting) return;
-  window.once("ready-to-show", () => window.show());
   await window.loadURL(origin + "/");
 }
+
+ipcMain.handle("pi-desk:choose-directory", async (event, path) => {
+  if (!trusted(event)) throw new Error("无效的目录选择请求");
+  const result = await dialog.showOpenDialog(window, {properties:["openDirectory"], defaultPath:typeof path === "string" ? path : undefined});
+  return result.canceled ? null : result.filePaths[0];
+});
 
 ipcMain.on("pi-desk:language", (event, language) => {
   if (tray && trusted(event)) { english = language === "en"; trayMenu(); }
@@ -150,7 +164,7 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
         const result = await autoUpdater.checkForUpdates();
         updateVersion = result?.isUpdateAvailable ? result.updateInfo.version : "";
         if ((windows || process.platform === "darwin") && updateVersion) {
-          const name = windows ? "Pi-Desk-windows-x64-portable.exe" : `Pi-Desk-macos-${process.arch}.dmg`;
+          const name = windows ? "Pi-Desk-windows-x64-portable.zip" : `Pi-Desk-macos-${process.arch}.dmg`;
           const file = autoUpdater.updateInfoAndProvider.provider.resolveFiles(result.updateInfo).find(file => file.info.url === name);
           if (!file?.info.sha512) throw new Error("Missing update checksum");
           diskImage = { url: file.url, path: join(app.getPath("userData"), name), options: { sha512: file.info.sha512, cancellationToken: result.cancellationToken } };
@@ -159,10 +173,8 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
     } else if (action === "download" && updateVersion) {
       if (!downloaded) {
         if (windows) {
-          const target = process.env.PORTABLE_EXECUTABLE_FILE;
-          if (!target) return {error:"请从便携版 EXE 启动后重试。"};
-          portableDir ??= await mkdtemp(join(dirname(target), ".pi-desk-update-"));
-          diskImage.path = join(portableDir, "Pi Desk.exe");
+          portableDir ??= await mkdtemp(join(dirname(process.execPath), ".pi-desk-update-"));
+          diskImage.path = join(portableDir, "update.zip");
         }
         if (diskImage) await autoUpdater.httpExecutor.download(diskImage.url, diskImage.path, diskImage.options);
         else await autoUpdater.downloadUpdate();
@@ -171,7 +183,7 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
     } else if (action === "install" && downloaded) {
       if (windows) {
         // Electron's relauncher waits for this process to exit before starting the replacement.
-        Object.assign(process.env, {PI_DESK_LAUNCHER_PID:String(process.ppid), PI_DESK_REPLACE_FROM:diskImage.path, PI_DESK_REPLACE_TO:process.env.PORTABLE_EXECUTABLE_FILE, PI_DESK_UI_LANG:english?"en":"zh-CN"});
+        Object.assign(process.env, {PI_DESK_REPLACE_FROM:diskImage.path, PI_DESK_REPLACE_TO:process.execPath, PI_DESK_USER_DATA:app.getPath("userData"), PI_DESK_UI_LANG:english?"en":"zh-CN"});
         app.relaunch({
           execPath:join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
           args:["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",readFileSync(join(__dirname,"replace-portable.ps1"),"utf8")]
@@ -205,7 +217,7 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     void exit();
   });
-  void app.whenReady().then(start).catch(error => {
+  void start().catch(error => {
     if (!quitting) dialog.showErrorBox("Pi Desk 启动失败", error.message);
     void exit();
   });

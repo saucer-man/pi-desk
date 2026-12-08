@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, mkdir, writeFile, readFile, access, appendFile, unlink } from "node:fs/promises";
+import { mkdtemp, realpath, mkdir, writeFile, readFile, access, appendFile, unlink, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -529,6 +529,21 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       const workspace=(expanded:boolean)=>sidebar.getByRole("button",{name:`${expanded?"折叠":"展开"}工作区 Older fixture`,exact:true});
       const older=sidebar.getByTitle("older-history",{exact:true}),body=sidebar.getByTitle("newest-history",{exact:true});
       await page.goto(launchUrl);await workspace(false).waitFor();assert.equal(await older.count(),0);
+      const filter=async(name:string)=>{await sidebar.getByRole("button",{name:"视图选项"}).click();await page.getByRole("menuitemradio",{name,exact:true}).click();};
+      const emptyGroup=sidebar.getByRole("button",{name:"展开工作区 Empty fixture",exact:true});
+      assert.equal(await emptyGroup.count(),0);
+      await workspace(false).click({button:"right"});await page.getByRole("menuitem",{name:"归档工作区及全部会话"}).click();
+      await workspace(false).waitFor({state:"detached"});
+      await filter("仅显示已归档");await workspace(false).waitFor();assert.equal(await emptyGroup.count(),0);
+      assert.equal(await sidebar.getByRole("button",{name:"展开工作区 SSH menu fixture",exact:true}).count(),0);
+      const inherited=(await request("/sessions",{workspaceId:"older",mode:"minimal"})).data;
+      assert.equal(inherited.archived,true);
+      await request(`/sessions/${inherited.id}`,{archived:false},"PATCH");
+      await filter("隐藏已归档");await workspace(false).waitFor();
+      await filter("仅显示已归档");await workspace(false).click({button:"right"});
+      await page.getByRole("menuitem",{name:"恢复工作区及全部会话"}).click();await workspace(false).waitFor({state:"detached"});
+      await request(`/sessions/${inherited.id}`,undefined,"DELETE");
+      await filter("全部对话（显示已归档）");await emptyGroup.waitFor();
       await workspace(false).click();await older.waitFor();
       await page.reload();await workspace(true).waitFor();await older.waitFor();
       await workspace(true).click();await page.reload();await workspace(false).waitFor();assert.equal(await older.count(),0);
@@ -554,6 +569,15 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await page.goto(origin + "/?sessionId=missing-session-fixture");
       await page.getByText("会话不存在或已删除。",{exact:true}).waitFor();
       await page.waitForURL(startUrl);
+      await page.getByRole("button",{name:"添加工作区",exact:true}).click();
+      const add=page.getByRole("dialog",{name:"添加工作区",exact:true}), field=add.getByLabel("项目路径",{exact:true});
+      const blocked=join(cwd,"hello.txt","child");
+      await field.fill(blocked);await add.getByRole("button",{name:"添加工作区",exact:true}).click();
+      const failure=page.getByRole("dialog",{name:"无法添加工作区"});await failure.getByRole("alert").waitFor();
+      await page.keyboard.press("Escape");await failure.waitFor({state:"detached"});assert.equal(await field.inputValue(),blocked);
+      const nested=join(temp,"new project","child");
+      await field.fill(nested);await add.getByRole("button",{name:"添加工作区",exact:true}).click();
+      await add.waitFor({state:"detached"});assert.ok((await stat(nested)).isDirectory());
     }finally{release();await browser.close();}
   });
   await t.test("message links select previews when the sidebar is closed or showing Start",{skip:process.platform!=="win32"},async()=>{
@@ -1171,6 +1195,13 @@ test("native sessions: startup discovery, watched changes, shared names and dele
   await unlink(firstPath);await wait(()=>events.some(e=>e.type==="state"&&!e.data.sessions.some((r:any)=>r.id===first[0].id)));
   assert.equal((await authenticatedFetch(origin+`/api/sessions/${first[0].id}`)).status,400);await assert.rejects(access(firstPath));
   await request(`/sessions/${added[0].id}`,undefined,"DELETE");await assert.rejects(access(addedPath));await request("/discover",{});assert.ok(!(await request("/state")).sessions.some((r:any)=>r.id===added[0].id));
+  await request(`/workspaces/${initial.workspaces[0].id}`,{archived:true},"PATCH");
+  const imported=native("imported after archiving");
+  await write(join(root,"after-archive.jsonl"),imported);await request("/discover",{});
+  const saved=JSON.parse(await readFile(join(temp,"desk","state.json"),"utf8"));
+  assert.equal(saved.workspaces[0].archived,true);
+  assert.ok(saved.sessions.some((r:any)=>r.id===imported[0].id));
+  assert.ok(saved.sessions.every((r:any)=>r.archived===true));
 });
 
 test("composer IME guard: composing, late confirmation, key release, blur and cleanup",async()=>{

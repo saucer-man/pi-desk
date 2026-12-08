@@ -96,7 +96,7 @@
         <div class="intro-copy">
           <p>基于 Pi SDK 的开源工作台。使用本地目录或 SSH 工作区，在桌面或浏览器中运行 Agent、查看执行轨迹，并与 Pi CLI 共享会话。</p>
           <div class="actions">
-            <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-windows-x64-portable.exe">下载 Windows x64 便携版</a>
+            <a class="button" id="windows-x64" href="https://github.com/saucer-man/pi-desk/releases/latest">下载 Windows x64 便携版</a>
             <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-macos-arm64.dmg">下载 macOS · Apple 芯片</a>
             <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-macos-x64.dmg">下载 macOS · Intel</a>
             <a class="button" href="https://github.com/saucer-man/pi-desk/releases/latest/download/Pi-Desk-linux-x86_64.AppImage">下载 Linux x64</a>
@@ -140,7 +140,7 @@
           <article>
             <h3>安装桌面版</h3>
             <dl>
-              <dt>Windows</dt><dd>将便携版 EXE 保存到可写目录，双击运行。关闭窗口后任务继续运行，右键托盘图标可退出。</dd>
+              <dt>Windows</dt><dd>将便携 ZIP 全部解压到可写目录，双击目录中的 Pi Desk.exe。下次直接打开同一个 EXE。关闭窗口后任务继续运行，右键托盘图标可退出。</dd>
               <dt>macOS</dt><dd>打开适用于本机芯片的 DMG，将 Pi Desk 拖入「应用程序」。</dd>
               <dt>Linux</dt><dd>赋予 AppImage 执行权限后运行。系统需要支持 FUSE。</dd>
             </dl>
@@ -170,7 +170,7 @@
     </div>
   </footer>
   <script>
-    const downloads = [...document.querySelectorAll(".actions a[href*='/releases/latest/download/']")];
+    const downloads = [...document.querySelectorAll(".actions a[href*='/releases/latest']")];
     function recommend(platform, arch, bits) {
       const ua = navigator.userAgent;
       if (/Android|iPhone|iPad/i.test(ua) || (!arch && /Mac/i.test(platform) && navigator.maxTouchPoints > 1)) return;
@@ -183,7 +183,7 @@
         else if (arch === "x86") match = "macos-x64";
         // Safari reports Intel on Apple Silicon as well. Keep both choices when the architecture is unknown.
       }
-      const selected = match && downloads.find(link => link.href.includes(match));
+      const selected = match && downloads.find(link => link.id === match || link.href.includes(match));
       if (selected) { selected.classList.add("primary"); selected.parentNode.prepend(selected); selected.title = "适用于当前设备"; }
     }
     const platform = navigator.userAgent.match(/Windows NT|Macintosh|Linux/i)?.[0] || navigator.platform;
@@ -195,6 +195,9 @@
     fetch("https://api.github.com/repos/saucer-man/pi-desk/releases/latest")
       .then(response => response.ok && response.json())
       .then(release => {
+        const windows = document.getElementById("windows-x64");
+        const name = ["Pi-Desk-windows-x64-portable.zip", "Pi-Desk-windows-x64-portable.exe"].find(name => release.assets?.some(asset => asset.name === name));
+        if (name) windows.href = "https://github.com/saucer-man/pi-desk/releases/latest/download/" + name;
         if (/^v\d+\.\d+\.\d+$/.test(release.tag_name))
           command.textContent = `npx https://github.com/saucer-man/pi-desk/releases/download/${release.tag_name}/pi-desk.tgz web`;
       }).catch(() => {});

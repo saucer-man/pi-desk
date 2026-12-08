@@ -15,9 +15,9 @@ Pi Desk 是基于 **Node.js + Pi SDK + React** 的开源agent
 
 ### 桌面版
 
-从[项目主页](https://saucer-man.github.io/pi-desk/)下载最新版。Windows x64 将便携 EXE 保存到可写目录，双击即可运行，macOS 按芯片选择 Apple 芯片或 Intel 版 DMG，并将 Pi Desk 拖入「应用程序」。Linux x64 为 AppImage 添加执行权限后运行。Git 工作区需要安装 Git。
+从[项目主页](https://saucer-man.github.io/pi-desk/)下载最新版。Windows x64 将便携 ZIP 全部解压到可写目录，以后双击目录中的 `Pi Desk.exe` 即可运行。macOS 按芯片选择 Apple 芯片或 Intel 版 DMG，并将 Pi Desk 拖入「应用程序」。Linux x64 为 AppImage 添加执行权限后运行。Git 工作区需要安装 Git。
 
-Windows 关闭窗口后会留在系统托盘并继续执行任务。单击图标恢复窗口，右键选择「退出 Pi Desk」结束应用。使用旧 Setup 版的用户，请从主页下载一次便携版。
+Windows 关闭窗口后会留在系统托盘并继续执行任务。单击图标恢复窗口，右键选择「退出 Pi Desk」结束应用。使用旧安装版或单文件便携版的用户，请先从托盘退出旧版，再下载并解压 ZIP。
 
 在「设置 → 关于软件」中检查并下载更新。Windows 和 Linux 点击「重启并安装」。macOS 点击「打开安装包」，将新版本拖入「应用程序」并替换旧版。
 
@@ -28,7 +28,15 @@ npm ci
 npm run pack:desktop
 ```
 
-安装包和更新清单位于 `build/desktop/`。在对应提交的 main 分支 CI 全部通过后推送版本标签。GitHub Actions 会将这次 CI 已验证的桌面安装包和网页预构建包原样发布。要重试已有标签的发布，可推送同名的 release 分支，如 `release/v2.2.0`。
+Windows 也可以运行 `npm run pack:win`。便携包是 `build/desktop/Pi-Desk-windows-x64-portable.zip`，更新清单是同目录的 `portable-zip.yml`。运行 `node desktop/smoke.cjs` 会解压并启动成品，验证工作区、终端、更新和退出。
+
+### 发布 Release
+
+1. 将根目录 `package.json` 和锁文件的版本号同步到目标版本。产品变更和主页改动一起合入 `main`。
+2. 等待该提交的 `verify` 工作流通过。CI 在 Windows、macOS 两种架构和 Linux 上构建桌面包并运行测试，同时打包 Web 版。在 `main` 上，`homepage` 作业还会同步主页并等待 Pages 构建完成。
+3. 给这次通过验证的提交打上与包版本一致的标签，例如 `git tag v2.4.0 <提交SHA>`，然后执行 `git push origin v2.4.0`。将示例版本替换为本次版本。
+4. `release` 作业复用该提交的 CI 产物，检查版本、安装包和更新清单，生成 `SHA256SUMS` 后发布 GitHub Release。稳定版成为 latest，预发布版保留独立下载地址。
+5. 稳定版发布后，检查 `published-update` 作业。它从公开主页下载各平台的包，校验哈希并测试启动和更新。失败时重跑失败作业。也可将指向同一标签提交的 `release/v<版本>` 分支推送到远端重试。CI 会补齐未发布的草稿，对已发布版本核对校验清单。
 
 ### 直接运行
 
@@ -69,4 +77,4 @@ npm start
 
 ## 项目主页
 
-[Pi Desk 项目主页](https://saucer-man.github.io/pi-desk/) 由 GitHub Pages 发布。更新 [gh-pages 分支](https://github.com/saucer-man/pi-desk/tree/gh-pages) 根目录中的主页文件后，GitHub 会自动部署。
+[Pi Desk 项目主页](https://saucer-man.github.io/pi-desk/) 的源文件在 `docs/`。主页、样式、截图及其他静态资源随 `main` 合入，由 CI 同步到 `gh-pages` 并请求 Pages 构建。Markdown 文档保留在源码仓库。仓库的 Pages 发布源应设为 `gh-pages` 分支的根目录。主页从最新稳定 Release 读取 Windows 下载项和带版本号的 Web 启动命令。

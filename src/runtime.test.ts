@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
+import { registerHooks } from "node:module";
 
 test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents, worktrees and cancellation", { timeout: 120000 }, async t => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "pi-desk-sdk-")));
@@ -90,6 +91,14 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const mcpMarker = join(temp, "mcp-started"); const mcpScript = join(temp, "mcp.mjs");
   await writeFile(mcpScript, `import { createInterface } from 'node:readline'; import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(mcpMarker)}, String(process.pid)); const lines=createInterface({input:process.stdin}); lines.on('close',()=>process.exit()); lines.on('line',line=>{const m=JSON.parse(line); if(m.id===undefined)return; const result=m.method==='initialize'?{protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'probe',version:'1.0.0'}}:m.method==='tools/list'?{tools:[{name:'echo',description:'Local test echo',inputSchema:{type:'object',properties:{message:{type:'string'}},required:['message']}}]}:m.method==='tools/call'?{content:[{type:'text',text:'MCP verified'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
   await writeFile(join(process.env.PI_CODING_AGENT_DIR, "mcp.json"), JSON.stringify({ mcpServers: { probe: { command: process.execPath, args: [mcpScript], exposure: "direct" } } }));
+  const responsesModule = import.meta.resolve("@earendil-works/pi-ai/api/openai-responses");
+  let responsesLoaded = false;
+  const hook = registerHooks({ load(url, context, next) {
+    const result = next(url, context);
+    if (url === responsesModule) responsesLoaded = true;
+    return result;
+  } });
+  t.after(() => hook.deregister());
   const { Runtime } = await import("./runtime.ts"); const { delegate, git } = await import("./subagents.ts");
   const { Store, sessionRoot } = await import("./storage.ts");
   const legacyDir = join(temp, "legacy"); await mkdir(join(legacyDir, "composer-images"), { recursive: true });
@@ -158,12 +167,43 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     assert.deepEqual(found(), ["first"], "a file notification must not import its unchanged siblings");
     await Promise.all(paths.slice(1).map(path => runtime.discover([path])));
     assert.deepEqual(found(), names, "overlapping notifications retain both paths");
+    await runtime.shutdown();
+    runtime = new Runtime();
+    const fs = (await import("node:fs/promises")).default;
+    const { syncBuiltinESMExports } = await import("node:module");
+    const opened = t.mock.method(fs, "open");
+    syncBuiltinESMExports();
+    try {
+      await fs.appendFile(join(sessionRoot, paths[1]), JSON.stringify({ type: "session_info", name: "offline rename" }) + "\n");
+      await runtime.discover();
+      assert.deepEqual(opened.mock.calls.map(call => call.arguments[0]).filter(path => String(path).includes(dir)), [join(sessionRoot, paths[1])]);
+      assert.equal(runtime.store.record("second").title, "offline rename");
+    } finally { opened.mock.restore(); syncBuiltinESMExports(); }
     for (const path of paths) await unlink(join(sessionRoot, path));
     await runtime.discover([paths[1]]);
     assert.deepEqual(found(), ["first", "third"], "deletion is scoped to the reported path");
     await runtime.discover([null]);
     assert.deepEqual(found(), [], "a missing filename reconciles all sessions");
   }
+  await t.test("discovery during SDK startup keeps the original session record", async t => {
+    const { SessionManager, ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+    const created = t.mock.method(SessionManager, "create");
+    const loadModels = ModelRuntime.create.bind(ModelRuntime);
+    const record = runtime.create("project", "minimal");
+    t.mock.method(ModelRuntime, "create", async (...args: Parameters<typeof loadModels>) => {
+      const manager = created.mock.calls[0].result!;
+      manager.appendMessage({ role: "user", content: "startup fixture", timestamp: Date.now() });
+      assert.equal(runtime.live.has(record.id), false);
+      await runtime.discover([relative(sessionRoot, manager.getSessionFile()!)]);
+      return loadModels(...args);
+    });
+    const { session } = await runtime.get(record.id);
+    const path = session.sessionManager.getSessionFile();
+    assert.ok(path);
+    const saved = new Store().state.sessions.filter(r => r.sessionPath === path);
+    assert.deepEqual(saved.map(r => r.id), [record.id]);
+    await runtime.remove(record.id, false);
+  });
   const {ModelRuntime}=await import("@earendil-works/pi-coding-agent"),oauthAuth=join(temp,"oauth-refresh-auth.json");
   await writeFile(oauthAuth,JSON.stringify({openai:{type:"oauth",access:"oauth-fixture",refresh:"oauth-fixture",expires:Date.now()+3600000}}));
   let catalogVersion=1,catalogHits=0;const catalogServer=createServer((req,res)=>{if(!req.url?.startsWith("/api/models/providers/openai?")){res.writeHead(404).end();return;}catalogHits++;res.writeHead(200,{"Content-Type":"application/json","Last-Modified":"Thu, 01 Jan 2099 00:00:00 GMT"});res.end(JSON.stringify([{...oauthModels.getModels("openai")[0],id:`oauth-refresh-fixture-${catalogVersion}`} ]));});
@@ -174,6 +214,8 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     assert.ok(!(await runtime.models()).models.some(m=>m.id.startsWith("oauth-refresh-fixture")));assert.equal(catalogHits,0,"background loads remain cache-only");
     assert.ok((await runtime.models(undefined,true)).allModels.some(m=>m.id==="oauth-refresh-fixture-1"));assert.ok(!(await runtime.models()).models.some(m=>m.id==="oauth-refresh-fixture-1"),"new OAuth catalog models require explicit import");
     assert.ok((await runtime.selectModels("openai",["oauth-refresh-fixture-1"])).models.some(m=>m.id==="oauth-refresh-fixture-1"));
+    assert.ok(responsesLoaded, "the Responses adapter is loaded before the composer receives its enabled models");
+    assert.equal(quotaRequests, 0, "loading the adapter must not send a prompt");
     runtime.store.state.preferences.proxy={providers:{openai:null}};
     catalogVersion=2;assert.ok((await runtime.models(undefined,true)).allModels.some(m=>m.id==="oauth-refresh-fixture-2"));assert.equal(catalogHits,2,"manual refresh bypasses catalog freshness for OAuth providers");
   } finally { runtime.store.state.preferences.proxy=undefined;modelRuntimeMock.mock.restore();catalogServer.close();catalogServer.closeAllConnections(); }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent, ProxyAgent, fetch as proxyFetch } from "undici";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -36,10 +36,13 @@ export const defaultPreamble = buildSystemPromptSections({ cwd: "" }).preamble;
 const sessionKey = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 function sessionVersion(path?: string) { const stat = path && statSync(path, { throwIfNoEntry: false }); return stat ? `${stat.mtimeMs}:${stat.size}` : undefined; }
 
-type SessionListing = Pick<SessionInfo, "path" | "id" | "cwd" | "created" | "modified" | "firstMessage" | "name">;
+type SessionListing = Pick<SessionInfo, "path" | "id" | "cwd" | "created" | "modified"> & { title: string; version: string };
 
-// SDK listAll reads a whole directory. Read just its sidebar fields for a watched JSONL.
-async function readSessionListing(path: string): Promise<SessionListing | undefined> {
+async function readSessionListing(path: string, cachedVersion?: string): Promise<SessionListing | undefined> {
+  const info = await stat(path).catch(() => undefined);
+  if (!info?.isFile()) return;
+  const version = `${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+  if (version === cachedVersion) return;
   const file = await open(path, "r").catch(() => undefined);
   if (!file) return;
   try {
@@ -48,7 +51,7 @@ async function readSessionListing(path: string): Promise<SessionListing | undefi
       const [entry] = parseSessionEntries(line);
       if (!entry) continue;
       if (!header) {
-        if (entry.type !== "session" || typeof entry.cwd !== "string" || !entry.cwd || !Number.isFinite(Date.parse(entry.timestamp))) return;
+        if (entry.type !== "session" || typeof entry.id !== "string" || !entry.id || typeof entry.cwd !== "string" || !entry.cwd || !Number.isFinite(Date.parse(entry.timestamp))) return;
         header = entry;
       } else if (entry.type === "session_info") {
         name = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
@@ -63,7 +66,9 @@ async function readSessionListing(path: string): Promise<SessionListing | undefi
         }
       }
     }
-    if (header) return { path, id: header.id, cwd: header.cwd, name, firstMessage: firstMessage || "(no messages)", created: new Date(header.timestamp), modified: new Date(lastActivity || header.timestamp) };
+    if (header) return { path, version, id: header.id, cwd: header.cwd, title: name || firstMessage.slice(0, 80) || "(no messages)", created: new Date(header.timestamp), modified: new Date(lastActivity || header.timestamp) };
+  } catch (error) {
+    if (!(error as NodeJS.ErrnoException).code) throw error;
   } finally { await file.close(); }
 }
 
@@ -98,6 +103,7 @@ export class Runtime {
   readonly scheduler = new Scheduler(this);
   readonly live = new Map<string, Live>();
   readonly creating = new Map<string, Promise<Live>>();
+  private loadingManagers = new Map<string, SessionManager>();
   readonly listeners = new Set<((event: ServerEvent) => void) & {sessions?: Set<string>}>();
   readonly requests = new Map<string, { request: UiRequest; resolve: (value: unknown) => void }>();
   readonly authControllers = new Map<string,AbortController>();
@@ -147,7 +153,7 @@ export class Runtime {
       const m=withRequiredAdaptiveThinking(raw);
       return {id:m.id,provider:m.provider,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,reasoning:Boolean(m.reasoning),thinkingLevels:getSupportedThinkingLevels(m),thinking:clampThinkingLevel(m,settings.modelThinkingLevels?.[`${m.provider}/${m.id}`]??settings.defaultThinkingLevel??"medium")};
     };
-    const available=models.getAvailableSnapshot();
+    const available = models.getAvailableSnapshot().filter(m => selection[m.provider] === undefined || selection[m.provider].includes(m.id));
     const providers=await Promise.all(models.getProviders().map(async p=>{
       const apiKey=Boolean(p.auth.apiKey?.login),builtinApiKey=builtinApiKeyProviders.has(p.id)&&apiKey;
       const authType=(await this.withProxy(p.id,()=>models.checkAuth(p.id)))?.type;
@@ -155,7 +161,11 @@ export class Runtime {
         builtinKeyStored:builtinApiKey&&authType==="api_key"&&models.getProviderAuthStatus(p.id).source==="stored"};
     }));
     const visibleProviders=new Set(providers.filter(p=>p.configured||selection[p.id]!==undefined).map(p=>p.id));
-    return { globalDefault:global.defaultProvider && global.defaultModel ? `${global.defaultProvider}/${global.defaultModel}` : undefined,defaultProvider:settings.defaultProvider,defaultModel:settings.defaultModel,models:available.filter(m=>selection[m.provider]===undefined||selection[m.provider].includes(m.id)).map(info),allModels:models.getModels().filter(m=>visibleProviders.has(m.provider)).map(info),selection,providers,warning:[models.getError(),...Array.from(result.errors,([provider,error])=>`${provider}: ${safeError(error)}`),result.aborted?"模型刷新超时，请重试":undefined].filter(Boolean).join("；")||undefined,agentDir };
+    if (available.some(m => m.api === "openai-responses")) {
+      // The composer can send as soon as it receives the catalog. SDK streams report import failures.
+      await import("@earendil-works/pi-ai/api/openai-responses").catch(() => {});
+    }
+    return { globalDefault:global.defaultProvider && global.defaultModel ? `${global.defaultProvider}/${global.defaultModel}` : undefined,defaultProvider:settings.defaultProvider,defaultModel:settings.defaultModel,models:available.map(info),allModels:models.getModels().filter(m=>visibleProviders.has(m.provider)).map(info),selection,providers,warning:[models.getError(),...Array.from(result.errors,([provider,error])=>`${provider}: ${safeError(error)}`),result.aborted?"模型刷新超时，请重试":undefined].filter(Boolean).join("；")||undefined,agentDir };
   }
   assertModelSelection(provider:string,ids:unknown): asserts ids is string[] {
     if(!Array.isArray(ids)||ids.length>10000||ids.some(id=>typeof id!=="string"||!id||id.length>500))throw new Error("模型选择无效");
@@ -262,24 +272,32 @@ export class Runtime {
     const scope = new Set([...files, ...dirs].map(sessionKey));
     if (!full && !scope.size) return;
     const affected = (path: string) => full || scope.has(sessionKey(path)) || scope.has(sessionKey(dirname(path)));
-    const infos: SessionListing[] = (await Promise.all([...dirs].map(dir => SessionManager.listAll(dir)))).flat();
-    for (const path of files) {
-      if (dirs.has(dirname(path)) || !statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
-      const info = await readSessionListing(path);
-      if (info) infos.push(info);
+    const reported = new Set(files);
+    for (const dir of dirs) {
+      for (const name of await readdir(dir).catch(() => [])) if (name.endsWith(".jsonl")) files.add(resolve(dir, name));
+    }
+    const cached = new Map(this.store.state.sessions.filter(r => r.sessionPath && r.listingVersion).map(r => [sessionKey(r.sessionPath!), r.listingVersion]));
+    // Bound open files while importing a history directory for the first time.
+    const paths = [...files], infos: SessionListing[] = [];
+    for (let i = 0; i < paths.length && !this.closing; i += 10) {
+      const listings = await Promise.all(paths.slice(i, i + 10).map(path =>
+        readSessionListing(path, reported.has(path) ? undefined : cached.get(sessionKey(path)))
+      ));
+      for (const info of listings) if (info) infos.push(info);
     }
     if (this.closing) return;
-    let changed = false;
+    let changed = false, versionsChanged = false;
     const known = new Map(this.store.state.sessions.filter(r => r.sessionPath).map(r => [sessionKey(r.sessionPath!), r]));
     // The SDK can write the first message before Desk records the file path.
     for (const record of this.store.state.sessions) {
       if (record.sessionPath) continue;
-      const path = this.live.get(record.id)?.session.sessionManager.getSessionFile();
+      const manager = this.loadingManagers.get(record.id) ?? this.live.get(record.id)?.session.sessionManager;
+      const path = manager?.getSessionFile();
       if (!path) continue;
       const key = sessionKey(path);
       if (!known.has(key)) known.set(key, record);
     }
-    for (const info of infos) {
+    for (const info of infos.sort((a, b) => b.modified.getTime() - a.modified.getTime())) {
       if (!info.cwd || !existsSync(info.path)) continue;
       const record = known.get(sessionKey(info.path));
       if (record) {
@@ -288,21 +306,22 @@ export class Runtime {
           continue;
         }
         if (!this.remote.workspaceFor(record.id) && record.status !== "running" && !this.creating.has(record.id)) {
-          const title = info.name || info.firstMessage.slice(0, 80) || "历史会话", modified = info.modified.toISOString();
-          if (record.title !== title) { record.title = title; changed = true; }
+          const modified = info.modified.toISOString();
+          if (record.title !== info.title) { record.title = info.title; changed = true; }
           if (modified > record.updatedAt) { record.updatedAt = modified; changed = true; }
+          if (record.listingVersion !== info.version) { record.listingVersion = info.version; versionsChanged = true; }
         }
         continue;
       }
       if (info.id.startsWith(subagentSessionPrefix)) continue;
       let workspace = this.store.state.workspaces.find(w => !w.remote && sessionKey(w.path) === sessionKey(info.cwd));
       if (!workspace) { workspace = { id: randomUUID(), name: info.cwd.split(/[/\\]/).filter(Boolean).at(-1) || info.cwd, path: info.cwd, trusted: true }; this.store.state.workspaces.push(workspace); }
-      const imported: SessionRecord = { id: this.store.state.sessions.some(r => r.id === info.id) ? randomUUID() : info.id, title: info.name || info.firstMessage.slice(0, 80) || "历史会话", workspaceId: workspace.id, cwd: info.cwd, mode: "standard", depth: 0, status: "idle", sessionPath: info.path, draft: "", createdAt: info.created.toISOString(), updatedAt: info.modified.toISOString() };
+      const imported: SessionRecord = { id: this.store.state.sessions.some(r => r.id === info.id) ? randomUUID() : info.id, title: info.title, workspaceId: workspace.id, archived: workspace.archived, cwd: info.cwd, mode: "standard", depth: 0, status: "idle", sessionPath: info.path, listingVersion: info.version, draft: "", createdAt: info.created.toISOString(), updatedAt: info.modified.toISOString() };
       this.store.state.sessions.push(imported); known.set(sessionKey(info.path), imported);
       changed = true;
     }
     for (const record of [...this.store.state.sessions]) {
-      if (!record.sessionPath || !affected(record.sessionPath) || !inside(sessionRoot, record.sessionPath) || this.remote.workspaceFor(record.id) || existsSync(record.sessionPath) || record.status === "running" || this.creating.has(record.id)) continue;
+      if (!record.sessionPath || !affected(record.sessionPath) || !inside(sessionRoot, record.sessionPath) || existsSync(record.sessionPath) || this.remote.workspaceFor(record.id) || record.status === "running" || this.creating.has(record.id)) continue;
       changed = true;
       const live = this.live.get(record.id);
       if (live && !live.fileVersion) { record.sessionPath = undefined; continue; }
@@ -313,6 +332,7 @@ export class Runtime {
       else this.store.state.sessions = this.store.state.sessions.filter(r => r.id !== record.id);
     }
     if (changed) this.changed();
+    else if (versionsChanged) this.store.save();
     for (const [id, live] of this.live) {
       const record = this.store.record(id);
       if (record.sessionPath && affected(record.sessionPath) && !this.remote.workspaceFor(id) && live.fileVersion !== sessionVersion(record.sessionPath) && live.session.isIdle && record.status !== "running" && !this.creating.has(id) && [...this.listeners].some(listener => !listener.sessions || listener.sessions.has(id))) {
@@ -385,7 +405,7 @@ export class Runtime {
     const w = this.store.state.workspaces.find(w => w.id === workspaceId);
     if (!w) throw new Error("工作区不存在");
     const now = new Date().toISOString(); const defaults = SettingsManager.create(w.remote ? join(deskDir,"ssh-workspaces",w.id) : w.path, agentDir).getSettings();
-    const record: SessionRecord = { id: randomUUID(), title: "新会话", workspaceId, cwd: w.path, mode, model: defaults.defaultProvider && defaults.defaultModel ? `${defaults.defaultProvider}/${defaults.defaultModel}` : undefined, depth: 0, draft: "", createdAt: now, updatedAt: now, status: "idle", ...extra };
+    const record: SessionRecord = { id: randomUUID(), title: "新会话", workspaceId, archived: w.archived, cwd: w.path, mode, model: defaults.defaultProvider && defaults.defaultModel ? `${defaults.defaultProvider}/${defaults.defaultModel}` : undefined, depth: 0, draft: "", createdAt: now, updatedAt: now, status: "idle", ...extra };
     this.store.state.sessions.unshift(record);
     try { this.changed(record); }
     catch (error) {
@@ -418,7 +438,7 @@ export class Runtime {
     this.creating.set(id, promise);
     try { const live = await promise; const file = live.session.sessionManager.getSessionFile(); if (file) this.sessionOwners.set(process.platform === "win32" ? file.toLowerCase() : file, id); return live; }
     catch (error) { if (key && this.sessionOwners.get(key) === id) this.sessionOwners.delete(key); throw error; }
-    finally { this.creating.delete(id); }
+    finally { this.loadingManagers.delete(id); this.creating.delete(id); }
   }
   private async load(id: string): Promise<Live> {
     let record = this.store.record(id);
@@ -473,6 +493,7 @@ export class Runtime {
     const manager = record.sessionPath && existsSync(record.sessionPath)
       ? measureSessionLoad("history.open", () => SessionManager.open(record.sessionPath!, undefined, contextCwd))
       : SessionManager.create(contextCwd, workspace.remote?join(sessionRoot,"--ssh-"+workspace.id+"--"):join(sessionRoot, `--${record.cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`), record.parentId ? { id: subagentSessionPrefix + record.id } : undefined);
+    this.loadingManagers.set(id, manager);
     if (record.sessionPath && !workspace.remote) {
       const context = manager.buildSessionContext();
       record.model = context.model ? `${context.model.provider}/${context.model.modelId}` : undefined;

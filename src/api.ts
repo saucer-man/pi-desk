@@ -279,6 +279,30 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if(data.maxRetries!==undefined)for(const live of runtime.live.values())live.session.settingsManager.applyOverrides({retry:{enabled:true,maxRetries:data.maxRetries}});
     json(res, runtime.store.state.preferences); return;
   }
+  if (path === "/api/browse" && method === "POST") {
+    const data = await body(req);
+    const start = await directory(text(data.path) || homedir()).catch(() => homedir());
+    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) { json(res,{fallback:true,start}); return; }
+    const controller = new AbortController();
+    res.once("close", () => controller.abort());
+    const options = { cwd:start, windowsHide:true, signal:controller.signal };
+    try {
+      const exec = promisify(execFile);
+      let selected;
+      if (process.platform === "win32") {
+        selected = await exec("powershell.exe", ["-NoProfile","-NonInteractive","-STA","-Command",
+          "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object Windows.Forms.FolderBrowserDialog; $d.SelectedPath=(Get-Location).Path; $owner=New-Object Windows.Forms.Form; $owner.TopMost=$true; if($d.ShowDialog($owner) -eq 'OK'){[Console]::Write($d.SelectedPath)}"], options);
+      } else if (process.platform === "darwin") {
+        selected = await exec("osascript", ["-e", "try", "-e", "POSIX path of (choose folder default location (POSIX file (system attribute \"PWD\")))", "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"], {...options, env:{...process.env,PWD:start}});
+      } else if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+        selected = await exec("zenity", ["--file-selection","--directory","--filename",start+"/"], options);
+      } else { json(res,{fallback:true,start}); return; }
+      json(res, {path:selected.stdout.replace(/[\r\n]+$/, "") || null});
+    } catch (error) {
+      if (!controller.signal.aborted) json(res, process.platform === "linux" && (error as {code?: number}).code === 1 ? {path:null} : {fallback:true,start});
+    }
+    return;
+  }
   if (path === "/api/browse" && method === "GET") {
     const dir = await directory(url.searchParams.get("path") || homedir()); const entries = await readdir(dir, { withFileTypes: true });
     const parent = dirname(dir);
@@ -291,14 +315,28 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if (resource === "workspaces") {
     if (!id && method === "POST") {
-      const data = await body(req);if(data.remote===true){json(res,await runtime.remote.add(data));return;} const cwd = await directory(text(data.path)); let w = runtime.store.state.workspaces.find(w => !w.remote && relative(w.path, cwd) === "");
+      const data = await body(req);if(data.remote===true){json(res,await runtime.remote.add(data));return;} const cwd = await directory(text(data.path), true); let w = runtime.store.state.workspaces.find(w => !w.remote && relative(w.path, cwd) === "");
       if (!w) { w = { id: randomUUID(), name: typeof data.name === "string" && data.name.trim() ? data.name.slice(0, 100) : basename(cwd) || cwd, path: cwd, trusted: true }; runtime.store.state.workspaces.push(w); } else w.trusted = true;
       w.hidden=false; runtime.changed(); json(res, w); return;
     }
     if(id&&action==="reconnect"&&method==="POST"){const w=workspace(runtime,id);if(!w.remote)throw new Error("不是 SSH 工作区");await runtime.remote.connect(w);json(res,w);return;}
     if(id&&action==="ssh-info"&&method==="GET"){const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w?.remote)throw new Error("不是 SSH 工作区");const identity=await sshIdentity(w.remote.target,w.remote.port);json(res,identity);return;}
     if(id&&action==="disconnect"&&method==="POST"){const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w?.remote)throw new Error("不是 SSH 工作区");if(runtime.store.state.sessions.some(r=>r.workspaceId===id&&(r.status==="running"||runtime.creating.has(r.id)))||runtime.store.state.schedules?.some(task=>task.workspaceId===id&&task.lastStatus==="running"))throw new Error("工作区仍有运行中的任务或正在加载资源");await runtime.remote.disconnect(id);json(res,w);return;}
-    if (id && !action && method === "PATCH") { const w = runtime.store.state.workspaces.find(w => w.id === id); if (!w) throw new Error("工作区不存在"); const data = await body(req); if (data.pinned !== undefined && typeof data.pinned !== "boolean") throw new Error("置顶状态必须是布尔值"); if (data.name !== undefined) {const name=text(data.name,100).trim();if(!name)throw new Error("工作区名称不能为空");if(runtime.store.state.workspaces.some(item=>item.id!==id&&!item.hidden&&item.name===name))throw new Error("已有同名工作区");w.name=name;} if (data.pinned !== undefined) w.pinned = data.pinned; if (data.trusted === true) w.trusted = true; runtime.changed(); json(res, w); return; }
+    if (id && !action && method === "PATCH") {
+      const data = await body(req), w = workspace(runtime, id);
+      if (data.pinned !== undefined && typeof data.pinned !== "boolean") throw new Error("置顶状态必须是布尔值");
+      const sessions = runtime.store.state.sessions.filter(r => r.workspaceId === id);
+      if (data.archived !== undefined && typeof data.archived !== "boolean") throw new Error("归档状态必须是布尔值");
+      if (data.archived && (sessions.some(r => r.status === "running" || runtime.creating.has(r.id)) || runtime.store.state.schedules?.some(task => task.workspaceId === id && task.lastStatus === "running"))) throw new Error("请先停止此工作区中的任务");
+      if (data.name !== undefined) {const name=text(data.name,100).trim();if(!name)throw new Error("工作区名称不能为空");if(runtime.store.state.workspaces.some(item=>item.id!==id&&!item.hidden&&item.name===name))throw new Error("已有同名工作区");w.name=name;}
+      if (data.archived !== undefined) {
+        w.archived = data.archived;
+        for (const record of sessions) record.archived = w.archived;
+      }
+      if (data.pinned !== undefined) w.pinned = data.pinned;
+      if (data.trusted === true) w.trusted = true;
+      runtime.changed(); json(res, w); return;
+    }
     if (id && (!action && method === "DELETE" || action === "remove" && method === "POST")) {
       const w = runtime.store.state.workspaces.find(workspace => workspace.id === id);
       if (!w) throw new Error("工作区不存在");

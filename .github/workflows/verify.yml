@@ -39,7 +39,7 @@ jobs:
         run: |
           node node_modules/playwright-core/cli.js install --with-deps chromium
           node --input-type=module -e 'import { chromium } from "playwright-core"; import { appendFileSync } from "node:fs"; appendFileSync(process.env.GITHUB_ENV, `PI_DESK_BROWSER_EXECUTABLE=${chromium.executablePath()}\n`);'
-      - name: Build the native desktop installer
+      - name: Build the Windows folder portable ZIP or native desktop package
         shell: bash
         env:
           CSC_LINK: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_LINK || runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
@@ -105,8 +105,8 @@ jobs:
         with:
           name: pi-desk-desktop-${{ matrix.os }}
           path: |
-            build/desktop/Pi-Desk-windows-x64-portable.exe
-            build/desktop/portable.yml
+            build/desktop/Pi-Desk-windows-x64-portable.zip
+            build/desktop/portable-zip.yml
             build/desktop/Pi-Desk-*.dmg
             build/desktop/Pi-Desk-*.AppImage
             build/desktop/*.blockmap
@@ -136,6 +136,44 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  homepage:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: node-web
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    concurrency: publish-pi-desk-homepage
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: site
+      - name: Publish verified homepage assets and wait for Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then exit 0; fi
+          rsync -a --delete --exclude='/.git/' --exclude='/CNAME' --exclude='/.nojekyll' --exclude='*.md' docs/ site/
+          cd site
+          git add -A
+          if ! git diff --cached --quiet; then
+            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "Publish homepage from $GITHUB_SHA"
+            git push origin HEAD:gh-pages
+          fi
+          sha=$(git rev-parse HEAD)
+          builds="repos/$GITHUB_REPOSITORY/pages/builds"
+          status() { gh api "$builds/latest" --jq "select(.commit == \"$sha\") | .status"; }
+          if [[ "$(status)" == built ]]; then exit 0; fi
+          gh api --method POST "$builds" --silent
+          for attempt in {1..60}; do
+            case "$(status)" in built) exit 0 ;; errored) exit 1 ;; esac
+            sleep 5
+          done
+          exit 1
+
   release:
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/v')
     runs-on: ubuntu-latest
@@ -155,6 +193,7 @@ jobs:
           tag="${GITHUB_REF_NAME#release/}"
           git fetch origin "refs/tags/$tag"
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          test "$sha" = "$(git rev-parse 'HEAD^{commit}')"
           run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/verify.yml/runs" -f event=push -f head_sha="$sha" --jq 'first(.workflow_runs[] | select(.head_branch == "main" and .conclusion == "success") | .id) // empty')
           if [[ -z "$run" ]]; then echo "::error::A successful main build for $tag ($sha) is required"; exit 1; fi
           echo "Using verified artifacts from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
@@ -194,19 +233,24 @@ jobs:
         run: |
           mv package/*.tgz desktop/pi-desk.tgz
           cd desktop
-          for asset in Pi-Desk-windows-x64-portable.exe Pi-Desk-macos-{arm64,x64}.dmg Pi-Desk-linux-x86_64.AppImage portable.yml latest-{arm64,x64}-mac.yml latest-linux.yml; do
+          for asset in Pi-Desk-windows-x64-portable.zip Pi-Desk-macos-{arm64,x64}.dmg Pi-Desk-linux-x86_64.AppImage portable-zip.yml latest-{arm64,x64}-mac.yml latest-linux.yml; do
             test -s "$asset"
           done
-          assets=(pi-desk.tgz Pi-Desk-* portable.yml latest*.yml)
+          assets=(pi-desk.tgz Pi-Desk-* portable-zip.yml latest*.yml)
           sha256sum "${assets[@]}" > SHA256SUMS
-          if [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "$draft" == false ]]; then
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output ../published-SHA256SUMS
             cmp SHA256SUMS ../published-SHA256SUMS
             exit 0
           fi
           flags=(--latest)
           if [[ "$PACKAGE_VERSION" == *-* ]]; then flags=(--prerelease --latest=false); fi
-          gh release create "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes "Windows x64 portable EXE (existing Setup users: download and launch the portable app once), macOS Apple Silicon and Intel, and Linux x64. Web: \`npx https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/pi-desk.tgz web\`."
+          if [[ "$draft" == true ]]; then
+            gh release upload "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes "Windows x64 portable ZIP (extract once and run Pi Desk.exe), macOS Apple Silicon and Intel, and Linux x64. Web: \`npx https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/pi-desk.tgz web\`."
+          fi
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
 
   published-update:

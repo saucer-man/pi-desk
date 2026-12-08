@@ -71,6 +71,7 @@ export async function importRemoteHistory(runtime:Runtime,w:Workspace,connection
   for(const [id,item] of candidates){
     const source=item.source,existing=item.existing;
     const record=structuredClone({...source,...existing,id,workspaceId:w.id}) as SessionRecord;
+    if (!existing && w.archived) record.archived = true;
     if(!record.cwd||!record.cwd.startsWith("/"))record.cwd=w.path;
     if(!agentModes(runtime.store.state.preferences.modes).some(mode=>mode.id===record.mode))record.mode="standard";
     record.status=record.status==="running"?"paused":record.status||"idle";

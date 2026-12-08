@@ -9,6 +9,7 @@
     "electron-updater": "6.8.11"
   },
   "devDependencies": {
+    "@electron/asar": "3.4.1",
     "electron": "45.6.1",
     "electron-builder": "26.18.0"
   },
@@ -29,7 +30,8 @@
     ],
     "npmRebuild": false,
     "win": {
-      "target": "portable",
+      "target": "zip",
+      "electronLanguages": ["en", "zh"],
       "icon": "pi-desk.ico",
       "artifactName": "Pi-Desk-windows-${arch}-portable.${ext}"
     },
@@ -48,9 +50,6 @@
       "category": "Development",
       "executableName": "pi-desk",
       "artifactName": "Pi-Desk-linux-${arch}.${ext}"
-    },
-    "portable": {
-      "unpackDirName": true
     }
   },
   "author": "saucer-man"

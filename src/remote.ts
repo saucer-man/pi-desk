@@ -152,7 +152,7 @@ export class RemoteManager {
   constructor(runtime:Runtime){this.runtime=runtime;for(const w of runtime.store.state.workspaces)if(w.remote)w.remote.connected=false;}
   workspaceFor(id?:string){if(!id)return;const record=this.runtime.store.state.sessions.find(r=>r.id===id);return this.runtime.store.state.workspaces.find(w=>w.remote&&(w.id===id||w.id===record?.workspaceId));}
   async anchor(w:Workspace){const path=join(deskDir,"ssh-workspaces",w.id);await mkdir(path,{recursive:true,mode:0o700});return path;}
-  async connect(w:Workspace):Promise<HelperConnection>{
+  async connect(w:Workspace,createDirectory=false):Promise<HelperConnection>{
     const current=this.connected.get(w.id);if(current&&!current.closed)return current;
     const pending=this.starting.get(w.id);if(pending)return pending;
     if(this.closing||!w.remote)throw Error("不是 SSH 工作区或服务正在退出");
@@ -163,7 +163,8 @@ export class RemoteManager {
       const key=JSON.stringify([config.target,config.port,identity.fingerprint]);let preparation=this.prepared.get(key);
       if(!preparation){preparation=prepare(config.target,config.port);this.prepared.set(key,preparation);void preparation.catch(()=>this.prepared.delete(key));}
       const ready=await preparation;if(this.closing)throw Error("服务正在退出");
-      const child=spawn("ssh",[...sshArgs(config.target,config.port),quote(ready.path)+" serve-stdio"],{windowsHide:true});
+      const command=(createDirectory ? "mkdir -p "+quote(w.path)+" && " : "")+quote(ready.path)+" serve-stdio";
+      const child=spawn("ssh",[...sshArgs(config.target,config.port),command],{windowsHide:true});
       const connection=new HelperConnection(child,error=>{if(this.connected.get(w.id)===connection){this.connected.delete(w.id);config.connected=false;config.error=error.message;this.runtime.changed();}});
       try{
         const nonce=randomUUID(),hello=(await connection.call("system.hello",{nonce,clientVersion:"2.0.0"})).value;
@@ -182,7 +183,7 @@ export class RemoteManager {
     if(!path.startsWith("/")||path.length>2000||/[\r\n\0]/.test(path)||posix.normalize(path)!==path)throw Error("请提供规范的远端项目绝对路径");
     const existing=this.runtime.store.state.workspaces.find(w=>w.remote?.target===target&&w.remote.port===port&&w.path===path);if(existing){existing.trusted=true;await this.connect(existing);existing.hidden=false;this.runtime.changed();return existing;}
     const w:Workspace={id:randomUUID(),name:typeof data.name==="string"&&data.name.trim()?data.name.trim():`${target}:${posix.basename(path)}`,path,trusted:true,remote:{target,port}};
-    this.runtime.store.state.workspaces.push(w);try{await this.connect(w);return w;}catch(error){this.runtime.store.state.workspaces=this.runtime.store.state.workspaces.filter(item=>item!==w);this.runtime.changed();throw error;}
+    this.runtime.store.state.workspaces.push(w);try{await this.connect(w,true);return w;}catch(error){this.runtime.store.state.workspaces=this.runtime.store.state.workspaces.filter(item=>item!==w);this.runtime.changed();throw error;}
   }
   async root(w:Workspace,cwd=w.path){const connection=await this.connect(w);return {connection,root:await connection.root(cwd)};}
   logical(root:string,path="."){

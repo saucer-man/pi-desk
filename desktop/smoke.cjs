@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
-const { chmod, copyFile, mkdir, mkdtemp, readdir, realpath, rm, stat } = require("node:fs/promises");
+const { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } = require("node:fs/promises");
 const { createReadStream } = require("node:fs");
 const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
@@ -47,15 +47,15 @@ async function smoke() {
   const home = await mkdtemp(join(tempRoot, "pi-desk-smoke-"));
   const output = resolve(__dirname, "../build/desktop");
   const win = process.platform === "win32", mac = process.platform === "darwin";
-  const name = win ? "Pi-Desk-windows-x64-portable.exe" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
+  const name = win ? "Pi-Desk-windows-x64-portable.zip" : mac ? `Pi-Desk-macos-${process.arch}.dmg` : "Pi-Desk-linux-x86_64.AppImage";
   if (process.argv.includes("--release")) await downloadFromHomepage(output, name);
   let previous = process.argv.includes("--release") && process.env.PI_DESK_PREVIOUS_TAG;
   if (win && previous) {
     const response = await fetch(`https://github.com/saucer-man/pi-desk/releases/download/${previous}/${name}`, {method:"HEAD"});
-    if (response.status === 404) previous = undefined; // First portable release, following Setup-only releases.
+    if (response.status === 404) previous = undefined; // The first folder release follows a single-file EXE.
     else assert.ok(response.ok);
   }
-  const manifest = win ? "portable.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
+  const manifest = win ? "portable-zip.yml" : mac ? `latest-${process.arch}-mac.yml` : "latest-linux.yml";
   const feed = createServer(async (request, response) => {
     const file = new URL(request.url, "http://localhost").pathname.slice(1);
     if (![manifest, name].includes(file)) return response.writeHead(404).end();
@@ -78,16 +78,14 @@ async function smoke() {
     const env = { ...process.env, LOCALAPPDATA: home, XDG_CACHE_HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), PI_DESK_DIR: join(home, "desk") };
     if (win) {
       env.APPDATA = home;
-      env.PORTABLE_EXECUTABLE_FILE = join(home, "My Pi Desk.exe");
-      await copyFile(installer, env.PORTABLE_EXECUTABLE_FILE);
-      if (process.argv.includes("--release")) {
-        const container = join(home,"archive"), appDir = join(home,"extracted");
-        execFileSync("7z", ["x","-y","-o"+container,installer], {stdio:"ignore"});
-        const archive = (await readdir(container,{recursive:true})).find(file => /app-.*\.7z$/i.test(file));
-        assert.ok(archive, "Embedded portable application archive");
-        execFileSync("7z", ["x","-y","-o"+appDir,join(container,archive)], {stdio:"ignore"});
-        executablePath = join(appDir, "Pi Desk.exe");
-      } else executablePath = join(output, "win-unpacked", "Pi Desk.exe");
+      const appDir = join(home, "portable");
+      await mkdir(appDir);
+      execFileSync("tar.exe", ["-xf", installer, "-C", appDir]);
+      executablePath = join(appDir, "Pi Desk.exe");
+      const files = (await readdir(appDir, { recursive:true, withFileTypes:true })).filter(entry => entry.isFile());
+      assert.ok(files.length < 500, `Portable ZIP expanded to ${files.length} files`);
+      assert.ok((await stat(join(appDir, "resources/web.asar"))).isFile());
+      await writeFile(join(appDir, "my-note.txt"), "keep");
     } else if (mac) {
       const mount = join(home, "volume"), app = join(home, "Pi Desk.app");
       await mkdir(mount);
@@ -101,6 +99,7 @@ async function smoke() {
       execFileSync(env.APPIMAGE, ["--appimage-extract"], { cwd: home, stdio: "ignore" });
       executablePath = join(home, "squashfs-root/pi-desk");
     }
+    const started = performance.now();
     desktop = await _electron.launch({
       executablePath,
       args: ["--user-data-dir=" + join(home, "electron")],
@@ -112,6 +111,38 @@ async function smoke() {
     }
     const page = await desktop.firstWindow({ timeout: 60000 });
     page.setDefaultTimeout(15000);
+    await page.getByRole("button", { name: "设置", exact: true }).waitFor();
+    if (win) console.log("Portable ZIP launch to usable workspace:", Math.round(performance.now() - started), "ms");
+    if (!previous) {
+      const project = join(home, "chosen project");
+      await mkdir(project);
+      await desktop.evaluate(({dialog}, chosen) => {
+        const original = dialog.showOpenDialog;
+        let cancel = true;
+        dialog.showOpenDialog = async (parent, options) => {
+          if (!parent || !options.properties.includes("openDirectory")) throw Error("Expected a native folder chooser");
+          if (cancel) { cancel = false; return {canceled:true,filePaths:[]}; }
+          dialog.showOpenDialog = original;
+          return {canceled:false,filePaths:[chosen]};
+        };
+      }, project);
+      await page.getByRole("button",{name:"添加工作区",exact:true}).click();
+      const add = page.getByRole("dialog",{name:"添加工作区",exact:true});
+      const path = add.getByLabel("项目路径",{exact:true});
+      await path.fill("original");
+      await add.getByRole("button",{name:"浏览"}).click();
+      await add.getByRole("button",{name:"浏览"}).click();
+      await page.waitForFunction(chosen => document.querySelector("#workspace-path").value === chosen, project);
+      await add.getByRole("button",{name:"取消",exact:true}).click();
+    }
+    if (win && !previous) {
+      execFileSync(executablePath, ["-e", `
+        const load = require('node:module').createRequire(require('node:path').resolve('resources/web.asar/dist/server.js'));
+        load('typebox/format').Format.Set('pi-desk-test', value => value === 'pass');
+        const validator = load('typebox/compile').Compile(load('typebox').Type.String({format: 'pi-desk-test'}));
+        require('node:assert/strict').deepEqual(['pass', 'fail'].map(value => validator.Check(value)), [true, false]);
+      `], {cwd:dirname(executablePath),env:{...env,ELECTRON_RUN_AS_NODE:"1"}});
+    }
     if (win) await desktop.evaluate(({app,BrowserWindow,Menu}) => {
       const win = BrowserWindow.getAllWindows()[0];
       if (Menu.getApplicationMenu() !== null) throw Error("Windows menu is visible");
@@ -120,43 +151,6 @@ async function smoke() {
       app.emit("second-instance");
       if (!win.isVisible()) throw Error("Could not restore from tray");
     });
-    await page.getByRole("button", { name: "设置", exact: true }).click();
-    if (!previous) {
-      await page.getByRole("combobox",{name:"语言",exact:true}).click();
-      await page.getByRole("option",{name:"English",exact:true}).click();
-      await page.getByRole("button",{name:"Agent settings",exact:true}).click();
-      if (win) {
-        await page.getByText("Windows tray notifications",{exact:true}).waitFor();
-        await page.getByRole("button",{name:"Enable notifications",exact:true}).click();
-        await page.getByRole("button",{name:"Turn off notifications",exact:true}).waitFor();
-      }
-      assert.equal(await page.getByText("Reload session resources",{exact:true}).count(),0);
-      await page.getByRole("button",{name:"About",exact:true}).click();
-      assert.equal(await page.evaluate(async()=>(await fetch("/api/diagnostics")).status),404);
-      await page.getByRole("button",{name:"Appearance",exact:true}).click();
-      await page.getByRole("combobox",{name:"Language",exact:true}).click();
-      await page.getByRole("option",{name:"简体中文",exact:true}).click();
-      await page.getByRole("combobox",{name:"语言",exact:true}).waitFor();
-      // The SPA adds this query when selecting a session.
-      await page.evaluate(()=>history.replaceState(null,"","/?sessionId=update-smoke"));
-    }
-    origin = new URL(page.url()).origin;
-    await page.getByRole("button", { name: "关于软件", exact: true }).click();
-    await page.getByText("桌面版", { exact: true }).waitFor();
-    const initialVersion = previous ? previous.slice(1) : version;
-    assert.equal(await page.getByLabel("软件版本", { exact: true }).textContent(), "v" + initialVersion);
-    assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), initialVersion);
-    assert.equal((await fetch(origin + "/api/version")).status, 401);
-    await desktop.evaluate((_electron, { url, channel, live }) => {
-      const updater = process.mainModule.require("electron-updater").autoUpdater;
-      updater.disableDifferentialDownload = true;
-      if (!live) updater.setFeedURL({ provider: "generic", url, channel });
-    }, { url: `http://127.0.0.1:${feed.address().port}`, channel: win ? "portable" : mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
-    if (!previous) {
-      await page.getByRole("button", { name: "检查更新", exact: true }).click();
-      await page.getByText("当前版本已是最新。", { exact: true }).waitFor();
-    }
-
     const terminal = await page.evaluate(async ({ workspace, command }) => {
       const response = await fetch("/api/workspaces", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: workspace })
@@ -184,6 +178,42 @@ async function smoke() {
       });
     }, { workspace: home, command: win ? "Write-Output ('PI_DESK_' + 'PTY_OK')" : "printf '%s%s\\n' PI_DESK_ PTY_OK" });
     assert.match(terminal, /PI_DESK_PTY_OK/);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    if (!previous) {
+      await page.getByRole("combobox",{name:"语言",exact:true}).click();
+      await page.getByRole("option",{name:"English",exact:true}).click();
+      await page.getByRole("button",{name:"Agent settings",exact:true}).click();
+      if (win) {
+        await page.getByText("Windows tray notifications",{exact:true}).waitFor();
+        await page.getByRole("button",{name:"Enable notifications",exact:true}).click();
+        await page.getByRole("button",{name:"Turn off notifications",exact:true}).waitFor();
+      }
+      assert.equal(await page.getByText("Reload session resources",{exact:true}).count(),0);
+      await page.getByRole("button",{name:"About",exact:true}).click();
+      assert.equal(await page.evaluate(async()=>(await fetch("/api/diagnostics")).status),404);
+      await page.getByRole("button",{name:"Appearance",exact:true}).click();
+      await page.getByRole("combobox",{name:"Language",exact:true}).click();
+      await page.getByRole("option",{name:"简体中文",exact:true}).click();
+      await page.getByRole("combobox",{name:"语言",exact:true}).waitFor();
+    }
+    if (!previous) await page.evaluate(()=>history.replaceState(null,"","/?smoke=update"));
+    origin = new URL(page.url()).origin;
+    await page.getByRole("button", { name: "关于软件", exact: true }).click();
+    await page.getByText("桌面版", { exact: true }).waitFor();
+    const initialVersion = previous ? previous.slice(1) : version;
+    assert.equal(await page.getByLabel("软件版本", { exact: true }).textContent(), "v" + initialVersion);
+    assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), initialVersion);
+    assert.equal((await fetch(origin + "/api/version")).status, 401);
+    await desktop.evaluate((_electron, { url, channel, live }) => {
+      const updater = process.mainModule.require("electron-updater").autoUpdater;
+      updater.disableDifferentialDownload = true;
+      if (!live) updater.setFeedURL({ provider: "generic", url, channel });
+    }, { url: `http://127.0.0.1:${feed.address().port}`, channel: win ? "portable-zip" : mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
+    if (!previous) {
+      await page.getByRole("button", { name: "检查更新", exact: true }).click();
+      await page.getByText("当前版本已是最新。", { exact: true }).waitFor();
+    }
+
     if (!previous) await desktop.evaluate(() => {
       const updater = process.mainModule.require("electron-updater").autoUpdater;
       updater.currentVersion = new updater.currentVersion.constructor("0.0.1");
@@ -193,7 +223,8 @@ async function smoke() {
     await page.getByRole("button", { name: "下载更新", exact: true }).click();
     const install = page.getByRole("button", { name: mac ? "打开安装包" : "重启并安装", exact: true });
     await install.waitFor({ timeout: 240000 });
-    const file = win ? join(home,(await readdir(home)).find(name => name.startsWith(".pi-desk-update-")), "Pi Desk.exe") : await desktop.evaluate(({ app }, name) => process.platform === "darwin"
+    const appDir = dirname(executablePath);
+    const file = win ? join(appDir,(await readdir(appDir)).find(name => name.startsWith(".pi-desk-update-")), "update.zip") : await desktop.evaluate(({ app }, name) => process.platform === "darwin"
       ? process.mainModule.require("node:path").join(app.getPath("userData"), name)
       : process.mainModule.require("electron-updater").autoUpdater.installerPath, name);
     const bytes = (await stat(file)).size;
@@ -203,7 +234,6 @@ async function smoke() {
     console.log("Verified update payload:", name, bytes);
     if (win || process.env.GITHUB_ACTIONS) {
       const oldImage = !win && !mac ? await stat(env.APPIMAGE) : undefined;
-      const oldPortable = win ? await stat(env.PORTABLE_EXECUTABLE_FILE,{bigint:true}) : undefined;
       if (oldImage) await desktop.evaluate(() => {
         process.mainModule.require("electron-updater").autoUpdater.spawnLog = () => {};
       });
@@ -212,21 +242,18 @@ async function smoke() {
       } catch (error) { throw new Error(`Update handoff failed: ${error.message}\n${diagnostic}`); }
       desktop = undefined;
       if (win) {
-        const target = env.PORTABLE_EXECUTABLE_FILE;
         const deadline = Date.now()+120000;
-        while ((await stat(target,{bigint:true})).ino === oldPortable.ino) {
-          if (Date.now() > deadline) throw Error("Timed out waiting for portable replacement");
+        while (await stat(dirname(file)).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; })) {
+          if (Date.now() > deadline) throw Error("Timed out waiting for portable folder update");
           await new Promise(resolve=>setTimeout(resolve,500));
         }
-        const digest = async path => {
-          const sum=createHash("sha256");
-          for await (const chunk of createReadStream(path)) sum.update(chunk);
-          return sum.digest("hex");
-        };
         // Close only the newly launched copy inside this test's temporary directory.
-        execFileSync("powershell",["-NoProfile","-Command","$limit=(Get-Date).AddSeconds(60); do { $p=Get-Process | Where-Object Path -eq $env:PI_TEST_PORTABLE | Select-Object -First 1; if($p){taskkill.exe /T /F /PID $p.Id; exit $LASTEXITCODE}; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $limit); exit 1"],
-          {env:{...process.env,PI_TEST_PORTABLE:target},stdio:"pipe"});
-        assert.equal(await digest(target), await digest(join(output,name)));
+        execFileSync("powershell",["-NoProfile","-Command","$limit=(Get-Date).AddSeconds(60); do { $main=Get-Process | Where-Object Path -eq $env:PI_TEST_PORTABLE | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if($main){$main.Kill(); if($main.WaitForExit(10000)){exit 0}; exit 1}; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $limit); exit 1"],
+          {env:{...process.env,PI_TEST_PORTABLE:executablePath},stdio:"pipe"});
+        const runtime = execFileSync(executablePath, [join(appDir,"resources/web.asar/dist/server.js"), "--version"],
+          {env:{...env,ELECTRON_RUN_AS_NODE:"1"},encoding:"utf8"}).trim();
+        assert.equal(runtime, version);
+        assert.equal(await readFile(join(appDir, "my-note.txt"), "utf8"), "keep");
       } else if (oldImage) {
         assert.notEqual((await stat(env.APPIMAGE)).ino, oldImage.ino);
         assert.equal((await stat(env.APPIMAGE)).size, bytes);

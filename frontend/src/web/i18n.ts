@@ -1,5 +1,6 @@
 declare global {
   interface Window {
+    piDeskChooseDirectory?: (path:string) => Promise<string | null>;
     piDeskWindows?: {
       language(value: string): void;
       notify(id: string, title: string, body: string): void;
@@ -9,6 +10,13 @@ declare global {
 }
 
 const english: Record<string, string> = {
+  "归档工作区及全部会话": "Archive workspace and all sessions",
+  "恢复工作区及全部会话": "Restore workspace and all sessions",
+  "当前筛选下没有会话。": "No sessions match this filter.",
+  "输入项目路径，或点击「浏览」选择文件夹。缺少的目录会在添加时创建。": "Enter a project path or browse for a folder. Missing directories are created when you add the workspace.",
+  "选择项目目录": "Choose project folder",
+  "选择此目录": "Select this folder",
+  "无法添加工作区": "Could not add workspace",
   "会话不存在或已删除。": "Session not found or deleted.",
   "会话加载超时，请重新打开会话。": "Session timed out. Reopen it to try again.",
   "会话列表刷新超时，请重试。": "Session list refresh timed out. Try again.",
