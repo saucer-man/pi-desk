@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { build as bundle } from "vite";
 
+if (process.platform === "darwin" && process.arch !== "arm64") throw new Error("Build the macOS desktop package with ARM64 Node.js on Apple Silicon.");
 const npm = process.env.npm_execpath;
 const stage = await mkdtemp(join(tmpdir(), "pi-desk-desktop-"));
 const desktop = resolve("desktop");

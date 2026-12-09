@@ -116,8 +116,8 @@ export class HelperConnection {
 async function prepare(target:string,port?:number){
   const args=sshArgs(target,port);
   const {stdout}=await exec("ssh",["-n",...args,"sh -c "+quote(`printf '%s\\n' "$(uname -s)" "$(uname -m)" "$HOME"`)],{timeout:20000,maxBuffer:10000,windowsHide:true});
-  const [system,machine,home]=stdout.trimEnd().split(/\r?\n/),os=system==="Linux"?"linux":system==="Darwin"?"darwin":"",architecture=machine==="x86_64"?"amd64":["arm64","aarch64"].includes(machine)?"arm64":"";
-  if(!os||!architecture||!home?.startsWith("/")||/[\r\n\0]/.test(home))throw Error("远端仅支持 Linux/macOS x64、ARM64");
+  const [system,machine,home]=stdout.trimEnd().split(/\r?\n/),os=system==="Linux"?"linux":system==="Darwin"?"darwin":"",architecture=os==="linux"&&machine==="x86_64"?"amd64":["arm64","aarch64"].includes(machine)?"arm64":"";
+  if(!os||!architecture||!home?.startsWith("/")||/[\r\n\0]/.test(home))throw Error("远端仅支持 Linux x64、Linux ARM64 和 macOS ARM64");
   const manifest=JSON.parse(await readFile(join(repo,"build/remote-helper/artifacts/manifest.json"),"utf8"));
   const artifact=manifest.artifacts?.find((a:any)=>a.os===os&&a.architecture===architecture);
   if(!artifact||artifact.protocol!==1||!/^[a-f0-9]{64}$/.test(artifact.sha256)||!/^[a-f0-9]{64}$/.test(artifact.buildHash))throw Error("helper 产物缺失，请先执行 npm run build");

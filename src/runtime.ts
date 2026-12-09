@@ -32,6 +32,7 @@ const builtinApiKeyProviders = new Set<string>(getBuiltinProviders().filter(id =
 const plainColors = Object.fromEntries(Object.keys(themeTokens).map(key => [key, ""]));
 const webTheme = new Theme(plainColors as ConstructorParameters<typeof Theme>[0], plainColors as ConstructorParameters<typeof Theme>[1], "truecolor", { name: "web", appearance: "light" });
 const { buildSystemPromptSections } = await import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js");
+const { substituteArgs } = await import(pathToFileURL(join(getPackageDir(), "dist/core/prompt-templates.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/prompt-templates.js");
 export const defaultPreamble = buildSystemPromptSections({ cwd: "" }).preamble;
 const baseTools = ["read","bash","edit","write"];
 function sessionSettings(cwd: string, mode: AgentMode) {
@@ -51,6 +52,18 @@ async function loadPrompts(cwd: string, settingsManager: SettingsManager, extra:
 }
 function promptCommands(loader: DefaultResourceLoader) {
   return loader.getPrompts().prompts.map(({name, description}) => ({name, description}));
+}
+function submitPrompt(session: AgentSession, text: string, images?: ImageContent[], delivery: "prompt" | "steer" | "queued" = "prompt") {
+  const match = /^\/(\S+)(?:\r\n|\s)([\s\S]+)$/.exec(text);
+  const streamingBehavior = delivery === "prompt" ? undefined : "steer";
+  if (match && match[2].trim() && !text.startsWith("/skill:") && !session.extensionRunner.getCommand(match[1])) {
+    const template = session.promptTemplates.find(p => p.name === match[1]);
+    // Pi consumes arguments only at placeholders. Keep free-form input verbatim for plain templates.
+    if (template && substituteArgs(template.content, []) === template.content) {
+      return session.prompt(template.content.trimEnd() + "\n\n" + match[2], {images, streamingBehavior, expandPromptTemplates:false});
+    }
+  }
+  return delivery === "queued" ? session.steer(text, images) : session.prompt(text, {images, streamingBehavior});
 }
 const sessionKey = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 function sessionVersion(path?: string) { const stat = path && statSync(path, { throwIfNoEntry: false }); return stat ? `${stat.mtimeMs}:${stat.size}` : undefined; }
@@ -902,7 +915,7 @@ export class Runtime {
         (record.pending ??= []).push({ id: randomUUID(), text, files:record.draft===text?record.draftFiles:undefined, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, paused: false });
         record.updatedAt = new Date().toISOString(); this.changed(record); return;
       }
-      await live.session.prompt(text, { images, streamingBehavior: behavior });
+      await submitPrompt(live.session, text, images, "steer");
       const queuedText = (behavior === "steer" ? live.session.getSteeringMessages() : live.session.getFollowUpMessages()).at(-1);
       if (queuedText) (record.pending ??= []).push({ id: randomUUID(), text, files:record.draft===text?record.draftFiles:undefined, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, queuedText, paused: false });
       record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1; record.updatedAt = new Date().toISOString(); this.changed(record); return;
@@ -916,7 +929,7 @@ export class Runtime {
     live.runId = randomUUID(); live.started = performance.now(); live.generationMs = 0; live.output = 0;
     live.metrics = { startedAt: new Date().toISOString() };
     this.trace(id, "run_start", "任务开始"); this.changed(record);
-    try { await live.session.prompt(text, { images }); await live.session.waitForIdle(); }
+    try { await submitPrompt(live.session, text, images); await live.session.waitForIdle(); }
     catch (error) { record.status = this.stopping.has(id) ? "paused" : "error"; record.outcome = record.status === "paused" ? "cancelled" : "failed"; record.error = safeError(error); this.trace(id, "error", record.error); throw error; }
     finally {
       if (record.status === "running") record.status = "idle";
@@ -1117,7 +1130,7 @@ export class Runtime {
     record.pending = record.pending!.filter(p => p.id !== promptId); this.changed(record);
     const restore = (error: unknown) => { (record.pending ??= []).unshift({ ...pending, paused: true }); this.changed(record); this.emit({ type: "notice", sessionId: id, data: { message: safeError(error) } }); };
     if (live.session.isStreaming || record.status === "running") {
-      try { await live.session.steer(pending.text, attachments); record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1; this.changed(record); }
+      try { await submitPrompt(live.session, pending.text, attachments, "queued"); record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1; this.changed(record); }
       catch (error) { restore(error); throw error; }
     } else void this.prompt(id, pending.text, attachments, "followUp", undefined, true).catch(restore);
   }

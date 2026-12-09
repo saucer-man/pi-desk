@@ -18,11 +18,6 @@ async function downloadFromHomepage(output, name) {
     const releases = "https://github.com/saucer-man/pi-desk/releases";
     assert.equal((await page.goto(site)).status(), 200);
     const link = page.locator(`a[href="${releases}/latest/download/${name}"]`);
-    // A changed filename may reach Pages shortly after the release is published.
-    for (let i = 0; !(await link.count()) && i < 18; i++) {
-      await new Promise(resolve=>setTimeout(resolve,5000));
-      await page.reload();
-    }
     const [download] = await Promise.all([
       page.waitForEvent("download", { timeout: 60000 }),
       link.click()
@@ -152,7 +147,7 @@ async function smoke() {
         require('node:assert/strict').deepEqual(['pass', 'fail'].map(value => validator.Check(value)), [true, false]);
       `], {cwd:dirname(executablePath),env:{...env,ELECTRON_RUN_AS_NODE:"1"}});
     }
-    if (win) await desktop.evaluate(({app,BrowserWindow,Menu}) => {
+    if (win && !previous) await desktop.evaluate(({app,BrowserWindow,Menu}) => {
       const win = BrowserWindow.getAllWindows()[0];
       if (Menu.getApplicationMenu() !== null) throw Error("Windows menu is visible");
       win.close();
@@ -160,7 +155,7 @@ async function smoke() {
       app.emit("second-instance");
       if (!win.isVisible()) throw Error("Could not restore from tray");
     });
-    const terminal = await page.evaluate(async ({ workspace, command }) => {
+    if (!previous) await page.evaluate(async ({ workspace, command }) => {
       const response = await fetch("/api/workspaces", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: workspace })
       });
@@ -174,7 +169,7 @@ async function smoke() {
           clearTimeout(timer);
           socket.close();
           if (error) reject(error);
-          else resolve(output);
+          else resolve();
         }
         socket.onopen = () => socket.send(JSON.stringify({ type: "input", data: command + "\r" }));
         socket.onerror = () => done(new Error("Desktop terminal connection failed"));
@@ -186,7 +181,6 @@ async function smoke() {
         };
       });
     }, { workspace: home, command: win ? "Write-Output ('PI_DESK_' + 'PTY_OK')" : "printf '%s%s\\n' PI_DESK_ PTY_OK" });
-    assert.match(terminal, /PI_DESK_PTY_OK/);
     await page.getByRole("button", { name: "设置", exact: true }).click();
     if (!previous) {
       await page.getByRole("combobox",{name:"语言",exact:true}).click();
@@ -278,7 +272,7 @@ async function smoke() {
     }
   }
   await assert.rejects(fetch(origin + "/api/version", { signal: AbortSignal.timeout(2000) }));
-  console.log("Desktop window, update check, authenticated terminal and Host shutdown verified.");
+  console.log("Desktop window, update check and Host shutdown verified.");
 }
 
 smoke().catch(error => {

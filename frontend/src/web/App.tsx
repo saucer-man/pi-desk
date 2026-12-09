@@ -713,7 +713,9 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
         const last=round.findLast(m=>m.role==="assistant"),finished=index<rounds.length-1||!busy;
         const output=round.filter(m=>m.role!=="user").map(message=>{
           const parts=traceParts(message),activity=parts.some(p=>p.type!=="text"&&p.type!=="image");
-          const reply=message.role==="assistant"&&(parts.some(p=>p.type==="image"||p.type==="text"&&p.text?.trim())||Boolean(message.errorMessage&&(message===last||activity)));
+          const reply=message===last && (Boolean(message.errorMessage) || (
+            !parts.some(p=>p.type==="toolCall") && parts.some(p=>p.type==="image" || p.type==="text"&&p.text?.trim())
+          ));
           return {message,reply,activity:activity||!reply};
         });
         const status=!finished?t("正在处理"):last?.stopReason==="aborted"||record?.status==="paused"&&index===rounds.length-1?t("已暂停"):(last?.stopReason==="length"||index===rounds.length-1&&record?.outcome==="truncated")?t("达到输出上限"):last?.errorMessage||record?.status==="error"&&index===rounds.length-1?t("需要处理"):t("已完成");
@@ -725,7 +727,7 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
         return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>
           {round[0].role==="user"&&render(round[0],0)}
           {output.length>0&&<TurnOutput label={label} finished={finished} hasActivity={output.some(item=>item.activity)}>
-            {output.map(({message,reply},i)=>render(message,i,!reply,finished&&reply&&message===last?round:undefined))}
+            {output.map(({message,reply},i)=>render(message,i,!reply,finished&&reply?round:undefined))}
           </TurnOutput>}
         </div>;
       })}{busy && (snapshot?.execution?.retry || !rounds.at(-1)?.some(m=>m.role==="assistant" && (m.errorMessage || m.content?.length))) && <RunningIndicator retry={snapshot?.execution?.retry}/>}</div>}

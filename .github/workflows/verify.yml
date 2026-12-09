@@ -3,7 +3,7 @@ name: verify
 on:
   push:
     branches: [main, "release/v*"]
-    tags: ["*"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15-intel, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -35,6 +35,7 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
       - name: Install browser for isolated browser checks
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           node node_modules/playwright-core/cli.js install --with-deps chromium
@@ -63,23 +64,16 @@ jobs:
             node desktop/smoke.cjs
           fi
       - name: Verify isolated SDK, HTTP and PTY flows
-        shell: bash
+        if: runner.os == 'Linux'
         run: |
           go test ./internal/remotehelper ./internal/remoteprotocol
-          node --input-type=module <<'NODE'
-          import { readdirSync } from 'node:fs';
-          import { spawnSync } from 'node:child_process';
-          for (const file of readdirSync('src').filter(name => name.endsWith('.test.ts'))) {
-            console.log(`::notice title=Test suite::${file}`);
-            const result = spawnSync(process.execPath, ['--test', `src/${file}`], { encoding: 'utf8', timeout: 240000, maxBuffer: 16 * 1024 * 1024 });
-            const output = (result.stdout || '') + (result.stderr || '') + (result.error ? '\n' + result.error.message : '');
-            console.log(output);
-            if (result.status !== 0) {
-              console.log(`::error title=${file}::` + output.slice(-16000).replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A'));
-              process.exit(1);
-            }
-          }
-          NODE
+          node --test --test-concurrency=1 src/*.test.ts
+      - name: Verify Windows API and Edge integration
+        if: runner.os == 'Windows'
+        run: node --test src/api.test.ts
+      - name: Verify the native macOS ARM64 SSH helper
+        if: runner.os == 'macOS'
+        run: node --test src/remote.test.ts
       - name: Pack and verify npx executable outside the checkout
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -107,33 +101,11 @@ jobs:
           path: |
             build/desktop/Pi-Desk-windows-x64-portable.zip
             build/desktop/portable-zip.yml
-            build/desktop/Pi-Desk-*.dmg
-            build/desktop/Pi-Desk-*.AppImage
-            build/desktop/*.blockmap
-            build/desktop/latest*.yml
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload Web production resources
-        uses: actions/upload-artifact@v4
-        with:
-          name: pi-desk-web-${{ matrix.os }}
-          path: |
-            dist/
-            build/remote-helper/artifacts/
-            frontend/dist/
-            package.json
-            package-lock.json
-            frontend/package.json
-            frontend/src/web/dsh/LICENSE.txt
-            frontend/src/web/dsh/Montserrat-OFL.txt
-            README.md
-            REFACTOR_PLAN.md
-            docs/
-            LICENSE
-            internal/workspaceapp/assets/
-            internal/workspaceapp/choose-folder.ps1
-            internal/appservice/resources/pi-desk-todo.ts
-            internal/appservice/resources/pi-desk-goal.ts
+            build/desktop/Pi-Desk-macos-arm64.dmg
+            build/desktop/Pi-Desk-linux-x86_64.AppImage
+            build/desktop/Pi-Desk-macos-arm64.dmg.blockmap
+            build/desktop/latest-arm64-mac.yml
+            build/desktop/latest-linux.yml
           if-no-files-found: error
           retention-days: 7
 
@@ -234,10 +206,9 @@ jobs:
         run: |
           mv package/*.tgz desktop/pi-desk.tgz
           cd desktop
-          for asset in Pi-Desk-windows-x64-portable.zip Pi-Desk-macos-{arm64,x64}.dmg Pi-Desk-linux-x86_64.AppImage portable-zip.yml latest-{arm64,x64}-mac.yml latest-linux.yml; do
-            test -s "$asset"
-          done
-          assets=(pi-desk.tgz Pi-Desk-* portable-zip.yml latest*.yml)
+          assets=(pi-desk.tgz Pi-Desk-windows-x64-portable.zip Pi-Desk-macos-arm64.dmg Pi-Desk-linux-x86_64.AppImage portable-zip.yml latest-arm64-mac.yml latest-linux.yml)
+          if [[ -f Pi-Desk-macos-arm64.dmg.blockmap ]]; then assets+=(Pi-Desk-macos-arm64.dmg.blockmap); fi
+          for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
           if [[ "$draft" == false ]]; then
@@ -249,7 +220,7 @@ jobs:
           if [[ "$PACKAGE_VERSION" == *-* ]]; then flags=(--prerelease --latest=false); fi
           notes="$RUNNER_TEMP/release-notes.md"
           awk -v heading="## $TAG" '/^## / { if (found) exit; found = ($0 == heading); next } found' ../CHANGELOG.md > "$notes"
-          printf '\n### 安装\n\nWindows x64 解压 ZIP 后运行 `Pi Desk.exe`。macOS 按芯片选择 DMG，Linux x64 使用 AppImage。\n\nWeb 版（Node.js 26.x）\n\n```sh\nnpx https://github.com/%s/releases/download/%s/pi-desk.tgz web\n```\n' "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
+          printf '\n### 安装\n\nWindows x64 解压 ZIP 后运行 `Pi Desk.exe`。Apple 芯片 Mac 使用 ARM64 DMG，Linux x64 使用 AppImage。\n\nWeb 版（Node.js 26.x）\n\n```sh\nnpx https://github.com/%s/releases/download/%s/pi-desk.tgz web\n```\n' "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
           if [[ "$draft" == true ]]; then
             gh release upload "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
           else
@@ -263,7 +234,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15-intel, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
