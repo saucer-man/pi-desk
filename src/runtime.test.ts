@@ -14,7 +14,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   process.env.PI_CODING_AGENT_DIR = join(temp, "agent"); process.env.PI_DESK_DIR = join(temp, "desk");
   const cwd = join(temp, "project"); await mkdir(join(cwd, ".pi", "extensions"), { recursive: true }); await mkdir(process.env.PI_CODING_AGENT_DIR, { recursive: true });
   let active = 0, peak = 0; const seenTools: string[][] = []; const seenUsers: string[] = []; const seenContexts:string[]=[];
-  const firstModelRequest = Promise.withResolvers<void>(), resumeFirstModelReply = Promise.withResolvers<void>();
+  let waitForReply: ((user: string) => Promise<void>) | undefined;
   const retryRequests=new Map<string,number>();
   const longChildReply = "x".repeat(32_000) + "完整回报末尾";
   const quotaMessage="已达到 5 小时的使用上限。您的限额将在 2026-11-23 17:02:32 重置。[2026112315111678c70492d3d54238]";
@@ -48,7 +48,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
       : last?.role !== "tool" && user === "nested-slow-parent" ? {name:"subagent",args:{mode:"parallel",tasks:[{task:"slow child A",access:"read"},{task:"slow child B",access:"read"}]}}
       : last?.role !== "tool" && user === "nested-parent" ? { name: "subagent", args: { task: "nested-leaf", access: "read" } } : undefined;
     active++; peak = Math.max(peak, active);
-    if (user === "hello") { firstModelRequest.resolve(); await resumeFirstModelReply.promise; }
+    await waitForReply?.(user);
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const send = (delta: unknown, finish: string | null = null) => res.write(`data: ${JSON.stringify({ id: "mock", object: "chat.completion.chunk", created: 1, model: "mock", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
     send({ role: "assistant" });
@@ -223,9 +223,20 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const executionSnapshots: { id: string; type: string; snapshot: any }[] = []; const executionChecks: Promise<void>[] = [];
   runtime.listeners.add(event => { const data=event.data as any; if(event.type === "event" && ["tool_execution_start","tool_execution_end"].includes(data.type)) executionChecks.push(runtime.snapshot(event.sessionId!).then(snapshot=>{executionSnapshots.push({id:event.sessionId!,type:data.type,snapshot});})); });
   const progress: any[] = []; runtime.listeners.add(event => { if (event.type === "snapshot" && event.sessionId === minimal.id) progress.push(structuredClone(event.data)); });
-  const firstPrompt = runtime.prompt(minimal.id, "hello");
-  try {
-    await Promise.race([firstModelRequest.promise, firstPrompt.then(() => assert.fail("the first reply should still be pending"))]);
+  async function whileModelIsWaiting(id: string, text: string, check: () => Promise<void>) {
+    const started = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+    waitForReply = async user => { if (user === text) { started.resolve(); await reply.promise; } };
+    const run = runtime.prompt(id, text);
+    try {
+      await Promise.race([started.promise, run.then(() => assert.fail("expected a pending model request"))]);
+      await check();
+    } finally {
+      waitForReply = undefined;
+      reply.resolve();
+      await run;
+    }
+  }
+  await whileModelIsWaiting(minimal.id, "hello", async () => {
     const path = runtime.live.get(minimal.id)?.session.sessionManager.getSessionFile();
     assert.ok(path);
     await access(path);
@@ -233,10 +244,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     await runtime.discover([relative(sessionRoot, path)]);
     const saved: typeof runtime.store.state = JSON.parse(await readFile(runtime.store.path, "utf8"));
     assert.deepEqual(saved.sessions.filter(record => record.sessionPath === path).map(record => record.id), [minimal.id]);
-  } finally {
-    resumeFirstModelReply.resolve();
-    await firstPrompt;
-  }
+  });
   assert.ok(progress.some(snapshot => snapshot.record.status === "running" && snapshot.stats.modelRequests === 1));
   assert.ok(progress.some(snapshot => snapshot.execution?.streaming?.thinkingIndex === 0 && snapshot.messages.some((m:any)=>m.timestamp===snapshot.execution.streaming.timestamp&&m.content.some((p:any)=>p.type==="thinking"))), "live snapshots retain the active reasoning message and block");
   assert.deepEqual((await runtime.get(minimal.id)).session.getActiveToolNames(), ["read", "bash", "edit", "write"]);
@@ -287,27 +295,37 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   assert.ok(switched.resources.skills.some(s=>s.name==="package-fixture"));
   const pluginSession=runtime.create("project","standard");await runtime.get(pluginSession.id);
   await runtime.changePlugin(cwd,{id:togglePath,enabled:true});for(const id of [minimal.id,pluginSession.id])assert.ok((await runtime.get(id)).session.getAllTools().some(t=>t.name==="toggle_probe"));
-  const pluginRun=runtime.prompt(pluginSession.id,"slow plugin toggle");for(let i=0;i<50&&!seenUsers.includes("slow plugin toggle");i++)await new Promise(resolve=>setTimeout(resolve,10));
-  await runtime.changePlugin(cwd,{id:togglePath,enabled:false});assert.equal(pluginSession.status,"running");assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="toggle_probe"));await pluginRun;
+  await whileModelIsWaiting(pluginSession.id,"plugin toggle",async()=>{
+    await runtime.changePlugin(cwd,{id:togglePath,enabled:false});
+    assert.equal(pluginSession.status,"running");
+    assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="toggle_probe"));
+  });
   assert.ok(!(await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="toggle_probe"));
   const beforeReload=await runtime.get(pluginSession.id),beforeReloadPath=pluginSession.sessionPath;
   await mkdir(join(cwd,".pi","prompts"),{recursive:true});await writeFile(join(cwd,".pi","prompts","settings-reload.md"),"Settings reload fixture");
-  const settingsRun=runtime.prompt(pluginSession.id,"slow settings reload");for(let i=0;i<50&&!seenUsers.includes("slow settings reload");i++)await new Promise(resolve=>setTimeout(resolve,10));
-  await runtime.reload(pluginSession.id);assert.equal(pluginSession.status,"running");assert.equal(runtime.live.get(pluginSession.id),beforeReload,"settings reload defers while the session runs");
-  await settingsRun;const afterReload=await runtime.snapshot(pluginSession.id);assert.notEqual(await runtime.get(pluginSession.id),beforeReload);assert.ok(afterReload.resources.prompts.some(prompt=>prompt.name==="settings-reload"));assert.equal(pluginSession.sessionPath,beforeReloadPath);
+  await whileModelIsWaiting(pluginSession.id,"settings reload",async()=>{
+    await runtime.reload(pluginSession.id);
+    assert.equal(pluginSession.status,"running");
+    assert.equal(runtime.live.get(pluginSession.id),beforeReload,"settings reload defers while the session runs");
+  });
+  const afterReload=await runtime.snapshot(pluginSession.id);assert.notEqual(await runtime.get(pluginSession.id),beforeReload);assert.ok(afterReload.resources.prompts.some(prompt=>prompt.name==="settings-reload"));assert.equal(pluginSession.sessionPath,beforeReloadPath);
   await unlink(join(cwd,".pi","prompts","settings-reload.md"));const idleReload=await runtime.reload(pluginSession.id);assert.ok(!idleReload.resources.prompts.some(prompt=>prompt.name==="settings-reload"));assert.deepEqual(idleReload.messages,afterReload.messages);assert.equal(idleReload.model,afterReload.model);
   const pluginChild=runtime.create("project","standard",{parentId:pluginSession.id,depth:1});assert.ok(!(await runtime.get(pluginChild.id)).session.getAllTools().some(t=>t.name==="toggle_probe"));
   assert.ok(plugins.some(p=>p.id==="builtin:subagent"&&p.enabled));assert.match((await readPlugin(cwd,"builtin:subagent")).text,/function delegate/);
-  const subagentRun=runtime.prompt(pluginSession.id,"slow subagent toggle");for(let i=0;i<50&&!seenUsers.includes("slow subagent toggle");i++)await new Promise(resolve=>setTimeout(resolve,10));
-  await runtime.changePlugin(cwd,{id:"builtin:subagent",enabled:false});assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="subagent"),"running sessions retain tools until idle");await subagentRun;
+  await whileModelIsWaiting(pluginSession.id,"subagent toggle",async()=>{
+    await runtime.changePlugin(cwd,{id:"builtin:subagent",enabled:false});
+    assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="subagent"),"running sessions retain tools until idle");
+  });
   for(const id of [pluginSession.id,pluginChild.id])assert.ok(!(await runtime.get(id)).session.getAllTools().some(t=>t.name==="subagent"));
   const disabledChild=runtime.create("project","standard",{parentId:pluginSession.id,depth:1,readOnly:true});assert.ok(!(await runtime.get(disabledChild.id)).session.getActiveToolNames().includes("subagent"));
   assert.equal(new Store().state.preferences.pluginOverrides?.["builtin:subagent"],false);await assert.rejects(delegate(runtime,pluginSession,{task:"blocked",access:"read"}),/已禁用/);
   await runtime.changePlugin(cwd,{id:"builtin:subagent",enabled:true});for(const id of [pluginSession.id,disabledChild.id])assert.ok((await runtime.get(id)).session.getActiveToolNames().includes("subagent"));
   assert.ok(plugins.some(p=>p.id==="builtin:browser"&&p.name==="desk_browser"&&p.enabled));assert.match((await readPlugin(cwd,"builtin:browser")).text,/class BrowserHost/);
   for(const id of [pluginSession.id,pluginChild.id])assert.ok((await runtime.get(id)).session.getAllTools().some(t=>t.name==="desk_browser"));
-  const browserRun=runtime.prompt(pluginSession.id,"slow browser toggle");for(let i=0;i<50&&!seenUsers.includes("slow browser toggle");i++)await new Promise(resolve=>setTimeout(resolve,10));
-  await runtime.changePlugin(cwd,{id:"builtin:browser",enabled:false});assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="desk_browser"),"running sessions retain browser tools until idle");await browserRun;
+  await whileModelIsWaiting(pluginSession.id,"browser toggle",async()=>{
+    await runtime.changePlugin(cwd,{id:"builtin:browser",enabled:false});
+    assert.ok((await runtime.get(pluginSession.id)).session.getAllTools().some(t=>t.name==="desk_browser"),"running sessions retain browser tools until idle");
+  });
   const browserDisabled=runtime.create("project","standard");for(const id of [pluginSession.id,pluginChild.id,browserDisabled.id])assert.ok(!(await runtime.get(id)).session.getAllTools().some(t=>t.name==="desk_browser"));
   assert.equal(new Store().state.preferences.pluginOverrides?.["builtin:browser"],false);
   await runtime.changePlugin(cwd,{id:"builtin:browser",enabled:true});for(const id of [pluginSession.id,pluginChild.id,browserDisabled.id])assert.ok((await runtime.get(id)).session.getAllTools().some(t=>t.name==="desk_browser"));
