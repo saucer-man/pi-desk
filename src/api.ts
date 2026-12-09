@@ -15,7 +15,7 @@ import { versions, sdkVersion, latestRelease } from "./maintenance.ts";
 import { agentDir, deskDir, directory, inside, safeError, binaryPreview } from "./storage.ts";
 import { git, delegate } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
-import { agentModes, maxRequestBytes } from "./types.ts";
+import { agentModes, maxRequestBytes, type Workspace } from "./types.ts";
 import { sshIdentity } from "./remote.ts";
 import { readStoredCredential, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
@@ -273,16 +273,23 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (data.windowsNotifications !== undefined && typeof data.windowsNotifications !== "boolean") throw new Error("Invalid notification preference");
     if (data.theme !== undefined && !["light", "dark", "system"].includes(data.theme)) throw new Error("无效主题");
     if (data.maxRetries !== undefined && (!Number.isSafeInteger(data.maxRetries) || data.maxRetries < 0 || data.maxRetries > 100)) throw new Error("最大重试次数必须是 0–100 的整数");
+    const lastWorkspaceDirectory=data.lastWorkspaceDirectory===undefined?undefined:await directory(text(data.lastWorkspaceDirectory));
     const previous=runtime.store.state.preferences;
-    runtime.store.state.preferences={...previous,...(data.language!==undefined?{language:data.language}:{}),...(data.windowsNotifications!==undefined?{windowsNotifications:data.windowsNotifications}:{}),...(data.theme!==undefined?{theme:data.theme}:{}),...(data.maxRetries!==undefined?{maxRetries:data.maxRetries}:{})};
+    runtime.store.state.preferences={...previous,...(lastWorkspaceDirectory?{lastWorkspaceDirectory}:{}),...(data.language!==undefined?{language:data.language}:{}),...(data.windowsNotifications!==undefined?{windowsNotifications:data.windowsNotifications}:{}),...(data.theme!==undefined?{theme:data.theme}:{}),...(data.maxRetries!==undefined?{maxRetries:data.maxRetries}:{})};
     try{runtime.changed();}catch(error){runtime.store.state.preferences=previous;throw error;}
     if(data.maxRetries!==undefined)for(const live of runtime.live.values())live.session.settingsManager.applyOverrides({retry:{enabled:true,maxRetries:data.maxRetries}});
     json(res, runtime.store.state.preferences); return;
   }
   if (path === "/api/browse" && method === "POST") {
     const data = await body(req);
-    const start = await directory(text(data.path) || homedir()).catch(() => homedir());
-    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) { json(res,{fallback:true,start}); return; }
+    const exeDir = dirname(process.execPath);
+    const preferred = runtime.store.state.preferences.lastWorkspaceDirectory || text(data.path ?? "");
+    const start = preferred ? await directory(preferred).catch(() => exeDir) : exeDir;
+    if (data.desktop === true) { json(res,{start}); return; }
+    const peer = req.socket.remoteAddress;
+    if (!peer || (peer !== req.socket.localAddress && !["127.0.0.1","::1","::ffff:127.0.0.1"].includes(peer))) {
+      throw new Error("请在运行 Pi Desk 的电脑上浏览目录，或直接输入项目路径。");
+    }
     const controller = new AbortController();
     res.once("close", () => controller.abort());
     const options = { cwd:start, windowsHide:true, signal:controller.signal };
@@ -290,16 +297,19 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       const exec = promisify(execFile);
       let selected;
       if (process.platform === "win32") {
-        selected = await exec("powershell.exe", ["-NoProfile","-NonInteractive","-STA","-Command",
-          "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object Windows.Forms.FolderBrowserDialog; $d.SelectedPath=(Get-Location).Path; $owner=New-Object Windows.Forms.Form; $owner.TopMost=$true; if($d.ShowDialog($owner) -eq 'OK'){[Console]::Write($d.SelectedPath)}"], options);
+        const script = await readFile(new URL("../internal/workspaceapp/choose-folder.ps1", import.meta.url), "utf8");
+        selected = await exec("powershell.exe", ["-NoProfile","-NonInteractive","-STA","-Command",script],
+          {...options, cwd:exeDir, env:{...process.env, PI_DESK_BROWSE_START:start}});
       } else if (process.platform === "darwin") {
         selected = await exec("osascript", ["-e", "try", "-e", "POSIX path of (choose folder default location (POSIX file (system attribute \"PWD\")))", "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"], {...options, env:{...process.env,PWD:start}});
       } else if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
         selected = await exec("zenity", ["--file-selection","--directory","--filename",start+"/"], options);
-      } else { json(res,{fallback:true,start}); return; }
+      } else { throw new Error("No desktop session"); }
       json(res, {path:selected.stdout.replace(/[\r\n]+$/, "") || null});
     } catch (error) {
-      if (!controller.signal.aborted) json(res, process.platform === "linux" && (error as {code?: number}).code === 1 ? {path:null} : {fallback:true,start});
+      if (controller.signal.aborted) return;
+      if (process.platform !== "linux" || (error as {code?:number}).code !== 1) throw new Error("无法打开系统目录选择器，请直接输入项目路径。", {cause:error});
+      json(res,{path:null});
     }
     return;
   }
@@ -314,10 +324,22 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     json(res, { path: dir, parent, drives, entries: entries.filter(e => e.isDirectory()).map(e => ({ name: e.name, path: join(dir, e.name) })).sort((a,b)=>a.name.localeCompare(b.name)) }); return;
   }
   if (resource === "workspaces") {
+    if (id === "default-path" && method === "GET") { json(res, join(deskDir, "workspaces", randomUUID())); return; }
     if (!id && method === "POST") {
-      const data = await body(req);if(data.remote===true){json(res,await runtime.remote.add(data));return;} const cwd = await directory(text(data.path), true); let w = runtime.store.state.workspaces.find(w => !w.remote && relative(w.path, cwd) === "");
-      if (!w) { w = { id: randomUUID(), name: typeof data.name === "string" && data.name.trim() ? data.name.slice(0, 100) : basename(cwd) || cwd, path: cwd, trusted: true }; runtime.store.state.workspaces.push(w); } else w.trusted = true;
-      w.hidden=false; runtime.changed(); json(res, w); return;
+      const data = await body(req);
+      let w: Workspace | undefined;
+      if (data.remote === true) w = await runtime.remote.add(data);
+      else {
+        const cwd = await directory(text(data.path), true);
+        w = runtime.store.state.workspaces.find(w => !w.remote && relative(w.path, cwd) === "");
+        if (!w) { w = { id: randomUUID(), name: typeof data.name === "string" && data.name.trim() ? data.name.slice(0, 100) : basename(cwd) || cwd, path: cwd, trusted: true }; runtime.store.state.workspaces.push(w); }
+        w.trusted = true; w.hidden = false;
+      }
+      const workspaceId = w.id;
+      const startSession = data.startSession === true && !w.archived && !runtime.store.state.sessions.some(r => r.workspaceId === workspaceId && !r.parentId);
+      const initialSessionId = startSession ? runtime.create(workspaceId, "standard").id : undefined;
+      if (!initialSessionId && !w.remote) runtime.changed();
+      json(res, {...w, initialSessionId}); return;
     }
     if(id&&action==="reconnect"&&method==="POST"){const w=workspace(runtime,id);if(!w.remote)throw new Error("不是 SSH 工作区");await runtime.remote.connect(w);json(res,w);return;}
     if(id&&action==="ssh-info"&&method==="GET"){const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w?.remote)throw new Error("不是 SSH 工作区");const identity=await sshIdentity(w.remote.target,w.remote.port);json(res,identity);return;}
@@ -369,8 +391,16 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if (resource === "resources" && id) {
     const w=workspace(runtime,id),cwd=w.remote?await runtime.remote.anchor(w):w.path; const scope=url.searchParams.get("scope") || "project";
+    if(method==="GET" && url.searchParams.get("view")==="prompts") { json(res,await runtime.draftPrompts(cwd,url.searchParams.get("mode"))); return; }
     if(method==="GET") { json(res,url.searchParams.has("path") ? await readResource(cwd,scope,text(url.searchParams.get("path"))) : await resources(cwd,scope)); return; }
-    if(method==="POST") { await mutateResource(cwd,scope,await body(req)); json(res,await resources(cwd,scope)); return; }
+    if(method==="POST") {
+      const data=await body(req);
+      await mutateResource(cwd,scope,data);
+      if ((data.operation==="save" || data.operation==="delete") && /^prompts[/\\].*\.md$/i.test(data.path)) {
+        await runtime.refreshPrompts(scope==="user" ? undefined : id);
+      }
+      json(res,await resources(cwd,scope)); return;
+    }
   }
   if (resource === "sessions") {
     if (!id && method === "GET") { json(res, runtime.searchSessions(text(url.searchParams.get("search") ?? "", 1000))); return; }

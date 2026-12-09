@@ -6,7 +6,7 @@ import { open, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, ModelRuntime, Theme, getPackageDir,
+  createAgentSession, DefaultPackageManager, DefaultResourceLoader, SessionManager, SettingsManager, ModelRuntime, Theme, getPackageDir,
   estimateTokens, convertToLlm, sessionEntryToContextMessages, buildSessionProjection, parseSessionEntries,
   type CompactionEntry, type SessionHeader, type SessionInfo,
   defineTool, type AgentSession, type AgentSessionEvent, type ExtensionUIContext, type NormalizedBuildSystemPromptOptions,
@@ -33,6 +33,25 @@ const plainColors = Object.fromEntries(Object.keys(themeTokens).map(key => [key,
 const webTheme = new Theme(plainColors as ConstructorParameters<typeof Theme>[0], plainColors as ConstructorParameters<typeof Theme>[1], "truecolor", { name: "web", appearance: "light" });
 const { buildSystemPromptSections } = await import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js");
 export const defaultPreamble = buildSystemPromptSections({ cwd: "" }).preamble;
+const baseTools = ["read","bash","edit","write"];
+function sessionSettings(cwd: string, mode: AgentMode) {
+  const disk = SettingsManager.create(cwd, agentDir);
+  return mode.id === "minimal" ? SettingsManager.inMemory({ ...disk.getSettings(),
+    ...(mode.skills?.length === 0 && mode.plugins?.length === 0 ? { packages: [], extensions: [], skills: [] } : {}),
+    defaultTools: baseTools,
+  }) : disk;
+}
+type PromptPaths = NonNullable<Parameters<DefaultResourceLoader["extendResources"]>[0]["promptPaths"]>;
+async function loadPrompts(cwd: string, settingsManager: SettingsManager, extra: PromptPaths = []) {
+  const options = { cwd, agentDir, settingsManager };
+  const { prompts } = await new DefaultPackageManager(options).resolve(async () => "skip");
+  const loader = new DefaultResourceLoader(options);
+  loader.extendResources({ promptPaths: [...prompts.filter(p => p.enabled), ...extra] });
+  return loader;
+}
+function promptCommands(loader: DefaultResourceLoader) {
+  return loader.getPrompts().prompts.map(({name, description}) => ({name, description}));
+}
 const sessionKey = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 function sessionVersion(path?: string) { const stat = path && statSync(path, { throwIfNoEntry: false }); return stat ? `${stat.mtimeMs}:${stat.size}` : undefined; }
 
@@ -83,6 +102,7 @@ globalThis.fetch = (input, init) => {
 interface Live {
   session: AgentSession; loader: DefaultResourceLoader; metrics: RunMetrics;
   refreshRole: () => void;
+  refreshPrompts: () => Promise<void>;
   runId: string; started: number; turnStarted: number; firstDelta?: number;
   lastDelta?: number; generationMs: number; output: number;
   tools: Map<string, { started: number; trace: TraceEntry }>;
@@ -447,7 +467,6 @@ export class Runtime {
     if (record.sessionPath && [...this.live.values()].some(l => l.session.sessionManager.getSessionFile() === record.sessionPath)) throw new Error("此原生会话已经在另一个入口打开");
     const contextCwd=workspace.remote?await this.remote.anchor(workspace):record.cwd;
     if(workspace.remote&&record.sessionPath&&!existsSync(record.sessionPath))throw new Error("SSH 历史尚未完整导入，拒绝创建空会话");
-    const diskSettings = SettingsManager.create(contextCwd, agentDir);
     const mode = this.resolveMode(record.mode);
     const minimal = mode.id === "minimal";
     const overrides={...this.store.state.preferences.pluginOverrides};
@@ -463,11 +482,7 @@ export class Runtime {
       modeIncludes(mode.plugins, plugin.id) || (!workspace.remote && record.cwd !== workspace.path && !plugin.id.startsWith("builtin:") && inside(record.cwd, plugin.id) &&
         modeIncludes(mode.plugins, resolve(workspace.path, relative(record.cwd, plugin.id))))));
     const enabled = new Set(enabledPlugins.map(plugin => plugin.id));
-    const baseTools = ["read","bash","edit","write"];
-    const settings = minimal ? SettingsManager.inMemory({ ...diskSettings.getSettings(),
-      ...(mode.skills?.length === 0 && !hasPlugins ? {packages:[],extensions:[],skills:[]} : {}),
-      defaultTools:baseTools,
-    }) : diskSettings;
+    const settings = sessionSettings(contextCwd, mode);
     if(this.store.state.preferences.maxRetries!==undefined)settings.applyOverrides({retry:{enabled:true,maxRetries:this.store.state.preferences.maxRetries}});
     let loader:DefaultResourceLoader;
     const remote=workspace.remote?remoteTools(this,workspace,record,contextCwd,()=>loader.getSkills().skills):undefined;
@@ -484,6 +499,25 @@ export class Runtime {
     });
     const nativeSkills=loader.getSkills.bind(loader);
     loader.getSkills=()=>{const result=nativeSkills();return {...result,skills:result.skills.filter(s=>modeIncludes(mode.skills,s.name)&&!this.store.state.preferences.disabledSkills?.includes(s.name)&&existsSync(s.filePath))};};
+    // Keep extension-discovered paths when refreshing just the SDK's prompt list during a turn.
+    const extensionPrompts: PromptPaths = [];
+    const extend = loader.extendResources.bind(loader);
+    let promptLoader: DefaultResourceLoader | undefined;
+    loader.extendResources = paths => {
+      extend(paths);
+      if (paths.promptPaths?.length) {
+        extensionPrompts.push(...paths.promptPaths);
+        promptLoader?.extendResources({ promptPaths: paths.promptPaths });
+      }
+    };
+    let refreshing = Promise.resolve();
+    const refreshPrompts = () => {
+      const reload = async () => {
+        promptLoader = await loadPrompts(contextCwd, settings, extensionPrompts);
+        loader.getPrompts = promptLoader.getPrompts.bind(promptLoader);
+      };
+      return refreshing = refreshing.then(reload, reload);
+    };
     const rolePrompt = () => {
       const id = record.roleId ?? (record.parentId ? undefined : "default");
       return this.store.state.preferences.roles?.find(role => role.id === id)?.prompt;
@@ -572,7 +606,7 @@ export class Runtime {
       const effective = withRequiredAdaptiveThinking(sessionModel);
       if (JSON.stringify(effective) !== JSON.stringify(session.model)) await session.setModel(effective);
     }
-    const live: Live = { session: result.session, loader, metrics: {}, runId: "", started: 0, turnStarted: 0, generationMs: 0, output: 0, tools: new Map(), widgets: {}, modelNeedsSelection: Boolean(record.model && !selected || result.modelFallbackMessage || !record.model&&!record.sessionPath&&selection&&!model),
+    const live: Live = { session: result.session, loader, refreshPrompts, metrics: {}, runId: "", started: 0, turnStarted: 0, generationMs: 0, output: 0, tools: new Map(), widgets: {}, modelNeedsSelection: Boolean(record.model && !selected || result.modelFallbackMessage || !record.model&&!record.sessionPath&&selection&&!model),
       refreshRole: () => {
         if (session.isIdle && record.status !== "running") appliedRolePrompt = rolePrompt();
       },
@@ -810,7 +844,7 @@ export class Runtime {
       resources: {
         skills: loader.getSkills().skills.map(s => ({ name: s.name, description: s.description })),
         extensions: loader.getExtensions().extensions.filter(e=>!e.hidden).map(e => e.path),
-        prompts: session.promptTemplates.map(p => ({ name: p.name, description: p.description })),
+        prompts: promptCommands(loader),
         commands: session.extensionRunner.getRegisteredCommands().map(c => ({ name: c.invocationName, description: c.description })),
       },
       queue: { steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() },
@@ -970,6 +1004,20 @@ export class Runtime {
     const idle = await this.invalidateResources();
     const results=await Promise.allSettled(idle.map(id=>this.get(id)));
     return results.flatMap((result,i)=>result.status==="rejected"?[`${this.store.record(idle[i]).title}：${safeError(result.reason)}`]:[]);
+  }
+  async draftPrompts(cwd: string, mode: string | null) {
+    const settings = sessionSettings(cwd, this.resolveMode(mode ?? "standard"));
+    settings.setProjectTrusted(true);
+    return promptCommands(await loadPrompts(cwd, settings));
+  }
+  async refreshPrompts(workspaceId?: string) {
+    this.emit({type:"prompts_changed", data:workspaceId});
+    await Promise.allSettled(this.creating.values());
+    await Promise.all([...this.live].map(async ([id, live]) => {
+      if (workspaceId && this.store.record(id).workspaceId !== workspaceId) return;
+      await live.refreshPrompts();
+      this.progress(id);
+    }));
   }
   async invalidateResources(mode?: Mode) {
     const mark = () => {

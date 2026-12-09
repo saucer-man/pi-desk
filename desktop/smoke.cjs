@@ -118,15 +118,16 @@ async function smoke() {
       await mkdir(project);
       await desktop.evaluate(({dialog}, chosen) => {
         const original = dialog.showOpenDialog;
-        let cancel = true;
+        const starts = globalThis.chooserStarts = [];
         dialog.showOpenDialog = async (parent, options) => {
           if (!parent || !options.properties.includes("openDirectory")) throw Error("Expected a native folder chooser");
-          if (cancel) { cancel = false; return {canceled:true,filePaths:[]}; }
-          dialog.showOpenDialog = original;
-          return {canceled:false,filePaths:[chosen]};
+          starts.push(options.defaultPath);
+          if (starts.length === 3) dialog.showOpenDialog = original;
+          return starts.length === 2 ? {canceled:false,filePaths:[chosen]} : {canceled:true,filePaths:[]};
         };
       }, project);
-      await page.getByRole("button",{name:"添加工作区",exact:true}).click();
+      const open = page.getByRole("button",{name:"添加工作区",exact:true});
+      await open.click();
       const add = page.getByRole("dialog",{name:"添加工作区",exact:true});
       const path = add.getByLabel("项目路径",{exact:true});
       await path.fill("original");
@@ -134,6 +135,14 @@ async function smoke() {
       await add.getByRole("button",{name:"浏览"}).click();
       await page.waitForFunction(chosen => document.querySelector("#workspace-path").value === chosen, project);
       await add.getByRole("button",{name:"取消",exact:true}).click();
+      await open.click();
+      const suggested = await path.inputValue();
+      assert.equal(dirname(suggested), join(env.PI_DESK_DIR,"workspaces"));
+      await add.getByRole("button",{name:"浏览"}).click();
+      await add.getByRole("button",{name:"添加工作区",exact:true}).click();
+      await add.waitFor({state:"detached"});
+      assert.ok((await stat(suggested)).isDirectory());
+      assert.deepEqual(await desktop.evaluate(() => globalThis.chooserStarts), [dirname(executablePath),dirname(executablePath),project]);
     }
     if (win && !previous) {
       execFileSync(executablePath, ["-e", `

@@ -32,7 +32,7 @@ Windows 也可以运行 `npm run pack:win`。便携包是 `build/desktop/Pi-Desk
 
 ### 发布 Release
 
-1. 将根目录 `package.json` 和锁文件的版本号同步到目标版本。产品变更和主页改动一起合入 `main`。
+1. 将根目录、`frontend/` 的包版本和根锁文件同步到目标版本。在[更新日志](CHANGELOG.md)的 `## v<版本>` 标题下记录用户可见的变化。产品变更和主页改动一起合入 `main`。
 2. 等待该提交的 `verify` 工作流通过。CI 在 Windows、macOS 两种架构和 Linux 上构建桌面包并运行测试，同时打包 Web 版。在 `main` 上，`homepage` 作业还会同步主页并等待 Pages 构建完成。
 3. 给这次通过验证的提交打上与包版本一致的标签，例如 `git tag v2.4.0 <提交SHA>`，然后执行 `git push origin v2.4.0`。将示例版本替换为本次版本。
 4. `release` 作业复用该提交的 CI 产物，检查版本、安装包和更新清单，生成 `SHA256SUMS` 后发布 GitHub Release。稳定版成为 latest，预发布版保留独立下载地址。

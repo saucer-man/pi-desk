@@ -26,7 +26,7 @@ function updateSessionUrl(id: string, mode: HistoryMode) {
 }
 interface AppState {
   code: CodePreferences; setCode: (update: Partial<CodePreferences>) => void;
-  state?: State; activeId: string; workspaceId: string; page: "workbench" | "trajectory"; connected: boolean;
+  state?: State; activeId: string; workspaceId: string; page: "workbench" | "trajectory"; connected: boolean; promptRevision?: number;
   snapshot?: SessionSnapshot; history?: ChatMessage[]; loading: boolean; error: string; catalog?: Catalog; traces: Record<string, TraceEntry[]>;
   modelsLoading:boolean; modelsError:string; configuration?:SessionConfiguration & {sessionId:string};
   subagentId:string; subagentSnapshot?:SessionSnapshot;
@@ -217,6 +217,7 @@ let state: AppState = ({
     }
     if (event.type === "ui_done") set(s => ({ requests: s.requests.filter(r => r.id !== (event.data as { id: string }).id) }));
     if (event.type === "models") void get().loadModels().catch(()=>{});
+    if (event.type === "prompts_changed" && !get().activeId && (!event.data || event.data===get().workspaceId)) set(s=>({promptRevision:(s.promptRevision??0)+1}));
     if (event.type === "widget" && event.sessionId === get().activeId && get().snapshot) { const widget = event.data as { key: string; lines: string[] }; set(s => ({ snapshot: { ...s.snapshot!, widgets: { ...s.snapshot!.widgets, [widget.key]: widget.lines } } })); }
     if (event.type === "auth") { const auth=event.data as OAuthState; set({auth:auth.status==="cancelled"?undefined:auth}); }
   },

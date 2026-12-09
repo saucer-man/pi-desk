@@ -1,6 +1,6 @@
 {
-  "name": "@yanq888/pi-desk",
-  "version": "2.4.0",
+  "name": "pi-desk",
+  "version": "2.5.0",
   "description": "A local Web coding workspace powered by Pi SDK",
   "license": "Apache-2.0",
   "repository": {
@@ -15,6 +15,7 @@
     "frontend/dist/",
     "build/remote-helper/artifacts/",
     "internal/workspaceapp/assets/",
+    "internal/workspaceapp/choose-folder.ps1",
     "internal/appservice/resources/pi-desk-todo.ts",
     "internal/appservice/resources/pi-desk-goal.ts",
     "frontend/src/web/dsh/LICENSE.txt",

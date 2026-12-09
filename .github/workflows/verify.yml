@@ -131,6 +131,7 @@ jobs:
             docs/
             LICENSE
             internal/workspaceapp/assets/
+            internal/workspaceapp/choose-folder.ps1
             internal/appservice/resources/pi-desk-todo.ts
             internal/appservice/resources/pi-desk-goal.ts
           if-no-files-found: error
@@ -246,12 +247,15 @@ jobs:
           fi
           flags=(--latest)
           if [[ "$PACKAGE_VERSION" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v heading="## $TAG" '/^## / { if (found) exit; found = ($0 == heading); next } found' ../CHANGELOG.md > "$notes"
+          printf '\n### 安装\n\nWindows x64 解压 ZIP 后运行 `Pi Desk.exe`。macOS 按芯片选择 DMG，Linux x64 使用 AppImage。\n\nWeb 版（Node.js 26.x）\n\n```sh\nnpx https://github.com/%s/releases/download/%s/pi-desk.tgz web\n```\n' "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
           if [[ "$draft" == true ]]; then
             gh release upload "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes "Windows x64 portable ZIP (extract once and run Pi Desk.exe), macOS Apple Silicon and Intel, and Linux x64. Web: \`npx https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/pi-desk.tgz web\`."
+            gh release create "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes-file "$notes"
           fi
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes" --draft=false "${flags[@]}"
 
   published-update:
     needs: release

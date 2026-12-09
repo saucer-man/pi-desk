@@ -107,8 +107,9 @@ export async function mutateResource(cwd: string, scope: string, data: Record<st
   const path=await resourcePath(root,data.path);
   if(data.operation==="delete") { await unlink(path); return; }
   if(data.operation!=="save" || typeof data.text!=="string" || data.text.length>1024*1024) throw new Error("资源内容无效或超过 1 MiB");
-  if(!data.overwrite) { try { await stat(path); throw new Error("文件已存在，请明确选择覆盖"); } catch(e) { if((e as NodeJS.ErrnoException).code!=="ENOENT") throw e; } }
-  await mkdir(dirname(path),{recursive:true}); await writeFile(path,data.text,{mode:0o600});
+  await mkdir(dirname(path),{recursive:true});
+  try { await writeFile(path,data.text,{mode:0o600,flag:data.overwrite?"w":"wx"}); }
+  catch(error) { if ((error as NodeJS.ErrnoException).code==="EEXIST") throw new Error("文件已存在，请明确选择覆盖"); throw error; }
 }
 async function resourceConfigPath(root: string,path: string) { try { if(!inside(root,await realpath(path))) throw new Error("MCP 配置符号链接越界"); } catch(e) { if((e as NodeJS.ErrnoException).code!=="ENOENT") throw e; } }
 
