@@ -1184,6 +1184,8 @@ test("native sessions: startup discovery, watched changes, shared names and dele
   // Rename a cold record: its native name must be written even before opening it in Desk.
   await request(`/sessions/${flat[0].id}`,{title:"Desk renamed native"},"PATCH");assert.match(await readFile(flatPath,"utf8"),/Desk renamed native/);
   await request(`/sessions/${first[0].id}`,{mode:"minimal"},"PATCH");
+  const fork = await request(`/sessions/${first[0].id}/fork`, {});
+  assert.equal(dirname(fork.sessionPath), dirname(firstPath), "a fork stays beside its imported session");
   const empty=await request("/sessions",{workspaceId:initial.workspaces[0].id,mode:"minimal"});await request(`/sessions/${empty.id}`);await request("/discover",{});
   assert.ok((await request("/state")).sessions.some((r:any)=>r.id===empty.id),"opening an empty draft must not make synchronization delete it");
   const response=await authenticatedFetch(origin+`/api/events?sessionId=${first[0].id}`,{signal:controller.signal});

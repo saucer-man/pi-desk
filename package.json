@@ -1,6 +1,6 @@
 {
   "name": "pi-desk",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "description": "A local Web coding workspace powered by Pi SDK",
   "license": "Apache-2.0",
   "repository": {
@@ -40,9 +40,9 @@
     "check": "npm test"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-mcp": "1.7.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-mcp": "1.9.0",
     "node-pty": "1.1.0",
     "playwright-core": "1.64.1",
     "typebox": "1.3.27",

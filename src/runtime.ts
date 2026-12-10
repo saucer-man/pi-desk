@@ -537,8 +537,9 @@ export class Runtime {
     };
     let appliedRolePrompt = rolePrompt();
     await measureSessionLoad("resources.reload", () => loader.reload({ resolveProjectTrust: async () => true }));
-    const manager = record.sessionPath && existsSync(record.sessionPath)
-      ? measureSessionLoad("history.open", () => SessionManager.open(record.sessionPath!, undefined, contextCwd))
+    const sessionPath = record.sessionPath;
+    const manager = sessionPath && existsSync(sessionPath)
+      ? measureSessionLoad("history.open", () => SessionManager.open(sessionPath, dirname(sessionPath), contextCwd))
       : SessionManager.create(contextCwd, workspace.remote?join(sessionRoot,"--ssh-"+workspace.id+"--"):join(sessionRoot, `--${record.cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`), record.parentId ? { id: subagentSessionPrefix + record.id } : undefined);
     this.loadingManagers.set(id, manager);
     if (record.sessionPath && !workspace.remote) {
@@ -1057,7 +1058,7 @@ export class Runtime {
     const source = session.sessionManager.getSessionFile();
     if (!source || !existsSync(source)) throw new Error("原始会话尚未保存");
     // createBranchedSession mutates its manager: fork on a separate reader, never the live parent.
-    const reader = SessionManager.open(source, undefined, parent.cwd);
+    const reader = SessionManager.open(source, dirname(source), parent.cwd);
     const leaf = entryId || reader.getLeafId();
     if (!leaf) throw new Error("当前会话没有可分支的历史");
     if (!reader.getEntry(leaf)) throw new Error("所选历史尚未保存，暂时无法创建分支");
