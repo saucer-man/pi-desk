@@ -1,6 +1,6 @@
 import { t } from "./i18n.ts";
 import { useRef, useSyncExternalStore } from "react";
-import type { BrowserCapture, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
+import type { BrowserCapture, DraftFile, DraftImage, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
 
 export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal): Promise<T> {
   const res = await fetch("/api" + path, { method, signal, headers: data === undefined ? undefined : { "Content-Type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
@@ -24,7 +24,12 @@ function updateSessionUrl(id: string, mode: HistoryMode) {
   if (id) url.searchParams.set("sessionId", id); else url.searchParams.delete("sessionId");
   window.history[mode === "push" ? "pushState" : "replaceState"](window.history.state, "", url);
 }
+export interface LocalSubmission {
+  id:string; workspaceId:string; sessionId:string; message:ChatMessage;
+  draft:{text:string; images:DraftImage[]; files?:DraftFile[]}; waiting?:boolean; failed?:boolean; error?:string; restoredRevision?:number;
+}
 interface AppState {
+  submissions: LocalSubmission[];
   code: CodePreferences; setCode: (update: Partial<CodePreferences>) => void;
   state?: State; activeId: string; workspaceId: string; page: "workbench" | "trajectory"; connected: boolean; promptRevision?: number;
   snapshot?: SessionSnapshot; history?: ChatMessage[]; loading: boolean; error: string; catalog?: Catalog; traces: Record<string, TraceEntry[]>;
@@ -39,15 +44,25 @@ interface AppState {
   receive: (event: ServerEvent) => void;
 }
 type Update = Partial<AppState> | ((state: AppState) => Partial<AppState>);
+// Keep recent transcripts available while the selected session catches up with the server.
+const recentHistory = new Map<string, ChatMessage[]>();
 const listeners = new Set<() => void>();
-let pending: ReturnType<typeof setTimeout> | undefined;
+let cancelNotification: (() => void) | undefined;
 let selection: { id: string; controller: AbortController } | undefined;
 let modelsController: AbortController | undefined;
-const notify = () => { clearTimeout(pending); pending = undefined; for (const listener of listeners) listener(); };
+const notify = () => { cancelNotification?.(); cancelNotification = undefined; for (const listener of listeners) listener(); };
 const set = (update: Update, streaming=false, mode?: HistoryMode) => {
   const previous = state;
   const previousId = state.subagentId || state.activeId;
   state = { ...state, ...(typeof update === "function" ? update(state) : update) };
+  if (previous.activeId && previous.activeId !== state.activeId) {
+    const messages = previous.snapshot?.messages ?? previous.history;
+    if (messages && state.state?.sessions.some(record => record.id === previous.activeId)) {
+      recentHistory.delete(previous.activeId);
+      recentHistory.set(previous.activeId, messages);
+      if (recentHistory.size > 8) recentHistory.delete(recentHistory.keys().next().value!);
+    }
+  }
   if (previous.workspaceId !== state.workspaceId || previous.activeId !== state.activeId) {
     modelsController?.abort();
     modelsController = undefined;
@@ -60,7 +75,16 @@ const set = (update: Update, streaming=false, mode?: HistoryMode) => {
   const id = state.subagentId || state.activeId;
   if (mode || id !== previousId) updateSessionUrl(id, mode ?? "push");
   if(selection&&selection.id!==state.activeId){selection.controller.abort();selection=undefined;}
-  if(streaming)pending??=setTimeout(notify,32);else notify();
+  if(!streaming)notify();
+  else if(!cancelNotification){
+    if(typeof requestAnimationFrame==="function" && document.visibilityState==="visible"){
+      const frame=requestAnimationFrame(notify);
+      cancelNotification=()=>cancelAnimationFrame(frame);
+    }else{
+      const timer=setTimeout(notify,32);
+      cancelNotification=()=>clearTimeout(timer);
+    }
+  }
 };
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); };
 const get = () => state;
@@ -68,6 +92,7 @@ const notified=new Set<string>();
 let snapshotRevision=0;
 const loadError=(error:unknown,timeoutMessage:string)=>error instanceof DOMException&&error.name==="TimeoutError"?new Error(timeoutMessage):error;
 let state: AppState = ({
+  submissions: [],
   code: readCodePreferences(),
   modelsLoading:true,modelsError:"",
   setCode: update => { const code = { ...get().code, ...update }; localStorage.setItem("pi-desk.code", JSON.stringify(code)); set({ code }); },
@@ -86,8 +111,9 @@ let state: AppState = ({
     selection?.controller.abort();modelsController?.abort();
     const current={id,controller:new AbortController()};selection=current;
     const signal=AbortSignal.any([current.controller.signal,AbortSignal.timeout(15000)]);
-    set({ activeId: id, subagentId, subagentSnapshot:undefined, workspaceId: record?.workspaceId || get().workspaceId, snapshot: undefined, configuration:undefined, history:undefined, loading: true, error: "" }, false, mode);
-    if (record && record.status!=="running") {
+    const history = id === get().activeId ? get().snapshot?.messages ?? get().history : recentHistory.get(id);
+    set({ activeId: id, subagentId, subagentSnapshot:undefined, workspaceId: record?.workspaceId || get().workspaceId, snapshot: undefined, configuration:undefined, history, loading: true, error: "" }, false, mode);
+    if (!history && record && record.status!=="running") {
       void api<ChatMessage[]|null>(`/sessions/${id}?history=1`,undefined,"GET",signal).then(history=>{
         if (Array.isArray(history) && !signal.aborted && get().activeId===id && snapshotRevision===revision && !get().snapshot) set({history});
       }).catch(()=>{});
@@ -133,6 +159,7 @@ let state: AppState = ({
   receive: event => {
     if (event.type === "state") {
       const state = event.data as State; const current = get();
+      const submissions=current.submissions.filter(s=>!state.sessions.find(r=>r.id===s.sessionId)?.pending?.some(item=>item.id===s.id));
       const linkedId = current.state ? "" : sessionIdFromUrl();
       const record = state.sessions.find(r => r.id === (linkedId || current.activeId))
         ?? (!current.state && !linkedId ? state.sessions.find(r => !r.parentId && !r.archived) : undefined);
@@ -143,7 +170,7 @@ let state: AppState = ({
         return;
       }
       const subagentId = record && state.sessions.some(r => r.id === current.subagentId) ? current.subagentId : "";
-      set({ state, activeId: record?.id || "", subagentId, subagentSnapshot: subagentId ? current.subagentSnapshot : undefined, workspaceId, snapshot: current.snapshot && record ? { ...current.snapshot, record } : undefined, history:record?current.history:undefined, loading:Boolean(record&&current.loading), ...(linkedId ? { error: missingSession } : {}) }, false, "replace");
+      set({ state, ...(submissions.length!==current.submissions.length ? {submissions} : {}), activeId: record?.id || "", subagentId, subagentSnapshot: subagentId ? current.subagentSnapshot : undefined, workspaceId, snapshot: current.snapshot && record ? { ...current.snapshot, record } : undefined, history:record?current.history:undefined, loading:Boolean(record&&current.loading), ...(linkedId ? { error: missingSession } : {}) }, false, "replace");
       if (record && !current.snapshot && !current.loading && !current.error) void get().select(subagentId || record.id, "replace");
     }
     const snapshotKey=event.sessionId===get().activeId?"snapshot":event.sessionId===get().subagentId?"subagentSnapshot":undefined;
@@ -155,8 +182,14 @@ let state: AppState = ({
     if (snapshotKey==="snapshot" && (event.type==="snapshot" || event.type==="event" && get().snapshot)) snapshotRevision++;
     if (event.type === "snapshot" && snapshotKey) {const snapshot=event.data as SessionSnapshot,configuration=get().configuration;set({ [snapshotKey]: snapshot, ...(snapshotKey==="snapshot"?{history:undefined,...(configuration&&configuration.sessionId===event.sessionId&&configuration.model===snapshot.model&&configuration.thinking===snapshot.thinking?{configuration:undefined}:{})}:{}) });}
     if (event.type === "event" && snapshotKey) {
-      const data = event.data as { type: string; message?: ChatMessage; steering?: string[]; followUp?: string[]; toolCallId?: string; assistantMessageEvent?: { type: string; contentIndex?: number } };
-      const snapshot = get()[snapshotKey]; if (!snapshot) return;
+      const data = event.data as { type: string; clientId?: string; message?: ChatMessage; steering?: string[]; followUp?: string[]; toolCallId?: string; assistantMessageEvent?: { type: string; contentIndex?: number } };
+      const confirmed=data.clientId && get().submissions.some(s=>s.id===data.clientId);
+      const settled=confirmed?{submissions:get().submissions.filter(s=>s.id!==data.clientId)}:{};
+      const snapshot = get()[snapshotKey];
+      if (!snapshot) {
+        if (confirmed && data.message && snapshotKey === "snapshot") set({...settled, history:[...(get().history || []), data.message]});
+        return;
+      }
       if (data.type === "queue_update") { set({ [snapshotKey]: { ...snapshot, queue: { steering: data.steering || [], followUp: data.followUp || [] } } }); return; }
       const execution: ExecutionState = { runningTools: [], ...snapshot.execution };
       if (data.message?.role === "assistant") {
@@ -172,9 +205,10 @@ let state: AppState = ({
       if (data.message && ["message_start", "message_update", "message_end"].includes(data.type)) {
         messages = [...snapshot.messages]; const last = messages.at(-1); const message = data.message;
         const same = last && last.role === message.role && (message.toolCallId ? last.toolCallId === message.toolCallId : last.timestamp === message.timestamp);
-        if (same) messages[messages.length - 1] = message; else messages.push(message);
+        if (same) messages[messages.length - 1] = message;
+        else if (message.role !== "user" || !messages.some(m => m.role === "user" && m.timestamp === message.timestamp)) messages.push(message);
       }
-      set({ [snapshotKey]: { ...snapshot, messages, execution } }, data.type === "message_update");
+      set({ [snapshotKey]: { ...snapshot, messages, execution }, ...settled }, data.type === "message_update");
     }
     if (event.type === "trace" && event.sessionId) {
       const trace = event.data as TraceEntry; const id = event.sessionId;

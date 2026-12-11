@@ -1,17 +1,19 @@
+import { createPortal } from "react-dom";
 import { t } from "./i18n.ts";
-import { useEffect, useLayoutEffect, useRef, useState, useMemo, useId, memo, lazy, Suspense, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useId, memo, lazy, Suspense, type ReactNode } from "react";
 import { Activity, Pin, Edit, ArrowLeft, ArrowRight, ArrowUp, Archive, Check, ChevronDown, ChevronRight, Copy, Download, File, FileCode2, Folder, FolderOpen,  GitFork, GripVertical, LayoutPanelLeft, LoaderCircle, MessageSquare, PanelRightClose, PanelRightOpen, Paperclip, Plus, Search, Settings2, ShieldCheck, Sparkles, Square, Trash2, MoreHorizontal, RotateCcw, TerminalSquare, Workflow, X, Zap, Sliders, List, ArchiveOff, Clock, Plugin, Database, Think, FolderAdd, Expand, type IconComponent } from "./icons";
+import { useModalLayer } from "./dsh/useModalLayer";
 import { Button, Input, Textarea, Select, Badge, Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Menu, MenuItem, MenuLabel, MenuSeparator } from "./ui";
 import { Editor, type CommandOption } from "./Editor";
 import css from "./App.module.css";
 import brandLogo from "./pi-desk.svg";
 import { version } from "../../../package.json";
 import { version as piVersion } from "../../../node_modules/@earendil-works/pi-coding-agent/package.json";
-import { renderMarkdown, resolveLink, markdownText, type LinkTarget } from "./lib/links";
+import { renderMarkdown, stableMarkdownPrefix, resolveLink, markdownText, type LinkTarget } from "./lib/links";
 import type { SheetPreview } from "./excel.worker";
-import { api, connect, useApp, CODE_THEMES, type Catalog } from "./store";
+import { api, connect, useApp, CODE_THEMES, type Catalog, type LocalSubmission } from "./store";
 import { agentModes, modeIncludes, maxRequestBytes } from "../../../src/types";
-import type { AgentMode, ModeCatalog, BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftFile, DraftImage, Mode, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
+import type { AgentMode, ModeCatalog, BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftFile, DraftImage, Mode, PendingPrompt, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
 
 type ComposerCapture = NonNullable<ReturnType<typeof useApp.getState>["browserCapture"]>;
 
@@ -90,15 +92,32 @@ function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};
     {resource.kind==="file"?<>{workspace&&!workspace.remote?<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>{t("远端文件不支持用本机应用打开")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={()=>void copyText(resource.path).catch(app.fail)}>{t("复制完整路径")}</MenuItem>{file?.text!==undefined&&<MenuItem onClick={()=>void copyText(file.text!).catch(app.fail)}>{t("复制文本内容")}</MenuItem>}{file?.unsupported&&<MenuLabel>{file.unsupported}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,true)}>{t("在新标签中打开")}</MenuItem><MenuItem onClick={()=>void api("/open-url",{url:resource.url}).catch(app.fail)}>{t("用系统默认浏览器打开")}</MenuItem><MenuSeparator/><MenuItem onClick={()=>void copyText(resource.url).catch(app.fail)}>{t("复制链接")}</MenuItem></>}</>}
   </Menu>;
 }
-const Markdown=memo(function Markdown({text,base,sessionId}:{text:string;base?:string;sessionId?:string}) {
+const Markdown=memo(function Markdown({text,base,sessionId,streaming}:{text:string;base?:string;sessionId?:string;streaming?:boolean}) {
   const {workspace,folder}=useApp(state=>{const record=state.state?.sessions.find(r=>r.id===(sessionId||state.activeId)),workspace=state.state?.workspaces.find(w=>w.id===(record?.workspaceId||state.workspaceId));return {workspace,folder:base||record?.cwd||workspace?.path||"/"};}),host=useRef<HTMLDivElement>(null);
-  const html=useMemo(()=>renderMarkdown(text,folder),[text,folder]);
+  const prefix=useRef<{folder:string;text:string;blocks:ReactNode[];checked:number}>();
+  const content=useMemo(()=>{
+    if(!streaming||text.length<4096||text.includes("]:")||/\r(?!\n)/.test(text)){
+      prefix.current=undefined;
+      return {dangerouslySetInnerHTML:{__html:renderMarkdown(text,folder)}};
+    }
+    let cached=prefix.current;
+    if(!cached||cached.folder!==folder||!text.startsWith(cached.text))cached={folder,text:"",blocks:[],checked:0};
+    if(text.length>=cached.checked+4096){
+      const tail=text.slice(cached.text.length);
+      const end=stableMarkdownPrefix(tail,folder),stable=tail.slice(0,end);
+      const blocks=end?[...cached.blocks,<div key={cached.text.length} style={{display:"contents"}} dangerouslySetInnerHTML={{__html:renderMarkdown(stable,folder)}}/>]:cached.blocks;
+      cached={folder,text:cached.text+stable,blocks,checked:text.length};
+    }
+    prefix.current=cached;
+    const tail=renderMarkdown(text.slice(cached.text.length),folder);
+    return {children:<>{cached.blocks}<div style={{display:"contents"}} dangerouslySetInnerHTML={{__html:tail}}/></>};
+  },[text,folder,streaming]);
   const target=(element:Element):LinkTarget|undefined=>{const anchor=element.closest<HTMLAnchorElement>("a");if(!anchor||!host.current?.contains(anchor))return;return anchor.dataset.filePath?{kind:"file",path:anchor.dataset.filePath}:resolveLink(anchor.getAttribute("href")||"",folder);};
   const click=(e:React.MouseEvent<HTMLDivElement>)=>{if(e.button>1)return;
     const button=(e.target as Element).closest<HTMLButtonElement>("button[data-copy-code]");
     if(button){const code=button.closest("figure")?.querySelector("pre code");if(code)void copyText(code.textContent||"").then(()=>{button.textContent=t("已复制");}).catch(useApp.getState().fail);return;}
     const resource=target(e.target as Element);if(!resource)return;e.preventDefault();if(!textSelected())openResource(resource);};
-  return <><div ref={host} className={classes("markdown")} onClick={click} onAuxClick={click} onKeyDown={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]"))e.preventDefault();}} onKeyUp={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]")){e.preventDefault();(e.target as HTMLElement).click();}}} dangerouslySetInnerHTML={{__html:html}}/><ResourceMenu host={host} resolve={event=>target(event.target as Element)} workspace={workspace}/></>;
+  return <><div ref={host} className={classes("markdown")} onClick={click} onAuxClick={click} onKeyDown={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]"))e.preventDefault();}} onKeyUp={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]")){e.preventDefault();(e.target as HTMLElement).click();}}} {...content}/>{(!content.dangerouslySetInnerHTML||content.dangerouslySetInnerHTML.__html.includes("<a "))&&<ResourceMenu host={host} resolve={event=>target(event.target as Element)} workspace={workspace}/>}</>;
 });
 
 function classes(value: string) { return value.split(/\s+/).map(name=>css[name] || name).join(" "); }
@@ -143,7 +162,7 @@ function questionSessions(request: UiRequest, sessions: readonly SessionRecord[]
 }
 
 export default function App() {
-  const app=useApp(({snapshot,history,subagentSnapshot,traces,...shell})=>shell);const [settings,setSettings]=useState(()=>sessionStorage.getItem("pi-desk.language-settings")==="open");const [settingsTab,setSettingsTab]=useState("appearance");const [newWorkspacePath,setNewWorkspacePath]=useState("");const [schedules,setSchedules]=useState(false);
+  const app=useApp(({snapshot,history,subagentSnapshot,traces,submissions,...shell})=>shell);const [settings,setSettings]=useState(()=>sessionStorage.getItem("pi-desk.language-settings")==="open");const [settingsTab,setSettingsTab]=useState("appearance");const [newWorkspacePath,setNewWorkspacePath]=useState("");const [schedules,setSchedules]=useState(false);
   const [renaming,setRenaming]=useState<SessionRecord>();const [renameTitle,setRenameTitle]=useState("");const [renamePending,setRenamePending]=useState(false);const [renameError,setRenameError]=useState("");
   const [removing,setRemoving]=useState<SessionRecord>();const [removePending,setRemovePending]=useState(false);const [removeError,setRemoveError]=useState("");
   const [workspaceAction,setWorkspaceAction]=useState<{id:string;kind:"rename"|"delete"|"info"}>();const [workspaceName,setWorkspaceName]=useState("");const [workspacePending,setWorkspacePending]=useState("");const [workspaceError,setWorkspaceError]=useState("");const [sshInfo,setSshInfo]=useState<{hostname:string;user:string;port:number;fingerprint:string;hostFingerprints:string[]}>();
@@ -153,8 +172,19 @@ export default function App() {
   const [archiveFilter,setArchiveFilter]=useState(()=>{const value=localStorage.getItem("pi-desk.dsh.archive");return value==="all"||value==="only"?value:"hide";});
   const [expandedWorkspaces,setExpandedWorkspaces]=useState<string[]>(()=>{try{const saved=JSON.parse(localStorage.getItem("pi-desk.expanded-workspaces")||"[]");return Array.isArray(saved)?saved.filter(id=>typeof id==="string"):[];}catch{return [];}});const [pinnedCollapsed,setPinnedCollapsed]=useState(()=>localStorage.getItem("pi-desk.pinned-collapsed")==="true");const [workspacesCollapsed,setWorkspacesCollapsed]=useState(()=>localStorage.getItem("pi-desk.workspaces-collapsed")==="true");
   const [sessionLimits,setSessionLimits]=useState<Record<string,number>>({});
-  const [questionTarget, setQuestionTarget] = useState<{ id: string }>();
+  const [questionTarget, setQuestionTarget] = useState<{ id: string; focusAnswer?:boolean }>();
   const [sidebarWidth,setSidebarWidth]=useState(()=>Number(localStorage.getItem("pi-desk.sidebar-width"))||260);const [viewport,setViewport]=useState(innerWidth);
+  const sidebar=useRef<HTMLElement>(null),lastCollapsed=useRef(collapsed),drawer=viewport<=800&&navOpen;
+  const closeSidebar=()=>{if(viewport>800)setCollapsed(true);setNavOpen(false);};
+  useLayoutEffect(()=>{
+    if(sidebar.current)sidebar.current.inert=viewport<=800?!navOpen:collapsed;
+    if(viewport>800&&lastCollapsed.current!==collapsed){
+      const target=collapsed?document.getElementById("sidebar-toggle"):sidebar.current?.querySelector("button");
+      target?.focus({preventScroll:true});
+    }
+    lastCollapsed.current=collapsed;
+  },[viewport,navOpen,collapsed]);
+  useModalLayer(sidebar,drawer,()=>setNavOpen(false));
   const [inspector,setInspector]=useState(()=>matchMedia("(min-width: 1100px)").matches&&localStorage.getItem("pi-desk.inspector")==="true");const [wide,setWide]=useState(matchMedia("(min-width: 1100px)").matches);const [panelWidth,setPanelWidth]=useState(()=>Number(localStorage.getItem("pi-desk.inspector-width"))||440);const [panelFull,setPanelFull]=useState(false);
   const active=app.state?.sessions.find(r=>r.id===app.activeId);const workspace=app.state?.workspaces.find(w=>w.id===(active?.workspaceId||app.workspaceId));
   const actionWorkspace=app.state?.workspaces.find(w=>w.id===workspaceAction?.id);
@@ -186,16 +216,16 @@ export default function App() {
   const toggleSsh=async(w:Workspace)=>{setWorkspacePending(w.id);try{await api(`/workspaces/${w.id}/${w.remote?.connected?"disconnect":"reconnect"}`,{});await app.refresh();}catch(e){app.fail(e);}finally{setWorkspacePending("");}};
   const patchSession=(record:SessionRecord,data:Record<string,unknown>)=>void api(`/sessions/${record.id}`,data,"PATCH").catch(app.fail);
   const changeMode=(value:Mode)=>{if(active)void api(`/sessions/${active.id}`,{mode:value},"PATCH").then(()=>app.refresh()).catch(app.fail);else setDraftMode(value);};
-  const select=async(id:string)=>{app.setPage("workbench");await app.select(id);setNavOpen(false);};
+  const select=async(id:string)=>{setNavOpen(false);app.setPage("workbench");await app.select(id);};
   const pendingQuestions = app.requests.flatMap(request => {
     const chain = questionSessions(request, app.state?.sessions);
     return chain.length ? [{ request, owner: chain[0], root: chain.at(-1)! }] : [];
   });
-  const openQuestion = (id: string, sessionId: string) => {
+  const openQuestion = (id: string, sessionId: string,focusAnswer=false) => {
     setNavOpen(false);
     if (app.subagentId || (!wide || panelFull) && inspector) closeInspector();
     app.setPage("workbench");
-    setQuestionTarget({ id });
+    setQuestionTarget({id,focusAnswer});
     if (sessionId !== app.activeId) void app.select(sessionId);
   };
   const attachBrowserCapture = (capture: ComposerCapture) => {
@@ -215,6 +245,20 @@ export default function App() {
   const matchesArchive=(archived?:boolean)=>archiveFilter==="all"||Boolean(archived)===(archiveFilter==="only");
   const rootSessions=(app.state?.sessions||[]).filter(r=>!r.parentId);
   const sessions=rootSessions.filter(r=>matchesArchive(r.archived)).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+  useEffect(()=>{
+    const shortcut=(event:KeyboardEvent)=>{
+      if(!event.ctrlKey||!event.altKey||event.shiftKey||event.metaKey||event.repeat||event.isComposing||event.defaultPrevented||event.getModifierState("AltGraph")||document.querySelector('[aria-modal="true"],[role="menu"]'))return;
+      if(event.code==="KeyA"&&pendingQuestions.length){
+        const current=pendingQuestions.findIndex(q=>q.root.id===app.activeId&&(!questionTarget||q.request.id===questionTarget.id));
+        const next=pendingQuestions[(current+1)%pendingQuestions.length];
+        event.preventDefault();openQuestion(next.request.id,next.root.id,true);
+      }else if(/^Digit[1-6]$/.test(event.code)){
+        const next=sessions[Number(event.code.slice(-1))-1];
+        if(next){event.preventDefault();void select(next.id);}
+      }
+    };
+    window.addEventListener("keydown",shortcut);return ()=>window.removeEventListener("keydown",shortcut);
+  });
   const terms=query.split(/\s+/),matchesNames=(...names:string[])=>{const text=names.map(name=>name.toLowerCase());return terms.every(term=>text.some(name=>name.includes(term)));};
   const matchingIds=new Set(sessions.map(r=>r.workspaceId));
   const workspacesWithSessions=new Set(rootSessions.map(r=>r.workspaceId));
@@ -256,13 +300,13 @@ export default function App() {
   useEffect(()=>localStorage.setItem("pi-desk.inspector-width",String(panelWidth)),[panelWidth]);
   useEffect(()=>localStorage.setItem("pi-desk.inspector",String(inspector)),[inspector]);
   return <div className={classes(`app-shell ${collapsed?"nav-collapsed":""} ${navOpen?"nav-open":""}`)} style={{"--sidebar-width":leftWidth+"px","--separator-width":separatorWidth+"px"} as React.CSSProperties}>
-    {navOpen&&<button className={css["sidebar-backdrop"]} aria-label={t("关闭导航")} onClick={()=>setNavOpen(false)}/>}
-    <aside className={css.sidebar} aria-label={t("会话导航")}><div className={css.brand}><img src={brandLogo} alt="" width={32} height={32}/><strong>Pi Desk</strong><IconButton icon={LayoutPanelLeft} label={t("收起侧边栏")} onClick={()=>{setCollapsed(true);setNavOpen(false);}}/></div>
+    {viewport<=800&&<button disabled={!drawer} aria-hidden={!drawer||undefined} tabIndex={-1} className={css["sidebar-backdrop"]} aria-label={t("关闭导航")} onClick={()=>setNavOpen(false)}/>}
+    <aside id="session-sidebar" ref={sidebar} role={drawer?"dialog":undefined} aria-modal={drawer||undefined} className={css.sidebar} aria-label={t("会话导航")}><div className={css.brand}><img src={brandLogo} alt="" width={32} height={32}/><strong>Pi Desk</strong><IconButton icon={LayoutPanelLeft} label={t("收起侧边栏")} onClick={closeSidebar} onKeyDown={e=>{if(!drawer&&e.key==="Escape"){e.preventDefault();closeSidebar();}}}/></div>
     <nav className={css["global-nav"]} aria-label={t("应用")}><button onClick={()=>void createSession()}><MessageSquare size={18}/>{t("新建任务")}</button><button onClick={()=>setSchedules(true)}><Clock size={18}/>{t("定时任务")}</button></nav>
     <div className={css["session-list"]}>
       {pendingQuestions.length > 0 && <section className={css["pending-questions"]} aria-label={t("待回复")}>
         <div className={css["workspace-heading"]}><span>{t("待回复 ·")} {pendingQuestions.length}</span></div>
-        {pendingQuestions.map(({request,owner,root}) => <button type="button" key={request.id} onClick={()=>openQuestion(request.id,root.id)}>
+        {pendingQuestions.map(({request,owner,root}) => <button type="button" key={request.id} title="Ctrl+Alt+A" aria-keyshortcuts="Control+Alt+A" onClick={()=>openQuestion(request.id,root.id)}>
           <MessageSquare size={15} aria-hidden="true"/><span><strong>{request.title}</strong><small>{root.title}{owner !== root && ` · ${owner.title}`}</small></span><ChevronRight size={14} aria-hidden="true"/>
         </button>)}
       </section>}
@@ -280,7 +324,7 @@ export default function App() {
     <footer className={css["sidebar-footer"]}><Button variant="ghost" size="sm" onClick={()=>openSettings()}><Settings2 size={18}/>{t("设置")}</Button><span className={css.version} aria-label={t("版本 {0}", version)}>v{version}</span></footer></aside>
     <ResizeHandle label={t("调整左侧栏宽度")} value={leftWidth} min={200} max={sidebarMax} onChange={setSidebarWidth} className="sidebar-separator"/>
     <main className={css["main-shell"]}>
-    <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) var(--separator-width) ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label={t("展开侧边栏")} className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||t("新会话")}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?t("关闭右侧面板"):t("打开右侧面板")} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label={t("会话视图")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>{t("对话")}</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>{t("轨迹")}</button></div></header>
+    <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) var(--separator-width) ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label={t("展开侧边栏")} id="sidebar-toggle" aria-controls="session-sidebar" aria-expanded={viewport<=800?navOpen:!collapsed} className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(viewport<=800&&!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||t("新会话")}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?t("关闭右侧面板"):t("打开右侧面板")} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label={t("会话视图")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>{t("对话")}</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>{t("轨迹")}</button></div></header>
     {app.error&&<div className={css["error-banner"]} role="alert"><span>{app.error}</span><IconButton icon={X} label={t("关闭提示")} onClick={()=>useApp.setState({error:""})}/></div>}
 <Conversation questionTarget={questionTarget} workspace={workspace} mode={active?.mode||draftMode} onModeChange={changeMode} onAddWorkspace={openWorkspaceDialog} onSettings={()=>openSettings("models")} historyLimit={sessionLimits[workspace?.id||""]||10} onHistoryLimitChange={limit=>{if(workspace)changeSessionLimit(workspace.id,limit);}}/>{app.page==="trajectory"&&<Trajectory/>}</div>{inspector&&wide&&<><ResizeHandle label={t("调整右侧面板宽度")} value={rightWidth} min={280} max={panelMax} direction={-1} onChange={setPanelWidth}/>{app.subagentId?<SubagentPanel onClose={closeInspector}/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector} full={panelFull} onExpand={()=>setPanelFull(!panelFull)}/>}</>}</div></main>
     <Dialog open={inspector&&!wide} onOpenChange={open=>{if(!open)closeInspector();}}><DialogContent className={classes("mobile-inspector")}><DialogHeader><DialogTitle>{app.subagentId?t("子 Agent 对话"):t("文件与浏览器")}</DialogTitle><DialogDescription>{app.subagentId?t("查看子任务的对话与执行进度。"):t("查看工作区文件和浏览器标签。")}</DialogDescription></DialogHeader>{app.subagentId?<SubagentPanel/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector}/>}</DialogContent></Dialog>
@@ -308,15 +352,23 @@ function OpenWith({workspace,record,filePath,asMenu=false}:{workspace?:Workspace
   return <div className={css["open-with-container"]}><div className={css["open-with"]} role="group" aria-label={t("打开方式")}><button aria-label={label} title={workspace?.remote?remoteMessage:label} disabled={pending||!selected||!workspace||Boolean(workspace.remote)} onClick={()=>selected&&void open(selected.id)}>{pending?<LoaderCircle size={16} className={css.spin}/>:image(selected)}</button><Menu label={t("选择打开方式")} className={css["open-with-menu"]} trigger={<ChevronDown size={12}/>}>{apps.map(app=><MenuItem key={app.id} disabled={pending||!workspace||Boolean(workspace.remote)} title={workspace?.remote?remoteMessage:undefined} selected={selected?.id===app.id} onClick={()=>void open(app.id)}>{image(app)}{app.name}{selected?.id===app.id?t("（默认）"):""}</MenuItem>)}{!apps.length&&<MenuLabel>{t("未检测到可用应用")}</MenuLabel>}</Menu></div>{notice&&<span className={css["open-with-status"]} role="status">{notice}</span>}</div>;
 }
 
-function ConversationOutline({messages,scroll,onNavigate}:{messages:ChatMessage[];scroll:React.RefObject<HTMLDivElement>;onNavigate:()=>void}) {
+const outlineText = new WeakMap<ChatMessage, string>();
+function outlinePreview(message:ChatMessage) {
+  const cached=outlineText.get(message);
+  if(cached!==undefined)return cached;
+  const raw=traceParts(message).filter(p=>p.type==="text").map(p=>p.text||"").join(" ").trim();
+  const preview=markdownText(raw.slice(0,2000)).slice(0,message.role==="user"?180:400);
+  outlineText.set(message,preview);
+  return preview;
+}
+const ConversationOutline=memo(function ConversationOutline({messages,scroll,onNavigate}:{messages:ChatMessage[];scroll:React.RefObject<HTMLDivElement>;onNavigate:()=>void}) {
   const rail=useRef<HTMLElement>(null),timer=useRef<ReturnType<typeof setTimeout>>(),jumpUntil=useRef(0);
   const [active,setActive]=useState(""),[preview,setPreview]=useState<{index:number;top:number;open:boolean}>();
-  const text=(message:ChatMessage)=>(typeof message.content==="string"?message.content:message.content.filter(p=>p.type==="text").map(p=>p.text||"").join(" ")).trim();
   const items=useMemo(()=>{const items:{key:string;title:string;answer:string}[]=[];
   for(const message of messages) {
-    if(message.role==="user")items.push({key:message.entryId||String(message.timestamp),title:text(message)||t("图片消息"),answer:""});
-    else if(message.role==="assistant"&&items.length){const answer=text(message);if(answer)items.at(-1)!.answer=answer;}
-  }return items.map(item=>({...item,title:markdownText(item.title.slice(0,2000)).slice(0,180),answer:markdownText(item.answer.slice(0,2000)).slice(0,400)}));},[messages]);
+    if(message.role==="user")items.push({key:message.entryId||String(message.timestamp),title:outlinePreview(message)||t("图片消息"),answer:""});
+    else if(message.role==="assistant"&&items.length){const answer=outlinePreview(message);if(answer)items.at(-1)!.answer=answer;}
+  }return items;},[messages]);
   const close=()=>{if(preview&&document.activeElement?.id==="conversation-outline-preview")rail.current?.querySelector<HTMLButtonElement>(`[data-turn-index="${preview.index}"]`)?.focus({preventScroll:true});setPreview(p=>p?{...p,open:false}:p);};
   const keep=()=>clearTimeout(timer.current);
   const leave=()=>{keep();timer.current=setTimeout(close,160);};
@@ -328,13 +380,18 @@ function ConversationOutline({messages,scroll,onNavigate}:{messages:ChatMessage[
   useEffect(()=>{rail.current?.querySelector<HTMLElement>("[aria-current]")?.scrollIntoView({behavior:"instant",block:"nearest",inline:"nearest"});},[active]);
   useEffect(()=>{
     const container=scroll.current;if(!container)return;let frame=0;
+    let users:NodeListOf<HTMLElement>|undefined;
     const update=()=>{
       if(performance.now()<jumpUntil.current)return;
-      const users=[...container.querySelectorAll<HTMLElement>('[data-message-role="user"]')],top=container.getBoundingClientRect().top+48;
-      let key=users[0]?.dataset.messageId||"";
-      for(const user of users){if(user.getBoundingClientRect().top>top)break;key=user.dataset.messageId!;}
-      if(container.scrollHeight-container.scrollTop-container.clientHeight<12)key=items.at(-1)?.key||key;
-      setActive(key);
+      if(container.scrollHeight-container.scrollTop-container.clientHeight<12){setActive(items.at(-1)?.key||"");return;}
+      users??=container.querySelectorAll<HTMLElement>('[data-message-role="user"]');
+      const top=container.getBoundingClientRect().top+48;
+      let lo=0,hi=users.length;
+      while(lo<hi){
+        const mid=(lo+hi)>>>1;
+        if(users[mid].getBoundingClientRect().top<=top)lo=mid+1;else hi=mid;
+      }
+      setActive(users[Math.max(0,lo-1)]?.dataset.messageId||"");
     };
     const schedule=()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(update);};
     container.addEventListener("scroll",schedule,{passive:true});const observer=new ResizeObserver(schedule);observer.observe(container);schedule();
@@ -355,7 +412,7 @@ function ConversationOutline({messages,scroll,onNavigate}:{messages:ChatMessage[
     <div className={css["conversation-outline-list"]} onWheel={close} onTouchMove={close}>{items.map((item,index)=>{const distance=hovered<0?Infinity:Math.abs(index-hovered),scale=distance===0?3.6:distance===1?2.6:distance===2?1.8:distance===3?1.2:active===item.key?1.8:1;return <button type="button" key={item.key} data-turn-index={index} data-hovered={hovered===index||undefined} aria-label={t("第 {0} 轮：{1}", index+1, item.title)} aria-current={active===item.key?"step":undefined} aria-describedby={hovered===index?"conversation-outline-preview":undefined} tabIndex={item.key===(active||items[0].key)?0:-1} onPointerEnter={e=>{if(e.pointerType!=="touch")show(index,e.currentTarget);}} onFocus={e=>show(index,e.currentTarget)} onClick={()=>navigate(item)} style={{"--outline-scale":scale,"--outline-emphasis":distance===0?1:distance<4?.8:.5} as React.CSSProperties}><span aria-hidden="true"/></button>;})}</div>
     {item&&<button type="button" id="conversation-outline-preview" className={css["conversation-outline-preview"]} data-open={preview.open||undefined} aria-hidden={!preview.open} tabIndex={preview.open?0:-1} onPointerEnter={keep} onClick={()=>navigate(item)} style={{"--outline-preview-top":preview.top+"px"} as React.CSSProperties}><small>{t("第")} {preview.index+1} {t("轮")}</small><strong>{item.title}</strong><span>{item.answer||t("等待回复…")}</span></button>}
   </nav>;
-}
+});
 
 const sessionCommands = [
   { name:"goal", label:t("设置目标"), type:t("会话指令"), description:t("设置或查看当前会话的目标") },
@@ -425,7 +482,7 @@ function checkImageBudget(text:string, images:DraftImage[], incomingBytes=0) {
 type ComposerDraft = {text:string; images:DraftImage[]; files?:DraftFile[]};
 type DraftBuffer = {value:ComposerDraft; saved:string; version:number; cached?:DraftImage[]; writing?:Promise<void>; conflict?:boolean};
 const draftBuffers = new Map<string,DraftBuffer>();
-const draftKey = (draft:ComposerDraft) => JSON.stringify([draft.text,draft.files,draft.images.map(image=>image.id)]);
+const draftKey = (draft:ComposerDraft) => JSON.stringify([draft.text,draft.files??[],draft.images.map(image=>image.id)]);
 
 async function saveDraft(id:string, buffer:DraftBuffer):Promise<void> {
   if(buffer.writing) return buffer.writing;
@@ -441,10 +498,24 @@ async function saveDraft(id:string, buffer:DraftBuffer):Promise<void> {
   })();
   try {await buffer.writing;}
   catch(error){if((error as {status?:number}).status===409)buffer.conflict=true;throw error;}
-  finally {buffer.writing=undefined;if(useApp.getState().activeId!==id && buffer.saved===draftKey(buffer.value) && draftBuffers.get(id)===buffer)draftBuffers.delete(id);}
+  finally {buffer.writing=undefined;}
 }
 
-function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { questionTarget?: { id: string }; workspace?: Workspace; mode:Mode; onModeChange:(value:Mode)=>void; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
+// Keep the three most recently visited transcripts, including their expanded messages.
+function RecentTranscript({id,children}:{id:string;children:ReactNode}){
+  const host=useRef<HTMLDivElement>(null);
+  const recent=useRef<{id:string;node:HTMLDivElement;children:ReactNode}[]>([]);
+  const node=useMemo(()=>recent.current.find(entry=>entry.id===id)?.node??document.createElement("div"),[id]);
+  const switching=recent.current[0]?.id!==id;
+  // A menu or dialog portaled to document.body must close with its originating session.
+  const previous=switching && document.querySelector('[role="dialog"],[role="menu"],[role="listbox"]') ? [] : recent.current.filter(entry=>entry.id!==id).slice(0,2);
+  const entries=[{id,node,children},...previous];
+  useLayoutEffect(()=>{recent.current=entries;});
+  useLayoutEffect(()=>{host.current!.replaceChildren(node);},[node]);
+  return <div ref={host}>{entries.map(entry=>createPortal(entry.children,entry.node,entry.id))}</div>;
+}
+
+function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { questionTarget?: { id: string; focusAnswer?:boolean }; workspace?: Workspace; mode:Mode; onModeChange:(value:Mode)=>void; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
   const app = useApp(({traces,subagentSnapshot,...conversation})=>conversation); const snapshot = app.snapshot; const record = app.state?.sessions.find(s => s.id === app.activeId);
   const resources = snapshot?.resources, pluginOverrides = app.state?.preferences.pluginOverrides;
   const [draftPrompts,setDraftPrompts]=useState<{key:string;items:NonNullable<typeof resources>["prompts"]}>();
@@ -472,12 +543,14 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
       ...(resources?.commands ?? []).filter(command=>!builtins.some(builtin=>builtin.name===command.name)).map(command=>({...command,type:t("扩展指令")})),
     ];
   },[resources,modePlugins,pluginOverrides,prompts]);
-  const [draft, setDraft] = useState(""); const [images, setImages] = useState<DraftImage[]>([]); const [sending, setSending] = useState(false);
+  const [draft, setDraft] = useState(""); const [images, setImages] = useState<DraftImage[]>([]); const [editingQueues,setEditingQueues]=useState<string[]>([]);
+  const creating=useRef(new Map<string,Promise<SessionRecord>>()), sendTails=useRef(new Map<string,Promise<unknown>>());
+  const sending=editingQueues.includes(app.activeId),draftEdits=useRef(0);
   const currentImages=useRef(images);currentImages.current=images;
   const appendImages=(added:DraftImage[],text:string)=>{
     const next=[...currentImages.current,...added];
     checkImageBudget(text,next);
-    currentImages.current=next;setImages(next);
+    draftEdits.current++;currentImages.current=next;setImages(next);
   };
   const [draftRoleId, setDraftRoleId] = useState<string>();
   const [changingRole, setChangingRole] = useState(false);
@@ -500,55 +573,110 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   const [model, setModel] = useState("");const [thinking,setThinking]=useState<string>();const [changing,setChanging]=useState(false);
   const composerArea = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null); const follow = useRef(true),lastTop=useRef(0),returnFrame=useRef(0); const attach = useRef<HTMLInputElement>(null); const insertFiles=useRef<((files:File[])=>void)|null>(null); const draftRef = useRef(""); const pendingNew = useRef<string | undefined>(undefined);
+  const scope=record?.id||workspace?.id;
+  const lastComposerScope=useRef(scope);
+  const editorMount=useRef({scope,key:scope});
+  if(editorMount.current.scope!==scope){
+    const adopting=record && pendingNew.current===record.id && editorMount.current.scope===workspace?.id;
+    editorMount.current={scope,key:adopting||(!editorMount.current.scope&&!record)?editorMount.current.key:localId()};
+  }
+  const readingPositions=useRef(new Map<string,{top:number;messageId?:string;offset:number}>());
   const [atBottom,setAtBottom]=useState(true);
-  const pauseFollow=()=>{
+  const pauseFollow=useCallback(()=>{
     cancelAnimationFrame(returnFrame.current);returnFrame.current=0;follow.current=false;
     const el=scroll.current;if(el)setAtBottom(el.scrollHeight-el.scrollTop-el.clientHeight<100);
-  };
+  },[]);
+  const enteringMessage=useRef(""),outgoingRow=useRef<HTMLDivElement>(null);
   const interruptReturn=()=>{if(returnFrame.current)pauseFollow();};
   const backToLatest=()=>{
     const el=scroll.current;if(!el)return;
+    if(record)readingPositions.current.delete(record.id);
     follow.current=true;setAtBottom(true);
-    const start=el.scrollTop,started=performance.now();
+    cancelAnimationFrame(returnFrame.current);returnFrame.current=0;
+    const start=el.scrollTop,distance=el.scrollHeight-el.clientHeight-start;
+    const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if(reduced||distance>2*el.clientHeight){
+      el.scrollTop=el.scrollHeight;lastTop.current=el.scrollTop;
+      const last=el.querySelector(`.${css["message-column"]}`)?.lastElementChild;
+      const turn=last?.hasAttribute("data-message-id")?last:last?.previousElementSibling;
+      if(!reduced)turn?.animate([{backgroundColor:"var(--dsw-alias-interactive-bg-hover)"},{backgroundColor:"transparent"}],{duration:180,easing:"ease-out"});
+      return;
+    }
+    const started=performance.now(),duration=160+60*Math.min(1,distance/el.clientHeight);
     const move=(now:number)=>{
-      const progress=Math.max(0,Math.min(1,(now-started)/320)),bottom=el.scrollHeight-el.clientHeight;
+      const progress=Math.max(0,Math.min(1,(now-started)/duration)),bottom=el.scrollHeight-el.clientHeight;
       el.scrollTop=start+(bottom-start)*(1-(1-progress)**3);
       const reached=Math.abs(bottom-el.scrollTop)<=1;
       if(reached)el.scrollTop=bottom;
       lastTop.current=el.scrollTop;
       returnFrame.current=progress<1&&!reached?requestAnimationFrame(move):0;
     };
-    if(matchMedia("(prefers-reduced-motion: reduce)").matches){el.scrollTop=el.scrollHeight;lastTop.current=el.scrollTop;}
-    else returnFrame.current=requestAnimationFrame(move);
+    returnFrame.current=requestAnimationFrame(move);
   };
+  const hasTranscript=Boolean(snapshot?.messages.length||app.history?.length);
   useLayoutEffect(()=>{
-    follow.current=true;lastTop.current=0;setAtBottom(true);
-    return ()=>{cancelAnimationFrame(returnFrame.current);returnFrame.current=0;};
-  },[record?.id]);
-  useEffect(() => {
+    const el=scroll.current;
+    if(!el||app.page!=="workbench")return;
+    const position=record && readingPositions.current.get(record.id);
+    follow.current=!position;
+    const anchor=position?.messageId && el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(position.messageId)}"],[data-message-time="${CSS.escape(position.messageId)}"]`);
+    if(position&&hasTranscript)el.scrollTop=position.top;
+    const align=()=>{
+      if(returnFrame.current)return;
+      if(follow.current){
+        el.scrollTop=el.scrollHeight;lastTop.current=el.scrollTop;
+      }else if(anchor&&position&&record&&el.contains(anchor)&&readingPositions.current.get(record.id)===position){
+        el.scrollTop+=anchor.getBoundingClientRect().top-el.getBoundingClientRect().top-position.offset;
+        lastTop.current=el.scrollTop;
+      }
+      setAtBottom(follow.current||el.scrollHeight-el.scrollTop-el.clientHeight<100);
+    };
+    align();
+    // Offscreen turns replace their estimated heights during layout, before paint.
+    const observer=new ResizeObserver(align);
+    observer.observe(el);if(el.firstElementChild)observer.observe(el.firstElementChild);
+    return ()=>{observer.disconnect();cancelAnimationFrame(returnFrame.current);returnFrame.current=0;};
+  },[record?.id,app.page,hasTranscript,Boolean(snapshot)]);
+  useLayoutEffect(() => {
     setQueueDrag(undefined);
     const id = record?.id;
     setConflict(false);
-    if (!id) { setDraft(""); draftRef.current=""; setDraftFiles([]); setImages([]); setComposerReady(""); return; }
+    const display=(value:ComposerDraft)=>{setDraft(value.text);draftRef.current=value.text;setDraftFiles(value.files);setImages(value.images);currentImages.current=value.images;};
+    const empty:ComposerDraft={text:"",files:[],images:[]};
+    const previousScope=lastComposerScope.current;lastComposerScope.current=scope;
+    if (!id) {if(previousScope&&previousScope!==scope)display(empty);setComposerReady("");return;}
     const flush = () => {
       const buffer=draftBuffers.get(id);
       if(buffer && useApp.getState().state?.sessions.some(r=>r.id===id))void saveDraft(id,buffer).catch(app.fail);
-      if(buffer && !buffer.writing && buffer.saved===draftKey(buffer.value))draftBuffers.delete(id);
+      if(draftBuffers.size>8)for(const [key,entry] of draftBuffers){
+        if(key!==id&&!entry.conflict&&!entry.writing&&entry.saved===draftKey(entry.value))draftBuffers.delete(key);
+        if(draftBuffers.size<=8)break;
+      }
     };
     if (pendingNew.current===id) {
-      const empty={text:"",images:[],files:[]}; draftBuffers.set(id,{value:empty,saved:draftKey(empty),version:0}); setComposerReady(id); return flush;
+      pendingNew.current=undefined;draftBuffers.set(id,{value:empty,saved:draftKey(empty),version:0});setComposerReady(id);return flush;
     }
     const controller=new AbortController();
-    setComposerReady("");
+    const cached=draftBuffers.get(id);
+    const initial=cached?.value??{text:record.draft||"",files:record.draftFiles,images:record.draftImages||[]};
+    const buffer:DraftBuffer=cached??{value:initial,saved:draftKey(initial),version:record.draftVersion??0};
+    draftBuffers.delete(id);draftBuffers.set(id,buffer);
+    display(initial);setConflict(Boolean(cached?.conflict));setComposerReady(id);
+    const revision=draftEdits.current;
     void api<ComposerDraft & {version:number}>(`/sessions/${id}/composer`,undefined,"GET",controller.signal).then(remote=>{
       if(controller.signal.aborted)return;
-      const local=draftBuffers.get(id);
-      const buffer=local && (local.writing || local.saved!==draftKey(local.value)) ? local : {value:remote,saved:draftKey(remote),version:remote.version??0};
-      draftBuffers.set(id,buffer);
-      const value=buffer.value; setDraft(value.text);draftRef.current=value.text;setDraftFiles(value.files);setImages(value.images);setConflict(Boolean(buffer.conflict));setComposerReady(id);
+      if(draftBuffers.get(id)!==buffer)return;
+      if(remote.version>=buffer.version&&revision===draftEdits.current&&!buffer.writing&&buffer.saved===draftKey(buffer.value)&&!buffer.conflict){
+        buffer.value=remote;buffer.saved=draftKey(remote);buffer.version=remote.version;display(remote);
+      }else{
+        // Hydrate only attachments that still belong to the edited draft.
+        const hydrated=currentImages.current.map(image=>image.data?image:remote.images.find(item=>item.id===image.id)??image);
+        currentImages.current=hydrated;setImages(hydrated);
+        if(remote.version>buffer.version&&!buffer.writing){buffer.conflict=true;setConflict(true);}
+      }
     }).catch(error=>{if(!controller.signal.aborted)app.fail(error);});
     return ()=>{controller.abort();flush();};
-  },[record?.id]);
+  },[record?.id,workspace?.id]);
   const configuration=app.configuration?.sessionId===record?.id?app.configuration:undefined;
   useEffect(() => { if (record&&!changing) { setModel(configuration?.model||snapshot?.model||record.model||"");setThinking(configuration?.thinking||snapshot?.thinking||record.thinking); } }, [record?.id, record?.mode, snapshot?.model, snapshot?.thinking, record?.model, record?.thinking, configuration, changing]);
   useEffect(()=>{if(!record){setModel("");setThinking(undefined);}},[record?.id,workspace?.id]);
@@ -574,15 +702,6 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
       setConflict(false);
     }catch(error){app.fail(error);}
   };
-  useEffect(()=>{
-    const el=scroll.current,content=el?.firstElementChild;if(!el||!content)return;
-    const observer=new ResizeObserver(()=>{
-      if(returnFrame.current)return;
-      if(follow.current){el.scrollTop=el.scrollHeight;lastTop.current=el.scrollTop;}
-      setAtBottom(follow.current||el.scrollHeight-el.scrollTop-el.clientHeight<100);
-    });
-    observer.observe(el);observer.observe(content);return()=>observer.disconnect();
-  },[record?.id,app.loading,Boolean(snapshot?.messages.length||app.history?.length)]);
   const childRecords = record ? app.state?.sessions.filter(s => s.parentId === record.id && s.status === "running") || [] : [];
   const questions = record ? app.requests.filter(request => questionSessions(request, app.state?.sessions).some(r => r.id === record.id)) : [];
   const question = questions.find(request => request.id === questionTarget?.id) ?? questions[0];
@@ -605,7 +724,7 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
     });
   }, [app.browserCapture, app.activeId, app.page, workspace?.id, composerReady, sending]);
   const history = !record && workspace ? (app.state?.sessions || []).filter(s=>s.workspaceId===workspace.id&&!s.parentId&&!s.archived).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)) : [];
-  const setText = (text: string, files:DraftFile[] = []) => { setDraft(text); draftRef.current = text; setDraftFiles(files); };
+  const setText = (text: string, files:DraftFile[] = []) => { if(text!==draftRef.current)draftEdits.current++;setDraft(text); draftRef.current = text; setDraftFiles(files); };
   const addFiles = async (files: File[]):Promise<string[]> => {
     const staged=files.map(file=>({
       file, image:["image/png","image/jpeg","image/webp","image/gif"].includes(file.type)
@@ -632,30 +751,81 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
     catch(error){app.fail(error);}
     return paths;
   };
-  const modelUnavailable = Boolean(workspace && !snapshot?.model && (app.modelsError || !app.catalog?.models.length || app.loading || app.modelsLoading));
+  const modelUnavailable = Boolean(workspace && !snapshot?.model && !record?.model && (app.modelsError || !app.catalog?.models.length || app.loading || app.modelsLoading));
   const unauthenticatedModels = useMemo(()=>{
     if (!app.catalog) return [];
     const {providers, allModels, selection} = app.catalog;
     const providersWithoutAuth = new Set(providers.filter(p=>!p.configured).map(p=>p.id));
     return (allModels || []).filter(m=>providersWithoutAuth.has(m.provider) && selection?.[m.provider]?.includes(m.id));
   },[app.catalog]);
-  const send = async () => {
-    if (!workspace) { onAddWorkspace(); return; } if (modelUnavailable || conflict || record && composerReady!==record.id) return; if (!draft.trim() && !images.length || sending || changingRole) return;
-    if (images.some(i => i.missing || !i.data)) { app.fail(t("图片附件已丢失，请移除缺失图片后再发送。草稿文本已保留。")); return; }
-    const text = draft; const attachments = images; let targetId = record?.id; setSending(true);
+  const send = async (retry?:LocalSubmission) => {
+    if (!workspace) { onAddWorkspace(); return; } if (modelUnavailable || conflict || record && composerReady!==record.id) return; if (sending || changingRole) return;
+    const {text,images:attachments,files}=retry?.draft??{text:draftRef.current,images:currentImages.current,files:draftFiles};
+    if(!text.trim()&&!attachments.length || attachments.some(i=>!i.data&&i.cacheKey&&!i.missing))return;
+    if (attachments.some(i => i.missing || !i.data)) { app.fail(t("图片附件已丢失，请移除缺失图片后再发送。草稿文本已保留。")); return; }
+    const clientId = localId();
+    const message: ChatMessage = {role:"user", timestamp:Date.now(), content:[{type:"text", text}, ...attachments]};
+    let targetId = app.activeId;
+    const stillHere = () => useApp.getState().activeId === targetId && useApp.getState().workspaceId === workspace.id;
+    const waiting=targetId?sendTails.current.has(targetId):creating.current.has(workspace.id);
+    const outgoing:LocalSubmission={id:clientId,waiting,workspaceId:workspace.id,sessionId:targetId,message,draft:{text,images:attachments,files}};
+    const restored=app.submissions.find(s=>s.sessionId===targetId && s.workspaceId===workspace.id && s.restoredRevision===draftEdits.current && draftKey(s.draft)===draftKey({text:draft,images,files:draftFiles}));
+    if(record)readingPositions.current.delete(record.id);
+    cancelAnimationFrame(returnFrame.current);returnFrame.current=0;follow.current=true;
+    enteringMessage.current=clientId;
+    useApp.setState(s=>({submissions:[...s.submissions.filter(item=>item.id!==(retry||restored)?.id),outgoing]}));
+
+    if(!retry || retry===restored){setText("");currentImages.current=[];setImages([]);}
+    const revision=draftEdits.current;
+    composerArea.current?.querySelector<HTMLElement>('[role="textbox"]')?.focus({preventScroll:true});
+    const original=targetId && draftBuffers.get(targetId);
+    if(original&&!retry)original.value={text,images:attachments,files};
+    const saved=original ? saveDraft(targetId,original).then(()=>undefined,error=>error as Error) : undefined;
     try {
       if(attachments.length)checkImageBudget(text,attachments);
-      let id = record?.id;
-      if (!id) { const created = await api<SessionRecord>("/sessions", { workspaceId: workspace.id, mode, model:selectedModelId, thinking:thinkingLevel, roleId:role?.id }); id = created.id; targetId = id; pendingNew.current = id; await app.select(id); setDraftRoleId(undefined); }
-      const buffer=draftBuffers.get(id);
-      if(buffer){buffer.value={text,images:attachments,files:draftFiles};await saveDraft(id,buffer);if(buffer.conflict){setConflict(true);return;}}
-      await api(`/sessions/${id}/prompt`, { text, preserveDraft:true, images: attachments.map(({ type, data, mimeType }) => ({ type, data, mimeType })), behavior: "followUp" });
-      if (useApp.getState().activeId === targetId) { if (draftRef.current === text) setText(""); setImages([]); }
-    } catch (error) { if(targetId && draftBuffers.get(targetId)?.conflict)setConflict(true);app.fail(error); } finally { pendingNew.current = undefined; setSending(false); }
+      if (!targetId) {
+        let creation=creating.current.get(workspace.id);
+        if(!creation){
+          creation=api<SessionRecord>("/sessions",{workspaceId:workspace.id,mode,model:selectedModelId,thinking:thinkingLevel,roleId:role?.id})
+            .then(created=>{
+              if(stillHere()){pendingNew.current=created.id;void app.select(created.id);setDraftRoleId(undefined);}
+              return created;
+            }).finally(()=>creating.current.delete(workspace.id));
+          creating.current.set(workspace.id,creation);
+        }
+        targetId=(await creation).id;
+        useApp.setState(s=>({submissions:s.submissions.map(item=>item.id===clientId?{...item,sessionId:targetId}:item)}));
+      }
+      const previous=sendTails.current.get(targetId);
+      const delivery=(async()=>{
+        await previous?.catch(()=>{});
+        const error=await saved;if(error)throw error;
+        if(waiting)useApp.setState(s=>({submissions:s.submissions.map(item=>item.id===clientId?{...item,waiting:false}:item)}));
+        if(draftBuffers.get(targetId)?.conflict)throw Error(t("其他窗口已更改草稿，本窗口的编辑已保留。"));
+        return api<{message?:ChatMessage;queuedItem?:PendingPrompt}>(`/sessions/${targetId}/prompt`,{clientId,text,files,preserveDraft:true,images:attachments.map(({type,data,mimeType})=>({type,data,mimeType})),behavior:"followUp"});
+      })();
+      sendTails.current.set(targetId,delivery);
+      const receipt=await delivery.finally(()=>{if(sendTails.current.get(targetId)===delivery)sendTails.current.delete(targetId);});
+      const current=useApp.getState();
+      if (current.submissions.some(s=>s.id===clientId)) {
+        if (receipt.message && stillHere()) current.receive({type:"event",sessionId:targetId,data:{type:"message_start",clientId,message:receipt.message}});
+        else if (receipt.queuedItem && current.state) {
+          const item=receipt.queuedItem;
+          current.receive({type:"state",data:{...current.state,sessions:current.state.sessions.map(r=>r.id===targetId?{...r,pending:[...(r.pending||[]).filter(p=>p.id!==item.id),item]}:r)}});
+        } else useApp.setState(s=>({submissions:s.submissions.filter(item=>item.id!==clientId)}));
+      }
+    } catch (error) {
+      if(useApp.getState().submissions.some(s=>s.id===clientId)){
+        const restore=(!retry || retry===restored) && stillHere() && revision===draftEdits.current && !draftRef.current && !currentImages.current.length;
+        if(restore){setText(text,files);setImages(attachments);}
+        useApp.setState(s=>({submissions:s.submissions.map(item=>item.id===clientId?{...item,failed:true,error:error instanceof Error?error.message:String(error),restoredRevision:restore?draftEdits.current:undefined}:item)}));
+        if(stillHere() && draftBuffers.get(targetId)?.conflict)setConflict(true);
+      }
+    }
   };
   const queueAction = async (id: string, operation: "edit" | "send" | "delete" | "move", targetId?: string) => {
     if (!record || sending || changingRole || composerReady !== record.id) return;
-    const sessionId = record.id; setSending(true);
+    const sessionId = record.id; setEditingQueues(ids=>[...ids,sessionId]);
     try {
       const buffer=draftBuffers.get(sessionId);
       if(operation==="edit" && buffer){await saveDraft(sessionId,buffer);if(buffer.conflict){setConflict(true);return;}}
@@ -667,8 +837,8 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
       }
     } catch (error) {
       const buffer=draftBuffers.get(sessionId);
-      if(buffer && (error as {status?:number}).status===409){buffer.conflict=true;setConflict(true);}else app.fail(error);
-    } finally { setSending(false); }
+      if(buffer && (error as {status?:number}).status===409){buffer.conflict=true;if(useApp.getState().activeId===sessionId)setConflict(true);}else app.fail(error);
+    } finally { setEditingQueues(ids=>ids.filter(id=>id!==sessionId)); }
   };
   const change = async (data:{model?:string;thinking?:string}) => {
     if(!record||changing)return;const before={model:selectedModelId,thinking:thinkingLevel};setChanging(true);
@@ -687,7 +857,18 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   const thinkingLevel=thinking&&thinkingLevels.includes(thinking)?thinking:(!changing&&configuration?.model===selectedModelId?configuration.thinking:undefined)||(!changing&&sessionModelMatches?snapshot!.thinking:undefined)||selectedModel?.thinking||record?.thinking||"off";
   const tasks = Math.max(record?.userTurns || 0, snapshot?.stats.userMessages || 0);
   const messages = useMemo(()=>mergeRepeatedErrors(snapshot?.messages||app.history||[]).filter(m=>m.role!=="system"),[snapshot?.messages,app.history]);
-  const loadingHistory=app.loading&&!app.history&&!snapshot;
+  const incomingDraft=record && composerReady!==record.id && pendingNew.current!==record.id ? draftBuffers.get(record.id)?.value??{text:record.draft||"",files:record.draftFiles} : undefined;
+  const localMessages=app.submissions.filter(s=>s.workspaceId===workspace?.id && (s.sessionId===app.activeId || !app.activeId && s.sessionId===pendingNew.current));
+  const outgoing=localMessages.at(-1);
+  useLayoutEffect(()=>{
+    const el=scroll.current;
+    if(!el||enteringMessage.current!==outgoing?.id)return;
+    enteringMessage.current="";
+    if(follow.current)el.scrollTop=el.scrollHeight;
+    if(!matchMedia("(prefers-reduced-motion: reduce)").matches)
+      outgoingRow.current?.firstElementChild?.animate([{transform:"translateY(3px)"},{transform:"none"}],{duration:120,easing:"ease-out"});
+  },[outgoing?.id]);
+  const loadingHistory=app.loading&&!app.history&&!snapshot&&!outgoing;
   const lastUserId=messages.findLast(m=>m.role==="user")?.entryId;
   const {rounds,calls,results}=useMemo(()=>{
   const rounds:DisplayMessage[][]=[];
@@ -696,19 +877,7 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   const results=new Map(messages.filter(m=>m.role==="toolResult"&&m.toolCallId).map(m=>[m.toolCallId!,m]));
   return {rounds,calls,results};
   },[messages]);
-  return <section id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench" className={classes("conversation")} hidden={app.page!=="workbench"}>
-    <div className={css["message-stage"]}>
-    {!loadingHistory&&<ConversationOutline key={record?.id} messages={messages} scroll={scroll} onNavigate={pauseFollow}/>}
-    <div className={classes("messages")} ref={scroll} data-at-bottom={atBottom||undefined} onWheel={interruptReturn} onPointerDown={interruptReturn} onKeyDown={interruptReturn} onScroll={e=>{
-      const el=e.currentTarget,gap=el.scrollHeight-el.scrollTop-el.clientHeight;
-      if(!returnFrame.current){
-        if(gap<=1)follow.current=true;
-        else if(el.scrollTop<lastTop.current)follow.current=false;
-        setAtBottom(follow.current||gap<100);
-      }
-      lastTop.current=el.scrollTop;
-    }}>
-      {loadingHistory ? <Empty icon={LoaderCircle} title={t("正在加载会话…")} /> : !messages.length ? <div className={classes("welcome")}><h1>{t("从想法，到实现")}</h1>{!record&&workspace&&<section className={css["workspace-history"]} aria-label={t("{0} 的历史会话", workspace.name)}><header><h2>{t("历史会话")}</h2><span>{history.length} {t("个")}</span></header>{history.length?<><div className={css["workspace-history-list"]} role="radiogroup" aria-label={t("选择历史会话")}>{history.slice(0,historyLimit).map(session=><label key={session.id} title={session.title}><input type="radio" name="workspace-history" aria-label={t("打开会话：{0}", session.title)} checked={app.activeId===session.id} onChange={()=>void app.select(session.id)}/><span>{session.title}</span><small>{relativeTime(session.updatedAt)}</small></label>)}</div>{history.length>historyLimit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多历史会话", workspace.name)} onClick={()=>onHistoryLimitChange(historyLimit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {history.length-historyLimit} {t("条）")}</Button>}{historyLimit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的历史会话", workspace.name)} onClick={()=>onHistoryLimitChange(10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>:<p>{t("这个工作区还没有历史会话。")}</p>}</section>}</div> : <div className={classes("message-column")}>{rounds.map((round,index)=>{
+  const turns=useMemo(()=>rounds.map((round,index)=>{
         if(round[0].role==="compactionSummary")return <Message key={round[0].entryId||round[0].timestamp} message={round[0]} calls={calls} results={results}/>;
         const last=round.findLast(m=>m.role==="assistant"),finished=index<rounds.length-1||!busy;
         const output=round.filter(m=>m.role!=="user").map(message=>{
@@ -723,17 +892,48 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
         const elapsed=index===rounds.length-1&&snapshot?.metrics.durationMs!==undefined&&end!==undefined&&Date.parse(snapshot.metrics.endedAt||"")>=end?snapshot.metrics.durationMs:start!==undefined&&end!==undefined&&end>=start?end-start:undefined;
         const duration=elapsed===undefined?"":elapsed<60000?t("{0} 秒", Math.max(1,Math.round(elapsed/1000))):t("{0} 分 {1} 秒", Math.floor(elapsed/60000), Math.floor(elapsed%60000/1000));
         const label=`${status}${finished&&duration?t("，用时 {0}", duration):""}`;
-        const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
-        return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>
+        const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} sessionId={record?.id} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
+        return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-time={round[0].timestamp} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>
           {round[0].role==="user"&&render(round[0],0)}
           {output.length>0&&<TurnOutput label={label} finished={finished} hasActivity={output.some(item=>item.activity)}>
             {output.map(({message,reply},i)=>render(message,i,!reply,finished&&reply?round:undefined))}
           </TurnOutput>}
         </div>;
-      })}{busy && (snapshot?.execution?.retry || !rounds.at(-1)?.some(m=>m.role==="assistant" && (m.errorMessage || m.content?.length))) && <RunningIndicator retry={snapshot?.execution?.retry}/>}</div>}
-    </div>{messages.length>0&&<Button className={css["jump-latest"]} data-visible={!atBottom||undefined} disabled={atBottom} variant="outline" size="sm" onClick={backToLatest}><ChevronDown size={14}/>{t("回到最新")}</Button>}</div>
+      }),[rounds,messages,busy,record?.id,record?.status,record?.outcome,snapshot?.metrics,snapshot?.execution,lastUserId,calls,results]);
+  return <section id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench" className={classes("conversation")} hidden={app.page!=="workbench"}>
+    <div className={css["message-stage"]}>
+    {!loadingHistory&&<ConversationOutline key={record?.id} messages={messages} scroll={scroll} onNavigate={pauseFollow}/>}
+    <div className={classes("messages")} data-transcript={messages.length>0||undefined} ref={scroll} data-at-bottom={atBottom||undefined} onWheelCapture={e=>{if(!e.ctrlKey&&(returnFrame.current||follow.current&&e.deltaY<0))pauseFollow();}} onPointerDown={interruptReturn} onTouchMove={interruptReturn} onKeyDown={interruptReturn} onScroll={e=>{
+      const el=e.currentTarget;
+      if(!el.clientHeight||!el.hasAttribute("data-transcript")||el.scrollTop===lastTop.current)return;
+      const gap=el.scrollHeight-el.scrollTop-el.clientHeight;
+      if(!returnFrame.current){
+        if(gap<=1)follow.current=true;
+        else if(el.scrollTop<lastTop.current)follow.current=false;
+        setAtBottom(follow.current||gap<100);
+      }
+      if(record){
+        if(follow.current)readingPositions.current.delete(record.id);
+        else {
+          const turns=el.querySelector(`.${css["message-column"]}`)!.children,top=el.getBoundingClientRect().top;
+          // Find the first visible turn without walking the entire transcript on scroll.
+          let lo=0,hi=turns.length;
+          while(lo<hi){
+            const mid=(lo+hi)>>>1;
+            if(turns[mid].getBoundingClientRect().bottom<=top)lo=mid+1;else hi=mid;
+          }
+          const anchor=turns[lo] as HTMLElement|undefined;
+          readingPositions.current.set(record.id,{top:el.scrollTop,messageId:anchor?.dataset.messageId,offset:anchor?anchor.getBoundingClientRect().top-top:0});
+        }
+      }
+      lastTop.current=el.scrollTop;
+    }}>
+      <RecentTranscript id={app.activeId}>{loadingHistory ? <Empty icon={LoaderCircle} title={t("正在加载会话…")} /> : !messages.length && !outgoing ? <div className={classes("welcome")}><h1>{t("从想法，到实现")}</h1>{!record&&workspace&&<section className={css["workspace-history"]} aria-label={t("{0} 的历史会话", workspace.name)}><header><h2>{t("历史会话")}</h2><span>{history.length} {t("个")}</span></header>{history.length?<><div className={css["workspace-history-list"]} role="radiogroup" aria-label={t("选择历史会话")}>{history.slice(0,historyLimit).map(session=><label key={session.id} title={session.title}><input type="radio" name="workspace-history" aria-label={t("打开会话：{0}", session.title)} checked={app.activeId===session.id} onChange={()=>void app.select(session.id)}/><span>{session.title}</span><small>{relativeTime(session.updatedAt)}</small></label>)}</div>{history.length>historyLimit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多历史会话", workspace.name)} onClick={()=>onHistoryLimitChange(historyLimit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {history.length-historyLimit} {t("条）")}</Button>}{historyLimit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的历史会话", workspace.name)} onClick={()=>onHistoryLimitChange(10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>:<p>{t("这个工作区还没有历史会话。")}</p>}</section>}</div> : <div className={classes("message-column")}>{turns}{busy && (snapshot?.execution?.retry || !rounds.at(-1)?.some(m=>m.role==="assistant" && (m.errorMessage || m.content?.length))) && <RunningIndicator retry={snapshot?.execution?.retry}/>}
+        {localMessages.map(item=><div key={item.id} ref={item===outgoing?outgoingRow:undefined} className={css["conversation-turn"]} data-message-role="user" data-message-id={item.id}><Message message={item.message} readOnly calls={calls} results={results}/><small title={item.error} className={item.failed?css["inline-error"]:css.muted} role="status">{item.failed?t("发送失败"):item.waiting?t("等待发送"):t("发送中…")}</small>{item.failed&&<Button size="sm" variant="ghost" disabled={sending||conflict} onClick={()=>void send(item)}>{t("重试")}</Button>}</div>)}
+      </div>}</RecentTranscript>
+    </div>{(messages.length>0||outgoing)&&<Button className={css["jump-latest"]} data-visible={!atBottom||undefined} disabled={atBottom} variant="outline" size="sm" onClick={backToLatest}><ChevronDown size={14}/>{t("回到最新")}</Button>}</div>
     {childRecords.length > 0 && <div className={classes("child-strip")}><GitFork size={14} /><span>{t("子任务")}</span>{childRecords.map(child => <SubagentEntry key={child.id} child={child} compact/>)}</div>}
-    <div ref={composerArea} className={classes("composer-area")}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label={t("任务项目、运行模式与角色")}><Menu label={t("选择工作区")} buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||t("选择工作区")}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>{t("切换项目以新建任务")}</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>{t("添加工作区")}</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)openWorkspace(w.id);}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label={t("选择角色")} buttonProps={{disabled:busy||sending||changingRole,title:busy?t("等待当前运行结束后切换角色"):role?.name}} trigger={<><span>{role ? t("角色：{0}", role.id==="default"?defaultRoleName:role.name) : defaultRoleName}</span><ChevronDown size={12}/></>}>
+    <div ref={composerArea} className={classes("composer-area")} onCompositionStartCapture={()=>{draftEdits.current++;}}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label={t("任务项目、运行模式与角色")}><Menu label={t("选择工作区")} buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||t("选择工作区")}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>{t("切换项目以新建任务")}</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>{t("添加工作区")}</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)openWorkspace(w.id);}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label={t("选择角色")} buttonProps={{disabled:busy||sending||changingRole,title:busy?t("等待当前运行结束后切换角色"):role?.name}} trigger={<><span>{role ? t("角色：{0}", role.id==="default"?defaultRoleName:role.name) : defaultRoleName}</span><ChevronDown size={12}/></>}>
       <MenuItem selected={!role} onClick={()=>void changeRole()}>{defaultRoleName}</MenuItem>
       {roles.map(item=><MenuItem key={item.id} title={item.name} selected={role?.id===item.id} onClick={()=>void changeRole(item.id)}><span className={css["workspace-option-name"]}>{item.name}</span></MenuItem>)}
     </Menu></div>
@@ -749,10 +949,10 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
         onDragOver={e=>{if(!queueDrag||sending)return;e.preventDefault();e.dataTransfer.dropEffect="move";if(queueDrag.targetId!==item.id)setQueueDrag({...queueDrag,targetId:item.id});}}
         onDrop={e=>{if(!queueDrag)return;e.preventDefault();const id=queueDrag.id;setQueueDrag(undefined);if(id!==item.id)void queueAction(id,"move",item.id);}}>
         <Menu label={t("调整第 {0} 条待发送消息顺序", index+1)} className={css["queue-sort-handle"]} trigger={<GripVertical size={14}/>} buttonProps={{title:t("拖动排序，或点击上移 / 下移"),draggable:!sending,disabled:sending||record!.pending!.length<2,onDragStart:e=>{e.dataTransfer.setData("application/x-pi-desk-queue",item.id);e.dataTransfer.effectAllowed="move";setQueueDrag({id:item.id,targetId:item.id});},onDragEnd:()=>setQueueDrag(undefined)}}><MenuItem disabled={sending||index===0} onClick={()=>void queueAction(item.id,"move",record!.pending![index-1].id)}>{t("上移")}</MenuItem><MenuItem disabled={sending||index===record!.pending!.length-1} onClick={()=>void queueAction(item.id,"move",record!.pending![index+1].id)}>{t("下移")}</MenuItem></Menu><span className={css["queue-text"]} title={item.text}><small>{index+1}.</small><span>{item.text||t("图片任务")}</span>{item.images.length>0&&<small>{item.images.length} {t("张图片")}</small>}{item.paused&&<small>{t("已暂停")}</small>}</span><div className={css["queue-actions"]}><IconButton icon={Edit} label={t("重新编辑第 {0} 条待发送消息", index+1)} disabled={sending||composerReady!==record!.id} onClick={()=>void queueAction(item.id,"edit")}/><IconButton icon={ArrowUp} label={t("立即发送第 {0} 条待发送消息", index+1)} title={t("立即发送，在当前工具调用结束后处理")} disabled={sending} onClick={()=>void queueAction(item.id,"send")}/><IconButton icon={Trash2} label={t("删除第 {0} 条待发送消息", index+1)} disabled={sending} onClick={()=>void queueAction(item.id,"delete")}/></div></div>)}</div></section>}<div className={classes("composer")} onDragOver={e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={e => { if (e.dataTransfer.files.length) { e.preventDefault(); insertFiles.current?.(Array.from(e.dataTransfer.files)); } }}>
-      {images.length > 0 && <div className={classes("attachment-list")}>{images.map((image,i) => <div key={image.id}>{image.missing ? <span className={classes("inline-error")}>{t("图片丢失：")}{image.name}</span> : <ImagePreview src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} />}<IconButton icon={X} label={t("移除 {0}", image.name)} onClick={() => setImages(images.filter((_,j) => i !== j))} /></div>)}</div>}
+      {images.length > 0 && <div className={classes("attachment-list")}>{images.map((image,i) => <div key={image.id}>{image.missing ? <span className={classes("inline-error")}>{t("图片丢失：")}{image.name}</span> : image.data ? <ImagePreview src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} /> : <span role="status">{image.name} · {t("加载中")}</span>}<IconButton icon={X} label={t("移除 {0}", image.name)} onClick={() => setImages(images.filter((_,j) => i !== j))} /></div>)}</div>}
       {conflict&&<div className={css["draft-conflict"]} role="alert"><span>{t("其他窗口已更改草稿，本窗口的编辑已保留。")}</span><div><Button size="sm" onClick={()=>void resolveDraft(true)}>{t("保存此窗口草稿")}</Button><Button size="sm" variant="outline" onClick={()=>void resolveDraft(false)}>{t("使用最新草稿")}</Button></div></div>}
-      <Editor key={record?.id||workspace?.id} workspaceId={workspace?.id} fileRequest={fileRequest} insertFiles={insertFiles} value={draft} files={draftFiles} disabled={sending||Boolean(record&&composerReady!==record.id)} commands={commands} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?t("补充说明或创建下一条任务，@ 引用文件…"):t("发消息或创建任务，@ 引用文件，/ 调用指令")}/>
-      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label={t("添加文件或调用指令")} trigger={<Plus size={18}/>}><MenuItem disabled={sending} onClick={()=>attach.current?.click()}><Paperclip size={16}/>{t("添加文件或图片")}</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>{t("引用项目文件")}</MenuItem><MenuSeparator/><MenuLabel>{t("调用指令")}</MenuLabel>{(prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{commands.some(command=>command.name==="goal")&&<MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>{t("设置目标 /goal")}</MenuItem>}{commands.some(command=>command.name==="todo")&&<MenuItem onClick={()=>setText("/todo")}><List size={16}/>{t("待办 /todo")}</MenuItem>}</Menu></div><div className={classes("composer-options")}><Menu label={t("选择模型")} buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||t("选择模型")}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">{t("保存中")}</small>}<ChevronDown size={12}/></>}><Menu label={t("模型")} buttonProps={{disabled:changing||sending}} trigger={<><span>{t("模型")}</span><span className={css["model-menu-value"]}>{selectedModel?.name||t("未选择")}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{unauthenticatedModels.map(m=><MenuItem key={`${m.provider}/${m.id}`} disabled>{m.name}<small>{m.provider} {t("· 未认证")}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>{app.modelsLoading?t("正在加载模型…"):app.modelsError?t("模型加载失败"):t("尚无可用模型")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>{t("模型设置")}</MenuItem></Menu><Menu label={t("推理等级")} buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length,"aria-busy":thinkingLoading||changing}} trigger={<><span>{t("推理等级")}</span><span className={css["model-menu-value"]}>{thinkingLoading?t("加载中"):thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?t("加载失败"):t("不可用")}</span>{changing&&<small role="status">{t("保存中")}</small>}<ChevronRight size={14}/></>}>{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==thinkingLevel){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden multiple onChange={e=>{insertFiles.current?.(Array.from(e.target.files||[]));e.target.value="";}}/>{(busy||childRecords.length>0)&&<button className={classes("send-button stop-button")} aria-label={t("停止运行及所有子任务")} onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?t("加入发送队列"):t("发送任务")} disabled={sending||changingRole||conflict||modelUnavailable||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
+      <Editor key={editorMount.current.key} workspaceId={workspace?.id} fileRequest={fileRequest} insertFiles={insertFiles} value={incomingDraft?incomingDraft.text:draft} files={incomingDraft?incomingDraft.files:draftFiles} disabled={sending||Boolean(record&&composerReady!==record.id&&pendingNew.current!==record.id)} commands={commands} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?t("补充说明或创建下一条任务，@ 引用文件…"):t("发消息或创建任务，@ 引用文件，/ 调用指令")}/>
+      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label={t("添加文件或调用指令")} trigger={<Plus size={18}/>}><MenuItem disabled={sending} onClick={()=>attach.current?.click()}><Paperclip size={16}/>{t("添加文件或图片")}</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>{t("引用项目文件")}</MenuItem><MenuSeparator/><MenuLabel>{t("调用指令")}</MenuLabel>{(prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{commands.some(command=>command.name==="goal")&&<MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>{t("设置目标 /goal")}</MenuItem>}{commands.some(command=>command.name==="todo")&&<MenuItem onClick={()=>setText("/todo")}><List size={16}/>{t("待办 /todo")}</MenuItem>}</Menu></div><div className={classes("composer-options")}><Menu label={t("选择模型")} buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||t("选择模型")}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">{t("保存中")}</small>}<ChevronDown size={12}/></>}><Menu label={t("模型")} buttonProps={{disabled:changing||sending}} trigger={<><span>{t("模型")}</span><span className={css["model-menu-value"]}>{selectedModel?.name||t("未选择")}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{unauthenticatedModels.map(m=><MenuItem key={`${m.provider}/${m.id}`} disabled>{m.name}<small>{m.provider} {t("· 未认证")}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>{app.modelsLoading?t("正在加载模型…"):app.modelsError?t("模型加载失败"):t("尚无可用模型")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>{t("模型设置")}</MenuItem></Menu><Menu label={t("推理等级")} buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length,"aria-busy":thinkingLoading||changing}} trigger={<><span>{t("推理等级")}</span><span className={css["model-menu-value"]}>{thinkingLoading?t("加载中"):thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?t("加载失败"):t("不可用")}</span>{changing&&<small role="status">{t("保存中")}</small>}<ChevronRight size={14}/></>}>{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==thinkingLevel){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden multiple onChange={e=>{insertFiles.current?.(Array.from(e.target.files||[]));e.target.value="";}}/>{(busy||childRecords.length>0)&&<button className={classes("send-button stop-button")} aria-label={t("停止运行及所有子任务")} onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?t("加入发送队列"):t("发送任务")} disabled={sending||changingRole||conflict||modelUnavailable||images.some(i=>!i.data&&i.cacheKey&&!i.missing)||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
     </div>
       {record && (snapshot||app.loading) && <Stats key={record.id} snapshot={snapshot} tasks={tasks} />}
     </div>
@@ -832,7 +1032,8 @@ function TurnOutput({label,finished,hasActivity,children}:{label:string;finished
   return <>{hasActivity?<button type="button" className={css["turn-status"]} aria-expanded={expanded} aria-controls={id} aria-label={t("{0}，展开或收起执行过程",label)} onClick={()=>setExpanded(!expanded)}>{label}<ChevronDown size={12}/></button>:<div className={css["turn-status"]}>{label}</div>}
     <div id={id} className={css["turn-output"]} data-collapsed={!expanded||undefined}>{children}</div></>;
 }
-function Message({message,execution,footer,busy,calls,results,sessionId,readOnly,canResend,activityOnly}:{message:DisplayMessage;execution?:ExecutionState;footer?:ChatMessage[];busy?:boolean;calls:Map<string,Content>;results:Map<string,ChatMessage>;sessionId?:string;readOnly?:boolean;canResend?:boolean;activityOnly?:boolean}) {
+const messageTime=new Intl.DateTimeFormat(document.documentElement.lang,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+const Message=memo(function Message({message,execution,footer,busy,calls,results,sessionId,readOnly,canResend,activityOnly}:{message:DisplayMessage;execution?:ExecutionState;footer?:ChatMessage[];busy?:boolean;calls:Map<string,Content>;results:Map<string,ChatMessage>;sessionId?:string;readOnly?:boolean;canResend?:boolean;activityOnly?:boolean}) {
   const [copied,setCopied]=useState(false);const [action,setAction]=useState<"edit"|"delete"|"exclude">();const [text,setText]=useState("");const [pending,setPending]=useState(false);const [error,setError]=useState("");
   const parts:Content[]=typeof message.content==="string"?[{type:"text",text:message.content}]:message.content||[];
   const streaming=execution?.streaming?.timestamp===message.timestamp?execution?.streaming:undefined;
@@ -841,12 +1042,23 @@ function Message({message,execution,footer,busy,calls,results,sessionId,readOnly
   const mutate=async(resend=false)=>{const app=useApp.getState();if(!action||!message.entryId||pending)return;setPending(true);setError("");try{await api(`/sessions/${app.activeId}/message`,{operation:resend?"resend":action,entryId:message.entryId,text:action==="edit"?text:undefined});setAction(undefined);await app.refresh();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   if(message.role==="compactionSummary")return <details className={css["compaction-divider"]} data-message-role={message.role} data-message-id={message.entryId}><summary aria-label={t("上下文已压缩，展开或收起压缩摘要")}><span className={css["compaction-label"]}><ChevronRight size={14}/><strong>{t("上下文已压缩")}</strong>{message.tokensBefore!==undefined&&<span>{t("· 压缩前")} {message.tokensBefore.toLocaleString(document.documentElement.lang)}</span>}{message.estimatedTokensAfter!==undefined&&<span>{t("· 压缩后约")} {message.estimatedTokensAfter.toLocaleString(document.documentElement.lang)}</span>}{message.timestamp!==undefined&&<time dateTime={new Date(message.timestamp).toISOString()}>· {new Date(message.timestamp).toLocaleString(document.documentElement.lang,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})}</time>}</span></summary><div className={css["compaction-summary"]}><Markdown text={message.summary||""}/></div></details>;
   if(message.role==="toolResult")return calls.has(message.toolCallId||"")?null:<ToolCall result={message}/>;
-  return <article data-activity-only={activityOnly||undefined} className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>{t("思考过程")}<ChevronDown size={12}/></summary><Markdown text={part.thinking||""} sessionId={sessionId}/></details>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt={t("消息附件")}/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> {t("· 连续出现")} {message.errorCount} {t("次")}</small>}</p>}</div>
+  return <article data-activity-only={activityOnly||undefined} className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId} streaming={Boolean(streaming)}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>{t("思考过程")}<ChevronDown size={12}/></summary><Markdown text={part.thinking||""} sessionId={sessionId}/></details>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt={t("消息附件")}/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> {t("· 连续出现")} {message.errorCount} {t("次")}</small>}</p>}</div>
     {message.manuallyExcluded&&<p className={css["excluded-note"]}>{t("已从上下文排除")}</p>}
-    {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?t("用户消息操作"):t("回复操作")}><IconButton icon={copied?Check:Copy} label={copied?t("已复制"):t("复制")} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label={t("编辑")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label={t("删除")} disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label={t("从上下文中排除")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={t("从此{0}创建分支", noun)} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{new Date(message.timestamp).toLocaleString(document.documentElement.lang,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false})}</time>}</span></div>}
-    <Dialog open={Boolean(action)} onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?t("编辑{0}", noun):action==="delete"?t("删除{0}", noun):t("从上下文中排除")}</DialogTitle><DialogDescription>{action==="edit"?canResend?t("保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。"):t("保存后，后续轮次将使用修改后的内容，不会自动重新执行。"):action==="delete"?t("从当前对话及后续上下文移除这条{0}。Pi 原始历史记录仍会保留。", noun):t("保留这条{0}在页面中的显示，后续模型请求不再使用它。", noun)}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={t("{0}内容", noun)} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>{t("取消")}</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?t("正在保存…"):action==="edit"?t("保存修改"):action==="delete"?t("确认删除"):t("确认排除")}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>{t("保存并重发")}</Button>}</DialogFooter></DialogContent></Dialog>
+    {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?t("用户消息操作"):t("回复操作")}><IconButton icon={copied?Check:Copy} label={copied?t("已复制"):t("复制")} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label={t("编辑")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label={t("删除")} disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label={t("从上下文中排除")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={t("从此{0}创建分支", noun)} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{messageTime.format(message.timestamp)}</time>}</span></div>}
+    {action&&<Dialog open onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?t("编辑{0}", noun):action==="delete"?t("删除{0}", noun):t("从上下文中排除")}</DialogTitle><DialogDescription>{action==="edit"?canResend?t("保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。"):t("保存后，后续轮次将使用修改后的内容，不会自动重新执行。"):action==="delete"?t("从当前对话及后续上下文移除这条{0}。Pi 原始历史记录仍会保留。", noun):t("保留这条{0}在页面中的显示，后续模型请求不再使用它。", noun)}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={t("{0}内容", noun)} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>{t("取消")}</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?t("正在保存…"):action==="edit"?t("保存修改"):action==="delete"?t("确认删除"):t("确认排除")}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>{t("保存并重发")}</Button>}</DialogFooter></DialogContent></Dialog>}
   </article>;
-}
+}, (a,b)=>{
+  if(a.message!==b.message || a.busy!==b.busy || a.activityOnly!==b.activityOnly || a.canResend!==b.canResend ||
+    a.readOnly!==b.readOnly || a.sessionId!==b.sessionId)return false;
+  if(a.footer!==b.footer && (!a.footer || !b.footer || a.footer.length!==b.footer.length || a.footer.some((m,i)=>m!==b.footer![i])))return false;
+  const m=a.message;
+  if(m.role==="toolResult")return a.calls.has(m.toolCallId||"")===b.calls.has(m.toolCallId||"");
+  if(a.execution!==b.execution && (a.execution?.streaming?.timestamp===m.timestamp || b.execution?.streaming?.timestamp===m.timestamp))return false;
+  return !Array.isArray(m.content) || m.content.every(part=>part.type!=="toolCall" || (
+    a.results.get(part.id||"")===b.results.get(part.id||"") &&
+    a.execution?.runningTools.includes(part.id||"")===b.execution?.runningTools.includes(part.id||"")
+  ));
+});
 function StatPill({label,icon,reading,value,heading,children}:{label:string;icon:ReactNode;reading:ReactNode;value?:ReactNode;heading?:ReactNode;children:ReactNode}) {
   return <Menu role="dialog" label={label} className={css["stats-pill"]} panelClassName={css["stats-panel"]} trigger={<>{icon}<span>{reading}</span></>}><div className={css["stats-heading"]}><span>{heading||<>{icon}{label}</>}</span><strong>{value}</strong></div>{children}</Menu>;
 }
@@ -1270,7 +1482,7 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
   const titles:Record<string,string>={appearance:t("外观"),agent:t("Agent 设置"),modes:t("模式管理"),roles:t("角色"),models:t("模型管理"),prompts:t("提示词管理"),skills:t("技能管理"),mcp:t("MCP 管理"),plugins:t("插件管理"),about:t("关于软件")};
   const size=(value:number)=>{const n=Math.max(12,Math.min(18,value));setFontSize(n);document.body.style.setProperty("--ui-font-scale",String(n/14));localStorage.setItem("pi-desk.font-size",String(n));document.body.style.setProperty("--dsh-content-font-size",n+"px");document.body.style.setProperty("--dsh-content-font-delta",n-14+"px");};
   const font=(value:string)=>{localStorage.setItem("pi-desk.text-font",value);applyTextFont(value);};
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>{t("设置")}</DialogTitle><DialogDescription className={classes("sr-only")}>{t("Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。")}</DialogDescription><nav className={classes("settings-nav")} aria-label={t("设置")}>{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
+  return <Dialog explicitClose open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>{t("设置")}</DialogTitle><DialogDescription className={classes("sr-only")}>{t("Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。")}</DialogDescription><nav className={classes("settings-nav")} aria-label={t("设置")}>{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
     {tab==="appearance"&&<>
       <section className={css["agent-settings-section"]}><h3>{t("界面设置")}</h3>
@@ -1824,12 +2036,12 @@ function ResourceManager() {
     {error&&<p className={classes("inline-error")} role="alert">{error}</p>}{notice&&<p className={classes("resource-status")} role="status">{notice}</p>}
   </div>;
 }
-function QuestionCard({request,focusTarget}:{request?:UiRequest;focusTarget?:{id:string}}) {
+function QuestionCard({request,focusTarget}:{request?:UiRequest;focusTarget?:{id:string;focusAnswer?:boolean}}) {
   const [value,setValue]=useState(""),[pending,setPending]=useState(false),[error,setError]=useState("");
   const [custom,setCustom]=useState(false);
   const title=useRef<HTMLHeadingElement>(null),input=useRef<HTMLInputElement>(null);
   const writing=custom||!request?.options?.length;
-  useEffect(()=>{(input.current??title.current)?.focus({preventScroll:true});},[request?.id,focusTarget,writing]);
+  useEffect(()=>{(input.current??(focusTarget?.focusAnswer?title.current?.parentElement?.querySelector<HTMLButtonElement>("button"):undefined)??title.current)?.focus({preventScroll:true});},[request?.id,focusTarget,writing]);
   const respond=async(answer?:string)=>{if(!request||pending)return;setPending(true);setError("");try{await api(`/ui/${request.id}`,{value:answer});}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   if(!request)return null;
   return <form className={css["question-card"]} aria-label={t("助手提问")} onSubmit={e=>{e.preventDefault();if(value.trim())void respond(value.trim());}}>

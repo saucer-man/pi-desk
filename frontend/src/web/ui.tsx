@@ -11,9 +11,35 @@ export const Button=forwardRef<HTMLButtonElement,ButtonHTMLAttributes<HTMLButton
 export const Input=forwardRef<HTMLInputElement,InputHTMLAttributes<HTMLInputElement>>(function Input({className,...props},ref){return <input ref={ref} className={clsx(css.input,className)} {...props}/>;});
 export const Textarea=forwardRef<HTMLTextAreaElement,TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea({className,...props},ref){return <textarea ref={ref} className={clsx(css.input,css.textarea,className)} {...props}/>;});
 export function Badge({className,variant:_,...props}:HTMLAttributes<HTMLSpanElement>&{variant?:string}){return <span className={clsx(css.badge,className)} {...props}/>;}
-const DialogContext=createContext({open:false,onOpenChange:(_value:boolean)=>{},titleId:"",descriptionId:""});
-export function Dialog({open,onOpenChange,children}:{open:boolean;onOpenChange:(open:boolean)=>void;children:ReactNode}){const id=useId();return <DialogContext.Provider value={{open,onOpenChange,titleId:id+"-title",descriptionId:id+"-description"}}>{children}</DialogContext.Provider>;}
-export function DialogContent({className,children,...props}:HTMLAttributes<HTMLDivElement>){const d=useContext(DialogContext);const ref=useRef<HTMLDivElement>(null);useModalLayer(ref,d.open,()=>d.onOpenChange(false));if(!d.open)return null;return createPortal(<div className={css.overlay}><div className={css.mask} onClick={()=>d.onOpenChange(false)}/><div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={d.titleId} aria-describedby={d.descriptionId} className={clsx(css.dialog,className)} {...props}><button className={css.close} aria-label={t("关闭")} onClick={()=>d.onOpenChange(false)}><X size={16}/></button>{children}</div></div>,document.body);}
+// Keep a closing popup painted until its CSS transition ends. Its keyboard layer closes immediately.
+function usePopupPresence(open:boolean,ref:React.RefObject<HTMLElement>){
+  const [retained,setRetained]=useState(open);
+  useLayoutEffect(()=>{
+    const node=ref.current;
+    if(!node)return;
+    node.inert=!open;
+    if(open){setRetained(true);return;}
+    let current=true;
+    const transitions=node.getAnimations().filter(animation=>animation instanceof CSSTransition);
+    if(transitions.length)void Promise.allSettled(transitions.map(animation=>animation.finished)).then(()=>{if(current)setRetained(false);});
+    else setRetained(false);
+    return ()=>{current=false;};
+  },[open,ref]);
+  return open||retained;
+}
+const DialogContext=createContext({open:false,explicitClose:false,onOpenChange:(_value:boolean)=>{},titleId:"",descriptionId:""});
+export function Dialog({open,onOpenChange,children,explicitClose}:{open:boolean;onOpenChange:(open:boolean)=>void;children:ReactNode;explicitClose?:boolean}){
+  const id=useId(),parent=useContext(DialogContext);
+  return <DialogContext.Provider value={{open,onOpenChange,explicitClose:explicitClose??parent.explicitClose,titleId:id+"-title",descriptionId:id+"-description"}}>{children}</DialogContext.Provider>;
+}
+export function DialogContent({className,children,...props}:HTMLAttributes<HTMLDivElement>){
+  const d=useContext(DialogContext),ref=useRef<HTMLDivElement>(null);
+  const dismiss=()=>{if(!d.explicitClose)d.onOpenChange(false);};
+  useModalLayer(ref,d.open,dismiss);
+  const present=usePopupPresence(d.open,ref);
+  if(!present)return null;
+  return createPortal(<div className={css.overlay} data-closing={!d.open||undefined} aria-hidden={!d.open||undefined}><div className={css.mask} onMouseDown={e=>e.preventDefault()} onClick={dismiss}/><div ref={ref} tabIndex={-1} role={d.open?"dialog":undefined} aria-modal={d.open||undefined} aria-labelledby={d.titleId} aria-describedby={d.descriptionId} className={clsx(css.dialog,className)} {...props}><button className={css.close} aria-label={t("关闭")} onClick={()=>d.onOpenChange(false)}><X size={16}/></button>{children}</div></div>,document.body);
+}
 export function DialogHeader(props:HTMLAttributes<HTMLDivElement>){return <div {...props} className={clsx(css.dialogHeader,props.className)}/>;}
 export function DialogTitle(props:HTMLAttributes<HTMLHeadingElement>){const d=useContext(DialogContext);return <h2 {...props} id={d.titleId}/>;}
 export function DialogDescription(props:HTMLAttributes<HTMLParagraphElement>){const d=useContext(DialogContext);return <p {...props} id={d.descriptionId} className={clsx(css.description,props.className)}/>;}
@@ -28,6 +54,7 @@ export function Menu({label,trigger,children,className,panelClassName,role="menu
   const closeAll=(restore=true)=>{setOpen(false);parent.close(restore);if(!nested&&restore)requestAnimationFrame(()=>{const anchor=contextAnchor.current||triggerRef.current;if(anchor&&document.activeElement===document.body&&!isBehindModal(anchor))anchor.focus({preventScroll:true});});};
   const items=()=>[...menu.current!.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled),button[role="option"]:not(:disabled)')];
   useModalLayer(menu,open,()=>setOpen(false));
+  const present=usePopupPresence(open,menu);
   useLayoutEffect(()=>{
     if(!contextMenu)return;const row=contextTarget?.current||triggerRef.current!.parentElement!;
     const show=(event:MouseEvent)=>{if(event.defaultPrevented||triggerRef.current?.disabled||typeof contextMenu==="function"&&!contextMenu(event))return;contextAnchor.current=(event.target as Element).closest<HTMLElement>("a,button")||row;event.preventDefault();contextAnchor.current.focus({preventScroll:true});const rect=contextAnchor.current.getBoundingClientRect();setContextPoint({left:event.clientX||rect.left,top:event.clientY||rect.bottom});setPoint(undefined);typed.current={text:"",at:0};setOpen(true);};
@@ -38,13 +65,14 @@ export function Menu({label,trigger,children,className,panelClassName,role="menu
     if(select){popup.style.minWidth=Math.min(rect.width,innerWidth-16)+"px";popup.style.maxHeight=Math.min(320,Math.max(80,rect.top-14,innerHeight-rect.bottom-14))+"px";}
     if(nested)popup.style.minWidth=Math.min(anchor.closest('[data-menu-path]')!.getBoundingClientRect().width,innerWidth-16)+"px";
     const box=popup.getBoundingClientRect(),left=Math.max(8,Math.min(contextPoint?.left??rect.left,innerWidth-box.width-8)),top=contextPoint?Math.max(8,Math.min(contextPoint.top,innerHeight-box.height-8)):rect.bottom+box.height+8<innerHeight?rect.bottom+6:Math.max(8,rect.top-box.height-6);
+    popup.style.setProperty("--menu-offset",top<rect.top?"4px":"-4px");
     setPoint({left,top,label:select?buttonProps?.["aria-label"]||[...anchor.labels||[]].map(l=>l.textContent).join(" ")||label:label});
     const observer=new ResizeObserver(()=>{const box=popup.getBoundingClientRect();setPoint(point=>{if(!point)return point;const left=Math.max(8,Math.min(point.left,innerWidth-box.width-8)),top=Math.max(8,Math.min(point.top,innerHeight-box.height-8));return left===point.left&&top===point.top?point:{...point,left,top};});});observer.observe(popup);
     const close=(e:PointerEvent)=>{const path=(e.target as Element).closest?.('[data-menu-path]')?.getAttribute('data-menu-path')?.split(' ');if(!popup.contains(e.target as Node)&&!anchor.contains(e.target as Node)&&!path?.includes(id))setOpen(false);};const resize=()=>setOpen(false);const scroll=(e:Event)=>{if(popup.contains(e.target as Node))return;const current=positionAnchor.getBoundingClientRect();if(Math.abs(current.top-rect.top)>1||Math.abs(current.left-rect.left)>1)setOpen(false);};
     document.addEventListener("pointerdown",close);document.addEventListener("scroll",scroll,true);window.addEventListener("resize",resize);return()=>{observer.disconnect();document.removeEventListener("pointerdown",close);document.removeEventListener("scroll",scroll,true);window.removeEventListener("resize",resize);};
   },[open,contextPoint]);
   useLayoutEffect(()=>{if(open&&point&&!menu.current?.contains(document.activeElement)){const preferred=select||nested?menu.current?.querySelector<HTMLButtonElement>(select?'[aria-selected="true"]:not(:disabled)':'[aria-checked="true"]:not(:disabled)'):undefined;const target=preferred||items()[0];target?.focus({preventScroll:true});target?.scrollIntoView({block:"nearest"});}},[open,point]);
-  return <><button {...buttonProps} ref={triggerRef} type="button" role={select?"combobox":nested?"menuitem":undefined} aria-label={select?buttonProps?.["aria-label"]:label} title={buttonProps?.title||(select?undefined:label)} aria-haspopup={role} aria-controls={open?id:undefined} aria-expanded={open} className={clsx(css.menuTrigger,nested&&css.submenuTrigger,className)} onKeyDown={e=>{buttonProps?.onKeyDown?.(e);if(!e.defaultPrevented&&((!nested||select)&&["ArrowDown","ArrowUp"].includes(e.key)||nested&&e.key==="ArrowRight")){e.preventDefault();if(open)return;contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}} onClick={()=>{if(open){if(!nested)closeAll();return;}contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}>{trigger||<><span>{label}</span><ChevronDown size={12}/></>}</button>{open&&createPortal(<MenuContext.Provider value={{close:closeAll,path:(parent.path+" "+id).trim(),anchor:parent.anchor||contextAnchor.current||triggerRef.current}}><div ref={menu} id={id} role={role} tabIndex={-1} data-menu-path={(parent.path+" "+id).trim()} aria-label={point?.label||label} className={clsx(css.menu,select&&css.selectMenu,nested&&css.submenu,panelClassName)} style={{left:point?.left,top:point?.top,visibility:point?"visible":"hidden"}} onKeyDown={e=>{
+  return <><button {...buttonProps} ref={triggerRef} type="button" role={select?"combobox":nested?"menuitem":undefined} aria-label={select?buttonProps?.["aria-label"]:label} title={buttonProps?.title||(select?undefined:label)} aria-haspopup={role} aria-controls={open?id:undefined} aria-expanded={open} className={clsx(css.menuTrigger,nested&&css.submenuTrigger,className)} onKeyDown={e=>{buttonProps?.onKeyDown?.(e);if(!e.defaultPrevented&&((!nested||select)&&["ArrowDown","ArrowUp"].includes(e.key)||nested&&e.key==="ArrowRight")){e.preventDefault();if(open)return;contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}} onClick={()=>{if(open){if(!nested)closeAll();return;}contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}>{trigger||<><span>{label}</span><ChevronDown size={12}/></>}</button>{present&&createPortal(<MenuContext.Provider value={{close:closeAll,path:(parent.path+" "+id).trim(),anchor:parent.anchor||contextAnchor.current||triggerRef.current}}><div ref={menu} id={id} role={open?role:undefined} data-closing={!open||undefined} aria-hidden={!open||undefined} tabIndex={-1} data-menu-path={(parent.path+" "+id).trim()} aria-label={point?.label||label} className={clsx(css.menu,select&&css.selectMenu,nested&&css.submenu,panelClassName)} style={{left:point?.left,top:point?.top,visibility:point?"visible":"hidden"}} onKeyDown={e=>{
     if(e.defaultPrevented)return;if(nested)e.stopPropagation();
     if(e.nativeEvent.isComposing||e.keyCode===229){e.preventDefault();return;}
     if(nested&&["ArrowLeft","Escape"].includes(e.key)){e.preventDefault();setOpen(false);return;}

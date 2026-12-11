@@ -18,3 +18,15 @@
 .commandToken button { color: inherit; }
 .commandName { font-weight: 400; }
 .filePickerList [role="option"] strong:has(.commandName) { white-space: normal; overflow-wrap: anywhere; }
+.overlay[data-closing],.menu[data-closing]{pointer-events:none}
+@media(prefers-reduced-motion:no-preference){
+  .menu,.dialog,.mask{transition:opacity 120ms ease-out,transform 120ms ease-out}
+  .menu[data-closing],.overlay[data-closing] .dialog,.overlay[data-closing] .mask{opacity:0;transition-duration:90ms}
+  .menu[data-closing]{transform:translateY(var(--menu-offset,-4px))}
+  .overlay[data-closing] .dialog{transform:scale(.98)}
+  @starting-style{
+    .menu,.dialog,.mask{opacity:0}
+    .menu{transform:translateY(var(--menu-offset,-4px))}
+    .dialog{transform:scale(.98)}
+  }
+}

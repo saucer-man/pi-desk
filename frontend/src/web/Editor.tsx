@@ -1,5 +1,5 @@
 import { t } from "./i18n.ts";
-import { useEffect, useId, useRef, useState, type ReactNode, type MutableRefObject } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalNode, $isElementNode, type LexicalEditor, type RangeSelection, type NodeKey, type SerializedLexicalNode } from "lexical";
 import { registerPlainText } from "@lexical/plain-text";
@@ -153,7 +153,7 @@ export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,
     setMention(undefined);
   };
   const picker=useRef({open,slash,choose,close,matches,selected,loading,error});picker.current={open,slash,choose,close,matches,selected,loading,error};
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     const e=editor.current!;e.setRootElement(root.current);const composition=observeComposition(document),plain=registerPlainText(e),history=registerHistory(e,createEmptyHistoryState(),300),decorated=e.registerDecoratorListener(setDecorators);
     const format=e.registerNodeTransform(TextNode,node=>{
       if (node.isComposing() || node !== $getRoot().getFirstDescendant()) return;
@@ -225,8 +225,8 @@ export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,
     },COMMAND_PRIORITY_HIGH);
     return()=>{insertFiles.current=null;plain();history();decorated();format();update();paste();enter();keys();composition.dispose();e.setRootElement(null);};
   },[]);
-  useEffect(()=>{const e=editor.current!;e.setEditable(!disabled);setDecorators({...e.getDecorators()});},[disabled]);
-  useEffect(()=>{
+  useLayoutEffect(()=>{const e=editor.current!;e.setEditable(!disabled);setDecorators({...e.getDecorators()});},[disabled]);
+  useLayoutEffect(()=>{
     const e=editor.current!;
     const same=e.getEditorState().read(()=>$getRoot().getTextContent()===value && (!files || JSON.stringify(files)===JSON.stringify($draftFiles())));
     if(same){
@@ -236,7 +236,7 @@ export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,
       }
       return;
     }
-    e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands,files));},{tag:"external",onUpdate:()=>e.dispatchCommand(CLEAR_HISTORY_COMMAND,undefined)});
+    e.update(()=>{$getRoot().clear().append($draftParagraph(value,commands,files));},{tag:"external",discrete:true,onUpdate:()=>e.dispatchCommand(CLEAR_HISTORY_COMMAND,undefined)});
     setMention(undefined);
   },[value,commands,files]);
   useEffect(()=>{

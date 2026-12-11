@@ -46,6 +46,18 @@ markdown.inline.ruler.before("link","local_file_link",(state,silent)=>{
 markdown.renderer.rules.link_close=(_tokens,_i,_options,env)=>{if(env)env.inLink=false;return "</a>";};
 markdown.renderer.rules.image=(tokens,i,_options,env)=>{const label=escape(tokens[i].content||t("图片")),target=resolveLink(String(tokens[i].attrGet("src")||""),String(env?.base||"/"));return !env?.inLink&&target?.kind==="file"?fileAnchor(target.path,label):label;};
 export function renderMarkdown(text:string,base:string){return markdown.render(text,{base,inLink:false});}
+// A blank line before a new top-level block ends the preceding block. Reference
+// definitions can resolve links in earlier blocks, so those documents render whole.
+export function stableMarkdownPrefix(text:string,base:string){
+  const tokens=markdown.parse(text,{base}),lines=text.split("\n");
+  for(let i=tokens.length-1;i>=0;i--){
+    const token=tokens[i],line=token.map?.[0];
+    if(token.level===0&&line&&lines[line-1]?.trim()===""&&lines[line]?.trim()){
+      return lines.slice(0,line).join("\n").length+1;
+    }
+  }
+  return 0;
+}
 export function markdownText(text:string){
   return markdown.parse(text,{}).map(block=>block.type==="inline"?(block.children||[]).map(token=>["text","code_inline","image"].includes(token.type)?token.content:["softbreak","hardbreak"].includes(token.type)?" ":"").join(""):block.type==="fence"||block.type==="code_block"?block.content:"").join(" ").replace(/\s+/g," ").trim();
 }

@@ -10,6 +10,9 @@ declare global {
 }
 
 const english: Record<string, string> = {
+  "等待发送": "Queued to send",
+  "发送中…": "Sending…",
+  "发送失败": "Failed to send",
   "归档工作区及全部会话": "Archive workspace and all sessions",
   "恢复工作区及全部会话": "Restore workspace and all sessions",
   "当前筛选下没有会话。": "No sessions match this filter.",

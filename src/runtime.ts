@@ -114,6 +114,7 @@ globalThis.fetch = (input, init) => {
 
 interface Live {
   session: AgentSession; loader: DefaultResourceLoader; metrics: RunMetrics;
+  submission?: { id: string; files?: PendingPrompt["files"]; received: (message: ChatMessage) => void };
   refreshRole: () => void;
   refreshPrompts: () => Promise<void>;
   runId: string; started: number; turnStarted: number; firstDelta?: number;
@@ -708,7 +709,12 @@ export class Runtime {
     if (record.parentId && (event.type === "tool_execution_start" || event.type === "tool_execution_end" || event.type === "agent_settled")) {
       this.emit({ type: "subagent_progress", sessionId: record.id, data: this.subagentProgress(record) });
     }
-    this.emit({ type: "event", sessionId: record.id, data: event });
+    const submission = event.type === "message_start" && event.message.role === "user" ? live.submission : undefined;
+    if (submission && event.type === "message_start") {
+      live.submission = undefined;
+      submission.received(event.message as ChatMessage);
+    }
+    this.emit({ type: "event", sessionId: record.id, data: submission ? { ...event, clientId: submission.id } : event });
   }
   subagentProgress(record: SessionRecord): string | undefined {
     if (!record.parentId || record.status !== "running") return;
@@ -906,14 +912,14 @@ export class Runtime {
     await this.runPrompt(record, live, text, images, behavior, signal, preserveDraft);
   }
 
-  private async runPrompt(record: SessionRecord, live: Live, text: string, images: ImageContent[] | undefined, behavior: "steer" | "followUp", signal?: AbortSignal, preserveDraft=false) {
+  async runPrompt(record: SessionRecord, live: Live, text: string, images: ImageContent[] | undefined, behavior: "steer" | "followUp", signal?: AbortSignal, preserveDraft=false, submission?: Live["submission"]) {
     const { id } = record;
     signal?.throwIfAborted();
     if (record.archived) throw new Error("请先恢复归档会话");
     if (!text.trim() && !images?.length) throw new Error("请输入消息或添加图片");
     if (live.session.isStreaming || record.status === "running") {
       if (behavior === "followUp") {
-        (record.pending ??= []).push({ id: randomUUID(), text, files:record.draft===text?record.draftFiles:undefined, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, paused: false });
+        (record.pending ??= []).push({ id: submission?.id ?? randomUUID(), text, files:submission?.files??(record.draft===text?record.draftFiles:undefined), images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, paused: false });
         record.updatedAt = new Date().toISOString(); this.changed(record); return;
       }
       await submitPrompt(live.session, text, images, "steer");
@@ -930,9 +936,11 @@ export class Runtime {
     live.runId = randomUUID(); live.started = performance.now(); live.generationMs = 0; live.output = 0;
     live.metrics = { startedAt: new Date().toISOString() };
     this.trace(id, "run_start", "任务开始"); this.changed(record);
+    live.submission = submission;
     try { await submitPrompt(live.session, text, images); await live.session.waitForIdle(); }
     catch (error) { record.status = this.stopping.has(id) ? "paused" : "error"; record.outcome = record.status === "paused" ? "cancelled" : "failed"; record.error = safeError(error); this.trace(id, "error", record.error); throw error; }
     finally {
+      if (live.submission === submission) live.submission = undefined;
       if (record.status === "running") record.status = "idle";
       record.updatedAt = new Date().toISOString(); const snapshot = await this.snapshot(id); this.changed(record); this.emit({ type: "snapshot", sessionId: id, data: snapshot });
       const next = record.pending?.find(p => !p.paused && !p.queuedText);

@@ -15,7 +15,7 @@ import { versions, sdkVersion, latestRelease } from "./maintenance.ts";
 import { agentDir, deskDir, directory, inside, safeError, binaryPreview } from "./storage.ts";
 import { git, delegate } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
-import { agentModes, maxRequestBytes, type Workspace } from "./types.ts";
+import { agentModes, maxRequestBytes, type ChatMessage, type Workspace } from "./types.ts";
 import { sshIdentity } from "./remote.ts";
 import { readStoredCredential, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
@@ -482,11 +482,21 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if (images !== undefined && (!Array.isArray(images) || images.length > 20 || images.some((i: any) => i.type !== "image" || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(i.mimeType) || typeof i.data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(i.data)))) throw new Error("图片附件格式不受支持");
       const live = await runtime.preparePrompt(id); if (!value.trim() && !images?.length) throw new Error("请输入消息或添加图片"); if (record.archived) throw new Error("请先恢复归档会话");
       const running = live.session.isStreaming || record.status === "running";
+      validateDraftFiles(data.files,value);
       const preserveDraft = data.preserveDraft === true;
-      if (running) await runtime.prompt(id, value, images, data.behavior === "steer" ? "steer" : "followUp", undefined, preserveDraft);
-      else if(url.searchParams.get("wait")==="1")await runtime.prompt(id,value,images,"followUp",undefined,preserveDraft);
-      else void runtime.prompt(id, value, images,"followUp",undefined,preserveDraft).catch(error => runtime.emit({ type: "notice", sessionId: id, data: { type: "error", message: safeError(error) } }));
-      json(res, { accepted: true, queued: running }, 202); return;
+      const clientId = data.clientId === undefined ? undefined : text(data.clientId, 100);
+      let received: ((message: ChatMessage) => void) | undefined;
+      const receipt = clientId ? new Promise<ChatMessage>(resolve => { received = resolve; }) : undefined;
+      const run = runtime.runPrompt(record, live, value, images, running && data.behavior === "steer" ? "steer" : "followUp", undefined, preserveDraft,
+        clientId && received ? { id: clientId, received, files:data.files } : undefined);
+      let message: ChatMessage | undefined;
+      if (running || url.searchParams.get("wait")==="1") await run;
+      else {
+        if (receipt) message = await Promise.race([receipt, run.then(() => undefined)]);
+        void run.catch(error => runtime.emit({ type: "notice", sessionId: id, data: { type: "error", message: safeError(error) } }));
+      }
+      const queuedItem = running && clientId ? record.pending?.find(item => item.id === clientId) : undefined;
+      json(res, { accepted: true, queued: running, message, queuedItem }, 202); return;
     }
     if (action === "stop" && method === "POST") { await runtime.stop(id); json(res, { ok: true }); return; }
     if (action === "traces" && method === "GET") { json(res, runtime.traces(id)); return; }

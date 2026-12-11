@@ -21,6 +21,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const goalObjective="核对发布准备\n确认构建结果";
   let releaseSwitch!:()=>void,startedSwitch!:()=>void;const switchGate=new Promise<void>(resolve=>releaseSwitch=resolve),switchStarted=new Promise<void>(resolve=>startedSwitch=resolve);t.after(()=>releaseSwitch());
   let releaseFork!:()=>void;const forkGate=new Promise<void>(resolve=>releaseFork=resolve);t.after(()=>releaseFork());
+  const liveReading=Promise.withResolvers<void>();t.after(()=>liveReading.resolve());
   const forkUpdate=Promise.withResolvers<void>(),forkReturn=Promise.withResolvers<void>();
   t.after(()=>{forkUpdate.resolve();forkReturn.resolve();});
   let releaseChild!:()=>void;const childGate=new Promise<void>(resolve=>releaseChild=resolve);t.after(()=>releaseChild());
@@ -60,6 +61,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
     if(goalId)await goalGate;
     res.writeHead(200,{"Content-Type":"text/event-stream"});
     const streamText=(content:string)=>res.write(`data: ${JSON.stringify({choices:[{index:0,delta:{role:"assistant",content},finish_reason:null}]})}\n\n`);
+    if(userPrompt.includes("Append another reply at the live bottom")){streamText("Live return started.");await liveReading.promise;streamText("\n\nMore output after returning.\n\n".repeat(16));}
     if(userPrompt.includes("question-choice"))streamText("准备询问实现方式。");
     if(retry||last.role!=="tool"&&JSON.stringify(last).includes("live-fork")){
       if(!retry){
@@ -140,6 +142,51 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.getByRole("alert").filter({hasText:"32 MiB"}).waitFor();
   assert.equal(await page.getByRole("button",{name:/^移除 .*png$/}).count(),0);
   assert.equal(await editor.innerText(),"保留草稿");await page.getByRole("button",{name:"关闭提示"}).click();
+
+  await t.test("echo a send before session creation, preserve a rejected draft and reconcile identical sends",async()=>{
+    const tab=await context.newPage(),requestCount=requests.length;
+    const creation=Promise.withResolvers<void>(),receipt=Promise.withResolvers<void>();
+    let id="";
+    try{
+      await tab.goto(url);
+      const input=tab.getByRole("textbox",{name:"任务输入"}),send=tab.getByRole("button",{name:"发送任务",exact:true});
+      const content="identical outgoing messages",turns=tab.locator('[data-message-role="user"]').filter({hasText:content});
+      await tab.route("**/api/sessions",async route=>{await creation.promise;await route.continue();},{times:1});
+      await tab.route("**/api/sessions/*/prompt",async route=>{
+        await new Promise(resolve=>setTimeout(resolve,2000));
+        await route.fulfill({status:400,json:{error:"fixture rejected the prompt"}});
+      },{times:1});
+      await tab.waitForFunction(()=>document.querySelector('[aria-label="选择模型"]')?.textContent?.includes("mock"));
+      await input.fill(content);await send.click();
+      await turns.getByText("发送中…",{exact:true}).waitFor();
+      assert.equal((await input.innerText()).trim(),"");
+      await tab.keyboard.type("second before creation");await input.press("Enter");
+      const secondTurn=tab.locator('[data-message-role="user"]').filter({hasText:"second before creation"});
+      await secondTurn.getByText("等待发送",{exact:true}).waitFor();
+      await tab.keyboard.type("new ");
+      const submitted=tab.waitForRequest("**/api/sessions/*/prompt");
+      creation.resolve();await submitted;
+      await tab.keyboard.type("draft");
+      await turns.getByText("发送失败",{exact:true}).waitFor();
+      await secondTurn.getByText("回答已收到",{exact:true}).waitFor();
+      assert.equal(await input.innerText(),"new draft");
+      assert.equal(await input.evaluate(el=>el===document.activeElement),true);
+      id=new URL(tab.url()).searchParams.get("sessionId")!;
+      await tab.route("**/api/sessions/*/prompt",async route=>{
+        const response=await route.fetch();await receipt.promise;await new Promise(resolve=>setTimeout(resolve,2000));await route.fulfill({response});
+      },{times:1});
+      await turns.getByRole("button",{name:"重试"}).click();
+      await turns.getByText("回答已收到",{exact:true}).waitFor();
+      assert.equal(await turns.count(),1,"the server echo replaces the local message even while the HTTP receipt is held");
+      const confirmed=tab.waitForResponse(r=>r.url().endsWith("/prompt")&&r.status()===202);
+      receipt.resolve();await input.press("End");await tab.keyboard.type(" continues");
+      await confirmed;assert.equal(await input.innerText(),"new draft continues");
+      await input.fill(content);await input.press("Enter");
+      await turns.nth(1).getByText("回答已收到",{exact:true}).waitFor();
+      assert.equal(await turns.count(),2,"separate identical sends remain separate turns");
+      await tab.reload();await turns.nth(1).waitFor();assert.equal(await turns.count(),2);
+    }finally{creation.resolve();receipt.resolve();await tab.close();if(id)await request("/sessions/"+id,undefined,"DELETE");requests.length=requestCount;}
+  });
 
   const alternate=join(temp,".alternate");
   await mkdir(join(alternate,".pi"),{recursive:true});await writeFile(join(alternate,".pi","settings.json"),JSON.stringify({defaultProvider:"mock",defaultModel:"plain"}));
@@ -386,7 +433,11 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const viewport=await paragraph.evaluateHandle(node=>{let el=node.parentElement!;while(getComputedStyle(el).overflowY!=="auto")el=el.parentElement!;return el;});
   const jump=page.getByRole("button",{name:"回到最新",exact:true});
   await page.waitForFunction(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=1,viewport);
-  const height=await viewport.evaluate(el=>{el.scrollTop-=800;return el.clientHeight;});await jump.waitFor();
+  const height=await viewport.evaluate(el=>{el.scrollTop-=el.clientHeight;return el.clientHeight;});await jump.waitFor();
+  await jump.click();
+  const bounds=await viewport.asElement()!.boundingBox();await page.mouse.move(bounds!.x+bounds!.width/2,bounds!.y+bounds!.height/2);
+  await page.mouse.wheel(0,-250);await jump.waitFor();
+  await page.waitForTimeout(250);
   const reading=await viewport.evaluate(el=>el.scrollTop);forkUpdate.resolve();
   await page.getByText("Reading position fixture.",{exact:true}).waitFor();
   assert.deepEqual(await viewport.evaluate(el=>[el.scrollTop,el.clientHeight]),[reading,height],"streaming and the return button preserve the reading viewport");
@@ -618,6 +669,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await card.waitFor({state:"detached"});
       await pending.getByRole("button",{name:/请选择实现方式/}).click();
       await card.locator("h3:focus").waitFor();
+      await page.keyboard.press("Control+Alt+a");await card.locator("button:focus").waitFor();
       await card.getByRole("button",{name:"自定义回答",exact:true}).click();
       assert.ok(await answer.evaluate(el=>el===document.activeElement));
       await answer.fill("分两步完成");await answer.press("Enter");
@@ -884,9 +936,146 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.getByRole("button",{name:"设置",exact:true}).click();await page.getByRole("navigation",{name:"设置",exact:true}).getByRole("button",{name:"模型管理",exact:true}).click();
   await page.getByRole("button",{name:"编辑 mock/mock",exact:true}).click();const modelDialog=page.getByRole("dialog",{name:"编辑模型",exact:true});
   await modelDialog.getByRole("textbox",{name:"模型 ID",exact:true}).waitFor();assert.equal(await modelDialog.getByLabel("模型显示名称",{exact:true}).count(),0);assert.equal(await page.getByText("清除 models.json 中的 API Key",{exact:true}).count(),0);
+  const modelId=modelDialog.getByRole("textbox",{name:"模型 ID",exact:true});
+  await modelId.fill("unsaved-model-id");await page.mouse.click(2,2);await page.keyboard.press("Escape");
+  assert.equal(await modelId.inputValue(),"unsaved-model-id");assert.ok(await modelId.evaluate(el=>el===document.activeElement));
   await modelDialog.getByRole("button",{name:"关闭",exact:true}).click();await page.getByRole("button",{name:"管理供应商 mock",exact:true}).click();await page.getByRole("menuitem",{name:"供应商设置",exact:true}).click();
   const providerDialog=page.getByRole("dialog",{name:"供应商设置",exact:true});await providerDialog.getByText("供应商代理",{exact:true}).click();await providerDialog.getByLabel("供应商连接方式",{exact:true}).waitFor();assert.equal(await providerDialog.getByText("清除 models.json 中的 API Key",{exact:true}).count(),0);
   await providerDialog.getByRole("button",{name:"关闭",exact:true}).click();await page.locator("summary").filter({hasText:/^代理设置$/}).click();await page.getByRole("textbox",{name:"全局代理",exact:true}).waitFor();assert.equal(await page.getByLabel("模型代理",{exact:true}).count(),0);
+  await page.mouse.click(2,2);await page.keyboard.press("Escape");
+  assert.ok(await page.getByRole("heading",{name:"模型管理",exact:true}).isVisible());
+  await t.test("restore the first frame of long conversations and reconcile new output",async()=>{
+    const project=join(temp,"reading");await mkdir(project);await request("/workspaces",{path:project});
+    const sessions=["Reading history","Following output","Rapid switch"].map(title=>{
+      const history=SessionManager.create(project,join(agent,"sessions"));
+      let stamp=Date.now()-60000;
+      for(let i=1;i<=250;i++){
+        history.appendMessage({role:"user",content:`${title} turn ${i}`,timestamp:++stamp});
+        history.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,content:[{type:"text",text:`Reply ${i}`+"\n\nSecond paragraph.".repeat(i%5+1)}],timestamp:++stamp});
+      }
+      history.appendSessionInfo(title);
+      return {title,id:history.getSessionId()};
+    });
+    await request("/discover",{});
+    const tab=await context.newPage();
+    try{
+      await tab.goto(url+"/?sessionId="+sessions[0].id);
+      const viewport=tab.locator("[data-transcript]");
+      const turn=(i:number)=>viewport.locator('[data-message-role="user"]').nth(i-1);
+      const jump=tab.getByRole("button",{name:"回到最新",exact:true});
+      const sidebar=tab.getByRole("region",{name:"工作区会话"});
+      const select=(i:number)=>sidebar.getByTitle(sessions[i].title,{exact:true}).click();
+      const snapshot=(i:number)=>tab.waitForResponse(r=>r.url()===url+"/api/sessions/"+sessions[i].id);
+      await turn(250).waitFor({state:"attached"});
+      await turn(100).evaluate(el=>{const view=el.closest("[data-transcript]")!;view.scrollTop+=el.getBoundingClientRect().top-view.getBoundingClientRect().top+37;});
+      await jump.waitFor();
+      const offset=()=>turn(100).evaluate(el=>el.getBoundingClientRect().top-el.closest("[data-transcript]")!.getBoundingClientRect().top);
+      const initial=await offset();assert.ok(Math.abs(initial+37)<=1);
+      const group=sidebar.getByRole("button",{name:"展开工作区 "+basename(project),exact:true});
+      if(await group.isVisible())await group.click();
+      await Promise.all([snapshot(1),select(1)]);
+      await turn(250).waitFor({state:"attached"});
+      const addOutput=(i:number,text:string)=>request(`/sessions/${sessions[i].id}/prompt?wait=1`,{text});
+      await addOutput(0,"New output while reading elsewhere");
+      for(const [index,i] of [0,1,0,1].entries()){
+        const path=url+"/api/sessions/"+sessions[i].id;
+        let release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve);
+        await tab.route(path,async route=>{await gate;await route.continue().catch(()=>{});});
+        const response=snapshot(i);
+        try{
+          // Sample layout at the first animation frame after the sidebar click.
+          const button=sidebar.getByTitle(sessions[i].title,{exact:true});
+          const sample=await button.evaluateHandle(button=>({frame:new Promise<{ms:number;text:string;offset:number;gap:number}>(resolve=>{
+            button.addEventListener("click",()=>{
+              const start=performance.now();
+              requestAnimationFrame(()=>{
+                const el=document.querySelector<HTMLElement>("[data-transcript]"),row=el?.querySelectorAll('[data-message-role="user"]')[99];
+                resolve({ms:performance.now()-start,text:row?.textContent||"",offset:el&&row?row.getBoundingClientRect().top-el.getBoundingClientRect().top:NaN,gap:el?el.scrollHeight-el.clientHeight-el.scrollTop:NaN});
+              });
+            },{once:true});
+          })}));
+          await button.click();
+          const observed=await sample.evaluate(sample=>sample.frame);await sample.dispose();
+          assert.ok(observed.text.includes(sessions[i].title+" turn 100"),"cached transcript on first frame");
+          assert.ok(Math.abs(i?observed.gap:observed.offset-initial)<=1,JSON.stringify(observed));
+          console.log(`Switch to ${sessions[i].title}: ${Math.round(observed.ms)} ms, ${i?"bottom gap":"anchor offset"} ${i?observed.gap:observed.offset} px`);
+        }finally{release();await response;await tab.unroute(path);}
+        await turn(251).waitFor({state:"attached"});
+        const drift=i?await viewport.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop):(await offset())-initial;
+        assert.ok(Math.abs(drift)<=1,`after refresh: ${drift} px`);
+        if(index===0)await addOutput(1,"New output while following elsewhere");
+        if(index===2)await request(`/sessions/${sessions[1].id}/prompt`,{text:"Append another reply at the live bottom"});
+      }
+      await viewport.getByText("Live return started.",{exact:true}).waitFor();
+      liveReading.resolve();
+      await viewport.getByText("More output after returning.",{exact:true}).first().waitFor({state:"attached"});
+      await tab.waitForFunction(()=>{const el=document.querySelector("[data-transcript]")!;return el.scrollHeight-el.clientHeight-el.scrollTop<=1;});
+      await viewport.evaluate(el=>el.scrollTop=el.scrollHeight/4);await jump.waitFor();
+      const arrival=await jump.evaluateHandle(button=>({gap:new Promise<number>(resolve=>button.addEventListener("click",()=>requestAnimationFrame(()=>{
+        const el=document.querySelector("[data-transcript]")!;resolve(el.scrollHeight-el.clientHeight-el.scrollTop);
+      }),{once:true}))}));
+      await jump.click();assert.ok(await arrival.evaluate(async sample=>(await sample.gap)<=1),"distant return lands in the first frame");await arrival.dispose();
+      const editor=tab.getByRole("textbox",{name:"任务输入"});
+      await editor.fill("B private draft");
+      await Promise.all([snapshot(2),select(2)]);
+      await viewport.getByText("Rapid switch turn 250",{exact:true}).waitFor({state:"attached"});
+      await editor.fill("C draft");
+      const last=sidebar.getByTitle(sessions[2].title,{exact:true});
+      const switches=await sidebar.evaluate(async(region,titles)=>{
+        const frames=[];
+        for(const title of titles){
+          const button=region.querySelector<HTMLButtonElement>(`button[title="${title}"]`)!;
+          button.click();await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+          const view=document.querySelector("[data-transcript]")!,turn=view.querySelectorAll('[data-message-role="user"]')[99];
+          frames.push({selected:button.getAttribute("aria-current"),text:turn.textContent,
+            offset:turn.getBoundingClientRect().top-view.getBoundingClientRect().top,gap:view.scrollHeight-view.clientHeight-view.scrollTop});
+        }
+        return frames;
+      },sessions.map(s=>s.title));
+      for(const [i,frame] of switches.entries()){
+        assert.equal(frame.selected,"page");assert.ok(frame.text?.includes(sessions[i].title+" turn 100"));
+        assert.ok(Math.abs(i?frame.gap:frame.offset-initial)<=1,JSON.stringify(frame));
+      }
+      assert.equal(await last.getAttribute("aria-current"),"page");
+      await editor.press("End");await tab.keyboard.type(" continues");assert.equal(await editor.innerText(),"C draft continues");
+      assert.ok(await editor.evaluate(el=>el===document.activeElement));
+      await select(0);assert.ok(Math.abs(await offset()-initial)<=1);
+      await select(1);assert.equal(await editor.innerText(),"B private draft");
+      const composerPath=url+"/api/sessions/"+sessions[0].id+"/composer";
+      const loaded=tab.waitForResponse(composerPath);
+      await tab.route(composerPath,async route=>{const remote=await route.fetch();await new Promise(r=>setTimeout(r,2000));await route.fulfill({response:remote});},{times:1});
+      await select(0);
+      assert.equal((await editor.innerText()).trim(),"");assert.ok(await editor.isEditable());
+      await editor.fill("A edited during reload");await loaded;
+      assert.equal(await editor.innerText(),"A edited during reload");
+      const promptPath=url+"/api/sessions/"+sessions[0].id+"/prompt";
+      const started=tab.waitForRequest(promptPath);
+      const reject=Promise.withResolvers<void>();
+      const hold=Promise.withResolvers<void>();
+      await tab.route("**/api/sessions/*/prompt",async route=>{
+        if(route.request().url()===promptPath){await reject.promise;await route.fulfill({status:503,json:{error:"temporary rejection"}});}
+        else{await hold.promise;await route.continue();}
+      });
+      try{
+        await editor.press("Enter");await started;await editor.fill("A newer draft");
+        await select(1);assert.equal(await editor.innerText(),"B private draft");
+        const first=tab.waitForRequest("**/sessions/"+sessions[1].id+"/prompt");
+        try{
+          await editor.press("Enter");await first;
+          for(let n=2;n<=5;n++){await editor.fill("B message "+n);await editor.press("Enter");await viewport.getByText("B message "+n,{exact:true}).waitFor();}
+          assert.equal((await editor.innerText()).trim(),"");
+        }finally{hold.resolve();}
+        await editor.fill("B newer draft");
+        await tab.waitForFunction(async id=>{
+          const s=await (await fetch("/api/sessions/"+id)).json();
+          const turns=s.messages.filter((m:any)=>m.role==="user").slice(-5);
+          return turns.length===5&&turns.every((m:any,i:number)=>JSON.stringify(m.content).includes(i?"B message "+(i+1):"B private draft"));
+        },sessions[1].id);
+      }finally{hold.resolve();reject.resolve();}
+      await select(0);await viewport.getByText("发送失败",{exact:true}).waitFor();
+      assert.equal(await editor.innerText(),"A newer draft");await select(1);assert.equal(await editor.innerText(),"B newer draft");
+    }finally{liveReading.resolve();await tab.close();}
+  });
   const gate=join(temp,"finish-startup"),entered=join(temp,"startup-entered");
   await writeFile(join(project,".pi","mcp.json"),JSON.stringify({mcpServers:{"slow-fixture":{url:`http://127.0.0.1:${(model.address() as {port:number}).port}/mcp`,headers:{Authorization:"Bearer timing-fixture-secret"}}}}));
   await writeFile(join(project,".pi","extensions","slow-start.ts"),`import {existsSync,writeFileSync} from "node:fs";
@@ -906,7 +1095,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
       {role:"toolResult",toolCallId:"orphan",toolName:"orphan_tool",content:[{type:"text",text:"standalone result"}]},
     ].map((message,index)=>({type:"message",id:`tool-${index}`,parentId:index?`tool-${index-1}`:messageId,timestamp,message:{...message,timestamp:Date.now()+index}})),
   ].map(entry=>JSON.stringify(entry)).join("\n")+"\n");
-  await request("/discover",{});await page.keyboard.press("Escape");
+  await request("/discover",{});await page.getByRole("dialog",{name:"设置",exact:true}).getByRole("button",{name:"关闭",exact:true}).click();
   let snapshotReady=false;
   const full=page.waitForResponse(r=>r.url().endsWith(`/api/sessions/${coldId}`),{timeout:20000}).then(response=>{snapshotReady=true;return response;});
   try{

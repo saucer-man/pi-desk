@@ -1110,10 +1110,14 @@ test("Windows open-with: installed apps, visible launch, PowerShell cwd and star
 });
 
 test("message file links: native paths, Markdown bases, safe protocols and code blocks",async()=>{
-  const {resolveLink,renderMarkdown,markdownText}=await import("../frontend/src/web/lib/links.ts"),base="D:/project 中文";
+  const {resolveLink,renderMarkdown,markdownText,stableMarkdownPrefix}=await import("../frontend/src/web/lib/links.ts"),base="D:/project 中文";
   assert.equal(markdownText("---\n## 检查完成\n\n已读取 **文件**，查看 [结果](README.md)。\n\n| 检查项 | 状态 |\n| --- | --- |\n| 文件 | 完成 |"),"检查完成 已读取 文件，查看 结果。 检查项 状态 文件 完成");
   assert.equal(markdownText("```bash\ngit status --short\n```\n\n第一行\n第二行 ![图片](image.png)"),"git status --short 第一行 第二行 图片");
   assert.deepEqual(resolveLink("file:///C:/A%20B/report.md#L12",base),{kind:"file",path:"C:/A B/report.md"});
+  for(const document of ["# Intro\n\n- a\n\n  continuation\n- b\n\nFinal paragraph","A\n\n```js\n\nconst x = 1;\n\n","Table\n\n|a|b|\n|-|-|\n|1|2|\n\nNext"]){
+    const end=stableMarkdownPrefix(document,base);assert.ok(end>0);
+    assert.equal(renderMarkdown(document.slice(0,end),base)+renderMarkdown(document.slice(end),base),renderMarkdown(document,base));
+  }
   assert.deepEqual(resolveLink("..\\outside.txt:12:3",base),{kind:"file",path:"D:/outside.txt"});
   assert.deepEqual(resolveLink("image.png","/tmp/project/docs"),{kind:"file",path:"/tmp/project/docs/image.png"});
   assert.match(renderMarkdown("文件 D:\\project\\.hidden\\说明.md",base),/data-file-path="D:\/project\/.hidden\/说明.md"/);
