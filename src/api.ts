@@ -283,7 +283,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   if (path === "/api/browse" && method === "POST") {
     const data = await body(req);
     const exeDir = dirname(process.execPath);
-    const preferred = runtime.store.state.preferences.lastWorkspaceDirectory || text(data.path ?? "");
+    const preferred = text(data.path ?? "") || runtime.store.state.preferences.lastWorkspaceDirectory;
     const start = preferred ? await directory(preferred).catch(() => exeDir) : exeDir;
     if (data.desktop === true) { json(res,{start}); return; }
     const peer = req.socket.remoteAddress;
@@ -331,7 +331,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if (data.remote === true) w = await runtime.remote.add(data);
       else {
         const cwd = await directory(text(data.path), true);
-        w = runtime.store.state.workspaces.find(w => !w.remote && relative(w.path, cwd) === "");
+        w = runtime.workspaceForDirectory(cwd);
         if (!w) { w = { id: randomUUID(), name: typeof data.name === "string" && data.name.trim() ? data.name.slice(0, 100) : basename(cwd) || cwd, path: cwd, trusted: true }; runtime.store.state.workspaces.push(w); }
         w.trusted = true; w.hidden = false;
       }
@@ -350,6 +350,20 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       const sessions = runtime.store.state.sessions.filter(r => r.workspaceId === id);
       if (data.archived !== undefined && typeof data.archived !== "boolean") throw new Error("归档状态必须是布尔值");
       if (data.archived && (sessions.some(r => r.status === "running" || runtime.creating.has(r.id)) || runtime.store.state.schedules?.some(task => task.workspaceId === id && task.lastStatus === "running"))) throw new Error("请先停止此工作区中的任务");
+      if (data.path !== undefined) {
+        if (Object.keys(data).length !== 1) throw Error("请单独修改工作区目录");
+        const path = text(data.path).trim();
+        if (w.remote) await runtime.remote.changeDirectory(w, path);
+        else {
+          if (!isAbsolute(path) && !/^~([/\\]|$)/.test(path)) throw Error("请输入项目绝对路径");
+          const cwd = await directory(path).catch(error => {
+            if (error.code === "ENOENT" || error.code === "ENOTDIR") throw Error("目录不存在，请选择已有目录");
+            throw error;
+          });
+          runtime.setWorkspaceDirectory(w, cwd);
+        }
+        json(res, w); return;
+      }
       if (data.name !== undefined) {const name=text(data.name,100).trim();if(!name)throw new Error("工作区名称不能为空");if(runtime.store.state.workspaces.some(item=>item.id!==id&&!item.hidden&&item.name===name))throw new Error("已有同名工作区");w.name=name;}
       if (data.archived !== undefined) {
         w.archived = data.archived;

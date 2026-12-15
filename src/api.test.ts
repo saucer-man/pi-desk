@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, mkdir, writeFile, readFile, access, appendFile, unlink, stat } from "node:fs/promises";
+import { mkdtemp, realpath, mkdir, writeFile, readFile, access, appendFile, unlink, stat, rename } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -345,6 +345,13 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   await request(`/sessions/${session.id}`,{title:"Durable title",pinned:true,draft:"durable unsent draft",draftImages:[{id:"image",name:"draft.png",type:"image",mimeType:"image/png",data:image}]},"PATCH");
   await request(`/workspaces/${workspace.id}`,{pinned:true},"PATCH");
   await request(`/sessions/${session.id}/queue`,{operation:"replace",pending:[{id:"held",text:"durable paused queue",behavior:"followUp",images:[]}]});
+  const moved=join(temp,"moved project");
+  await rename(project,moved);await writeFile(join(moved,"AGENTS.md"),"REBOUND_PROJECT_CONTEXT");
+  const updated=await request(`/workspaces/${workspace.id}`,{path:moved},"PATCH");
+  assert.deepEqual(updated,{...workspace,pinned:true,path:moved});
+  const reopened=await request(`/sessions/${session.id}`);
+  assert.equal(reopened.record.cwd,moved);assert.match(reopened.systemPrompt,/REBOUND_PROJECT_CONTEXT/);
+  await assert.rejects(access(project));
   await request("/preferences",{theme:"dark"});
   const exited=once(child!,"exit");child!.kill("SIGKILL");await exited;
   const saved=JSON.parse(await readFile(join(desk,"state.json"),"utf8")),record=saved.sessions.find((item:any)=>item.id===session.id);
@@ -354,6 +361,8 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   assert.equal(state.preferences.maxRetries,2,"retry limit survives a production restart");
   assert.equal(state.preferences.theme,"dark");assert.equal(restored.title,"Durable title");assert.equal(restored.pinned,true);assert.equal(restored.status,"idle");
   assert.equal(state.workspaces.find((item:any)=>item.id===workspace.id).pinned,true);
+  assert.equal(restored.cwd,moved);assert.equal(snapshot.record.sessionPath,reopened.record.sessionPath);
+  assert.match(snapshot.systemPrompt,/REBOUND_PROJECT_CONTEXT/);
   assert.equal(composer.text,"durable unsent draft");assert.equal(composer.images[0].data,image);assert.equal(composer.pending[0].text,"durable paused queue");assert.equal(composer.pending[0].paused,true);
   assert.equal(snapshot.stats.tokens.output,3);assert.ok(snapshot.messages.some((message:any)=>JSON.stringify(message.content).includes("edited durable reply")));assert.equal(requests,1,"restart does not replay held prompts");
   await request(`/sessions/${session.id}`,{draft:"saved after crash recovery"},"PATCH");
@@ -583,9 +592,21 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await add.waitFor({state:"detached"});assert.ok((await stat(nested)).isDirectory());
       const newWorkspace=page.getByRole("button",{name:"折叠工作区 child",exact:true});
       const initial=sidebar.locator("section").filter({has:newWorkspace}).locator('button[title="新会话"][aria-current="page"]');
-      await initial.getByText("刚刚",{exact:true}).waitFor();await page.reload();await initial.waitFor();
+      await initial.getByText("刚刚",{exact:true}).waitFor();
+      const sessionId=new URL(page.url()).searchParams.get("sessionId");
+      await Promise.all([page.waitForResponse(`**/api/sessions/${sessionId}`),page.reload()]);await initial.waitFor();
       const added=(await request("/workspaces",{path:nested,startSession:true})).data;
       assert.equal((await request("/state")).data.sessions.filter((r:any)=>r.workspaceId===added.id).length,1);
+      const edit=page.getByRole("dialog",{name:"修改工作区目录"}),directory=edit.getByLabel("新目录"),save=edit.getByRole("button",{name:"确认修改"});
+      await newWorkspace.click({button:"right"});await page.getByRole("menuitem",{name:"修改工作区目录"}).click();
+      assert.equal(await directory.inputValue(),nested);assert.ok(await save.isDisabled());
+      await directory.fill(cwd);await save.click();assert.equal(await edit.getByRole("alert").textContent(),"该目录已绑定其他工作区");
+      await directory.fill(dirname(nested));await save.click();await edit.waitFor({state:"detached"});
+      await initial.waitFor();assert.equal(await newWorkspace.getAttribute("title"),dirname(nested));
+      await sidebar.getByRole("button",{name:/工作区 SSH menu fixture/}).click({button:"right"});
+      await page.getByRole("menuitem",{name:"修改工作区目录"}).click();
+      assert.equal(await edit.getByLabel("新远端目录（绝对路径）").inputValue(),"/srv/fixture");
+      assert.equal(await edit.getByRole("button",{name:"浏览"}).count(),0);
     }finally{release();await browser.close();}
   });
   await t.test("message links select previews when the sidebar is closed or showing Start",{skip:process.platform!=="win32"},async()=>{
@@ -917,6 +938,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.equal((await request("/state")).data.workspaces[0].id,w.id);
   await request("/sessions/older-history",{draft:"draft does not change activity order"},"PATCH");assert.equal((await request("/state")).data.workspaces[0].id,w.id);
   assert.equal((await request("/sessions/older-history/prompt",{text:"workspace live order fixture"})).status,202);
+  assert.match((await request("/workspaces/older",{path:temp},"PATCH")).data.error,/停止/);
   let activeOrder;for(let attempt=0;attempt<100;attempt++){activeOrder=(await request("/state")).data;if(activeOrder.sessions.find((r:any)=>r.id==="older-history").status==="running")break;await new Promise(resolve=>setTimeout(resolve,10));}assert.equal(activeOrder.workspaces[0].id,"older");assert.equal(activeOrder.sessions.find((r:any)=>r.id==="older-history").status,"running","workspace moves before the reply completes");
   for(let attempt=0;attempt<60;attempt++){if((await request("/state")).data.sessions.find((r:any)=>r.id==="older-history").status!=="running")break;await new Promise(resolve=>setTimeout(resolve,50));}
   const traces=(await request(`/sessions/${session.id}/traces`)).data;
@@ -960,6 +982,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   await assert.rejects(once(new WebSocket(terminalUrl + new URL(launchUrl).search, { origin }), "open"));
   const ws = new WebSocket(terminalUrl, { origin, headers: { Cookie: cookie } }); await once(ws, "open");
   const terminalOutput = await new Promise<string>((resolve, reject) => { let value = ""; const timer = setTimeout(() => reject(new Error("PTY timed out: " + value)), 10000); ws.on("message", chunk => { const data = JSON.parse(String(chunk)); if (data.type === "error") { clearTimeout(timer); reject(new Error(data.message)); } if (data.type === "data") { value += data.data; if (value.includes("PI_DESK_PTY_OK")) { clearTimeout(timer); resolve(value); } } }); ws.send(JSON.stringify({ type: "resize", cols: 100, rows: 25 })); ws.send(JSON.stringify({ type: "input", data: process.platform === "win32" ? "Write-Output ('PI_DESK_' + 'PTY_OK')\r" : "printf 'PI_DESK_%s\\n' 'PTY_OK'\r" })); });
+  assert.match((await request(`/workspaces/${w.id}`,{path:temp},"PATCH")).data.error,/终端/);
   assert.match(terminalOutput, /PI_DESK_PTY_OK/); ws.send(JSON.stringify({ type: "close" })); ws.close();
   // Real CONNECT tunnels: global fallback, provider overrides, direct mode and Google global fetch.
   for(let index=0;index<2;index++){
@@ -1043,6 +1066,24 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.equal((await request(`/workspaces/${w.id}`,{name:"Other workspace"},"PATCH")).status,400);
   assert.equal((await request(`/workspaces/${w.id}/disconnect`,{})).status,400);assert.equal((await request(`/workspaces/${w.id}/ssh-info`)).status,400);
   const scheduled=await request("/schedules",{name:"Preserve paused schedule",prompt:"fixture",workspaceId:w.id,model:"mock/mock",mode:"minimal",frequency:"once",runAt:new Date(Date.now()+86400000).toISOString(),enabled:true});assert.equal(scheduled.status,200,JSON.stringify(scheduled.data));
+  await t.test("workspace directory validates before rebinding sessions, files and schedules",async()=>{
+    const changePath=(path:string)=>request(`/workspaces/${w.id}`,{path},"PATCH");
+    const missing=join(temp,"not created");
+    for(const path of ["","relative",missing,join(cwd,"hello.txt"),temp])assert.equal((await changePath(path)).status,400);
+    await assert.rejects(access(missing));
+    assert.equal((await request(`/sessions/${session.id}`)).data.record.cwd,cwd);
+    const destination=join(temp,"new directory");
+    const unused=(await request("/workspaces",{path:destination})).data;
+    assert.equal((await request(`/workspaces/${unused.id}`,undefined,"DELETE")).status,200);
+    assert.equal((await changePath(destination)).data.path,destination);
+    assert.equal((await request("/workspaces",{path:destination})).data.id,w.id);
+    const rebound=(await request("/state")).data;
+    assert.ok(rebound.sessions.filter((r:any)=>r.workspaceId===w.id).every((r:any)=>r.cwd===destination));
+    assert.deepEqual(rebound.schedules.find((task:any)=>task.id===scheduled.data.id),scheduled.data);
+    assert.deepEqual((await request(`/files/${w.id}`)).data.entries,[]);
+    assert.equal((await request("/sessions",{workspaceId:w.id,mode:"minimal"})).data.cwd,destination);
+    assert.equal((await changePath(cwd)).data.path,cwd);
+  });
   const sessionsBefore=(await request("/state")).data.sessions;
   assert.equal((await request(`/workspaces/missing`,undefined,"DELETE")).status,400);
   assert.equal((await request(`/workspaces/${w.id}/remove`,{})).status,200);

@@ -17,7 +17,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/
 import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { Store, agentDir, deskDir, sessionRoot, subagentSessionPrefix, safeError, inside } from "./storage.ts";
 import { agentModes, modeIncludes } from "./types.ts";
-import type { AgentMode, ResourceSelection, Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole } from "./types.ts";
+import type { AgentMode, ResourceSelection, Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole, Workspace } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, embeddedPlugins, modeMcpFactory, modelDraft, withRequiredAdaptiveThinking } from "./resources.ts";
 import { Scheduler } from "./schedules.ts";
@@ -137,6 +137,7 @@ export class Runtime {
   readonly scheduler = new Scheduler(this);
   readonly live = new Map<string, Live>();
   readonly creating = new Map<string, Promise<Live>>();
+  hasLocalTerminal?: (id: string) => boolean;
   private loadingManagers = new Map<string, SessionManager>();
   readonly listeners = new Set<((event: ServerEvent) => void) & {sessions?: Set<string>}>();
   readonly requests = new Map<string, { request: UiRequest; resolve: (value: unknown) => void }>();
@@ -348,7 +349,7 @@ export class Runtime {
         continue;
       }
       if (info.id.startsWith(subagentSessionPrefix)) continue;
-      let workspace = this.store.state.workspaces.find(w => !w.remote && sessionKey(w.path) === sessionKey(info.cwd));
+      let workspace = this.workspaceForDirectory(info.cwd);
       if (!workspace) { workspace = { id: randomUUID(), name: info.cwd.split(/[/\\]/).filter(Boolean).at(-1) || info.cwd, path: info.cwd, trusted: true }; this.store.state.workspaces.push(workspace); }
       const imported: SessionRecord = { id: this.store.state.sessions.some(r => r.id === info.id) ? randomUUID() : info.id, title: info.title, workspaceId: workspace.id, archived: workspace.archived, cwd: info.cwd, mode: "standard", depth: 0, status: "idle", sessionPath: info.path, listingVersion: info.version, draft: "", createdAt: info.created.toISOString(), updatedAt: info.modified.toISOString() };
       this.store.state.sessions.push(imported); known.set(sessionKey(info.path), imported);
@@ -433,6 +434,45 @@ export class Runtime {
     try { this.changed(); } catch (error) { this.store.state.preferences.modes = previous; throw error; }
     await this.invalidateResources(mode.id);
     return mode;
+  }
+  workspaceForDirectory(path: string, remote?: Workspace["remote"]) {
+    const matches = this.store.state.workspaces.filter(w => remote
+      ? w.remote?.target === remote.target && w.remote.port === remote.port && w.path === path
+      : !w.remote && sessionKey(w.path) === sessionKey(path));
+    return matches.find(w => !w.hidden) ?? matches[0];
+  }
+  checkWorkspaceDirectory(w: Workspace, path: string) {
+    const { sessions, schedules } = this.store.state;
+    const records = sessions.filter(r => r.workspaceId === w.id);
+    if (w.hidden) throw Error("工作区不存在");
+    if (path === w.path) throw Error("请选择其他目录");
+    const other = this.workspaceForDirectory(path, w.remote);
+    if (other && other !== w && !other.hidden) throw Error("该目录已绑定其他工作区");
+    if (records.some(r => this.creating.has(r.id))) throw Error("会话正在加载，请稍后重试");
+    if (records.some(r => r.status === "running" || this.delegations.has(r.id) || this.live.get(r.id)?.session.isIdle === false) ||
+        schedules?.some(task => task.workspaceId === w.id && task.lastStatus === "running")) throw Error("请先停止此工作区中的任务");
+    if (this.hasLocalTerminal?.(w.id)) throw Error("请先关闭此工作区的终端");
+    return records;
+  }
+  setWorkspaceDirectory(w: Workspace, path: string, remote = w.remote) {
+    const records = this.checkWorkspaceDirectory(w, path);
+    const previous = w.path, previousRemote = w.remote;
+    const shared = records.filter(r => !r.worktree && (remote ? r.cwd === previous : sessionKey(r.cwd) === sessionKey(previous)));
+    const trees = records.flatMap(r => r.worktree?.root === previous ? [r.worktree] : []);
+    const assign = (directory: string, config: Workspace["remote"]) => {
+      w.path = directory;
+      if (config) w.remote = config;
+      for (const record of shared) record.cwd = directory;
+      for (const tree of trees) tree.root = directory;
+    };
+    assign(path, remote);
+    try { this.changed(); }
+    catch (error) { assign(previous, previousRemote); throw error; }
+    // Reuse get()'s shutdown and reload path before the next SDK operation.
+    for (const record of records) {
+      const live = this.live.get(record.id);
+      if (live) live.resourcesStale = true;
+    }
   }
   create(workspaceId: string, mode: Mode, extra: Partial<SessionRecord> = {}) {
     this.resolveMode(extra.mode ?? mode);
@@ -914,6 +954,7 @@ export class Runtime {
 
   async runPrompt(record: SessionRecord, live: Live, text: string, images: ImageContent[] | undefined, behavior: "steer" | "followUp", signal?: AbortSignal, preserveDraft=false, submission?: Live["submission"]) {
     const { id } = record;
+    if (this.live.get(id) !== live || live.resourcesStale && live.session.isIdle && record.status !== "running") throw Error("会话资源已更改，请重试");
     signal?.throwIfAborted();
     if (record.archived) throw new Error("请先恢复归档会话");
     if (!text.trim() && !images?.length) throw new Error("请输入消息或添加图片");

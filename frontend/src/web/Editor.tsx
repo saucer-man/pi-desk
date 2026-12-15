@@ -1,11 +1,12 @@
 import { t } from "./i18n.ts";
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
-import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalNode, $isElementNode, type LexicalEditor, type RangeSelection, type NodeKey, type SerializedLexicalNode } from "lexical";
+import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $createParagraphNode, $createTextNode, $createLineBreakNode, $getSelection, $isRangeSelection, $isTextNode, KEY_ENTER_COMMAND, KEY_DOWN_COMMAND, PASTE_COMMAND, CLEAR_HISTORY_COMMAND, HISTORY_PUSH_TAG, COMMAND_PRIORITY_HIGH, type LexicalNode, $isElementNode, type LexicalEditor, type RangeSelection, type NodeKey, type SerializedLexicalNode } from "lexical";
 import { registerPlainText } from "@lexical/plain-text";
 import { registerHistory, createEmptyHistoryState } from "@lexical/history";
 import { observeComposition } from "./dsh/keyboard-composition";
-import { FileCode2, FolderOpen, LoaderCircle, TerminalSquare, X } from "./icons";
+import { Edit, FileCode2, FolderOpen, LoaderCircle, TerminalSquare, X } from "./icons";
+import { Menu, MenuItem } from "./ui";
 import type { DraftFile, SlashCommandInfo } from "../../../src/types";
 import { api } from "./store";
 import { resolveLink } from "./lib/links";
@@ -25,7 +26,20 @@ class FileReference extends DecoratorNode<ReactNode> {
   isInline(){return true;}
   createDOM(){const element=document.createElement("span");element.className=css.fileReference;element.contentEditable="false";return element;}
   updateDOM(){return false;}
-  decorate(editor:LexicalEditor){return <><button type="button" className={css.fileReferenceName} title={this.__path} aria-label={t("预览文件：{0}", this.__path)} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path.split('/').at(-1)||this.__path}</span></button><button type="button" className={css.fileReferenceRemove} aria-label={t("移除文件引用：{0}", this.__path)} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button></>;}
+  decorate(editor:LexicalEditor){
+    const convert=()=>{
+      if(!editor.isEditable())return;
+      editor.update(()=>{$getNodeByKey(this.getKey())?.replace($createTextNode(this.__path)).selectEnd();},{tag:HISTORY_PUSH_TAG});
+      editor.focus();
+    };
+    return <>
+      <button type="button" className={css.fileReferenceName} title={this.__path} aria-label={t("预览文件：{0}", this.__path)} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path.split('/').at(-1)||this.__path}</span></button>
+      <button type="button" className={css.fileReferenceRemove} aria-label={t("移除文件引用：{0}", this.__path)} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button>
+      <Menu contextMenu={()=>editor.isEditable()} label={t("文件或链接操作")} buttonProps={{style:{display:"none"}}}>
+        <MenuItem onClick={convert}><Edit size={16}/>{t("转为文本")}</MenuItem>
+      </Menu>
+    </>;
+  }
 }
 
 export type CommandOption = SlashCommandInfo & { label?: string; type: string };
@@ -190,10 +204,12 @@ export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,
     };
     const paste=e.registerCommand(PASTE_COMMAND,event=>{
       if(!(event instanceof ClipboardEvent)||!event.clipboardData||handlers.current.disabled)return false;
-      const data=event.clipboardData,files=Array.from(data.files),text=data.getData("text/plain"),uri=data.getData("text/uri-list");
-      const lines=(uri||text).trim().split(/\r?\n/).filter(line=>line&&!line.startsWith("#")).map(line=>line.replace(/^"|"$/g,""));
-      const paths=lines.length&&lines.every(line=>/^(?:file:\/\/|[a-z]:[/\\]|\/[^/\s]+\/|~[/\\]|\\\\)/i.test(line))?lines.map(line=>resolveLink(line,"/")).filter(target=>target?.kind==="file").map(target=>target!.kind==="file"?target.path:""):[];
-      if(!paths.length&&!files.length&&(text||data.types.includes("text/html")))return false;
+      const data=event.clipboardData,files=Array.from(data.files);
+      const paths=data.getData("text/uri-list").split(/\r?\n/).flatMap(line=>{
+        const target=/^file:\/\//i.test(line)?resolveLink(line,"/"):undefined;
+        return target?.kind==="file"?[target.path]:[];
+      });
+      if(!paths.length&&!files.length&&data.types.some(type=>type.startsWith("text/")))return false;
       event.preventDefault();const selection=lastSelection.current?.clone()??null;
       void (async()=>{
         if(paths.length){insert(paths,selection);return;}

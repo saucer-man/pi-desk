@@ -10,6 +10,7 @@ import {chmod,stat} from "node:fs/promises";
 export function attachTerminals(server:Server,runtime:Runtime,allowed:(req:IncomingMessage)=>boolean,hmr?:Server){
 const terminals = new Map<string, { pty: IPty; buffer: string; clients: Set<WebSocket> }>();
 const starting = new Map<string, Promise<void>>();
+runtime.hasLocalTerminal = id => terminals.has(id) || starting.has(id);
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 server.on("upgrade", (req, socket, head) => {
   if (!allowed(req)) { socket.destroy(); return; }

@@ -152,11 +152,7 @@ export class RemoteManager {
   constructor(runtime:Runtime){this.runtime=runtime;for(const w of runtime.store.state.workspaces)if(w.remote)w.remote.connected=false;}
   workspaceFor(id?:string){if(!id)return;const record=this.runtime.store.state.sessions.find(r=>r.id===id);return this.runtime.store.state.workspaces.find(w=>w.remote&&(w.id===id||w.id===record?.workspaceId));}
   async anchor(w:Workspace){const path=join(deskDir,"ssh-workspaces",w.id);await mkdir(path,{recursive:true,mode:0o700});return path;}
-  async connect(w:Workspace,createDirectory=false):Promise<HelperConnection>{
-    const current=this.connected.get(w.id);if(current&&!current.closed)return current;
-    const pending=this.starting.get(w.id);if(pending)return pending;
-    if(this.closing||!w.remote)throw Error("不是 SSH 工作区或服务正在退出");
-    const job=(async()=>{
+  private async open(w:Workspace,createDirectory=false){
       const config=w.remote!,identity=await sshIdentity(config.target,config.port);
       if(config.configFingerprint&&config.configFingerprint!==identity.fingerprint||config.hostFingerprint&&!identity.hostFingerprints.includes(config.hostFingerprint))throw Error("SSH 主机身份或连接配置已改变，请核对配置");
       config.configFingerprint=identity.fingerprint;
@@ -172,16 +168,55 @@ export class RemoteManager {
         const root=await connection.root(w.path),binding=createHash("sha256").update(`${root.canonicalPath}/${root.device}/${root.inode}`).digest("hex");
         if(config.identity&&config.identity!==binding)throw Error("远端根目录身份已改变");
         w.path=root.canonicalPath;config.identity=binding;
-        if(!config.historyImported)await importRemoteHistory(this.runtime,w,connection,ready.home);
-        this.homes.set(w.id,ready.home);config.execution="local-sdk";config.connected=true;config.error=undefined;this.connected.set(w.id,connection);await this.anchor(w);this.runtime.changed();return connection;
+        return {connection,home:ready.home};
       }catch(error){this.prepared.delete(key);connection.fail(new Error(safeError(error)));throw error;}
+  }
+  async connect(w:Workspace,createDirectory=false):Promise<HelperConnection>{
+    const current=this.connected.get(w.id);if(current&&!current.closed)return current;
+    const pending=this.starting.get(w.id);if(pending)return pending;
+    if(this.closing||!w.remote)throw Error("不是 SSH 工作区或服务正在退出");
+    const job=(async()=>{
+      const config=w.remote!,{connection,home}=await this.open(w,createDirectory);
+      try{
+        if(!config.historyImported)await importRemoteHistory(this.runtime,w,connection,home);
+        await this.anchor(w);
+        this.homes.set(w.id,home);config.execution="local-sdk";config.connected=true;config.error=undefined;this.connected.set(w.id,connection);this.runtime.changed();return connection;
+      }catch(error){connection.fail(new Error(safeError(error)));throw error;}
     })();this.starting.set(w.id,job);
     try{return await job;}catch(error){w.remote.error=safeError(error);w.remote.connected=false;this.runtime.changed();throw error;}finally{this.starting.delete(w.id);}
   }
+  private validatePath(path:string){
+    if(!path.startsWith("/")||path.length>2000||/[\r\n\0]/.test(path)||posix.normalize(path)!==path)throw Error("请提供规范的远端项目绝对路径");
+  }
+  async changeDirectory(w:Workspace,path:string){
+    this.validatePath(path);
+    this.runtime.checkWorkspaceDirectory(w,path);
+    // A moved directory can no longer be opened through the old root handle.
+    const original=w.remote!,candidate={...w,path,remote:{...original,identity:undefined,error:undefined}};
+    const {connection,home}=await this.open(candidate).catch(error=>{
+      if(error.code==="REMOTE_ROOT_OPEN_FAILED")throw Error("无法打开远端目录，请检查路径和访问权限");
+      throw error;
+    });
+    try{
+      if(!original.historyImported){
+        await importRemoteHistory(this.runtime,w,connection,home);
+        candidate.remote.historyImported=true;
+      }
+      if(this.closing||connection.closed||this.starting.has(w.id)||w.remote!==original)throw Error("SSH 连接已变更，请重试");
+      if(this.terminals.has(w.id)||this.terminalStarting.has(w.id))throw Error("请先关闭此工作区的终端");
+      const current=this.connected.get(w.id);
+      candidate.remote.connected=Boolean(current);
+      this.runtime.setWorkspaceDirectory(w,candidate.path,candidate.remote);
+      if(current){
+        this.connected.set(w.id,connection);this.homes.set(w.id,home);
+        await current.close().catch(()=>{});
+      }
+    }finally{if(this.connected.get(w.id)!==connection)await connection.close().catch(()=>{});}
+  }
   async add(data:Record<string,unknown>){
     const target=String(data.target||""),path=String(data.path||""),port=data.port===undefined?undefined:Number(data.port);sshArgs(target,port);
-    if(!path.startsWith("/")||path.length>2000||/[\r\n\0]/.test(path)||posix.normalize(path)!==path)throw Error("请提供规范的远端项目绝对路径");
-    const existing=this.runtime.store.state.workspaces.find(w=>w.remote?.target===target&&w.remote.port===port&&w.path===path);if(existing){existing.trusted=true;await this.connect(existing);existing.hidden=false;this.runtime.changed();return existing;}
+    this.validatePath(path);
+    const existing=this.runtime.workspaceForDirectory(path,{target,port});if(existing){existing.trusted=true;await this.connect(existing);existing.hidden=false;this.runtime.changed();return existing;}
     const w:Workspace={id:randomUUID(),name:typeof data.name==="string"&&data.name.trim()?data.name.trim():`${target}:${posix.basename(path)}`,path,trusted:true,remote:{target,port}};
     this.runtime.store.state.workspaces.push(w);try{await this.connect(w,true);return w;}catch(error){this.runtime.store.state.workspaces=this.runtime.store.state.workspaces.filter(item=>item!==w);this.runtime.changed();throw error;}
   }
