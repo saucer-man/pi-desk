@@ -176,6 +176,11 @@ button.settings-list-row{width:100%;border:0;background:transparent;color:inheri
 .file-error{padding:20px;overflow:auto;overflow-wrap:anywhere;font-size:var(--fs-sm);color:var(--dsw-alias-label-secondary)}
 .document-markdown{padding:20px 24px;font-size:var(--fs-md);line-height:1.8;overflow-wrap:anywhere}
 .document-markdown .markdown{font-size:inherit;line-height:inherit}
+.findBar{position:fixed;z-index:1000;top:12px;right:16px;display:flex;align-items:center;gap:3px;width:min(362px,calc(100vw - 32px));padding:6px 8px;box-shadow:0 4px 18px #0002;border:1px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-base)}
+.findBar input{flex:1;min-width:0}
+.app-shell ::highlight(find-match){background:#ffe486;color:#251c00}
+.app-shell ::highlight(find-current){background:#ff984d;color:#291400}
+.findBar span{white-space:nowrap;font-size:var(--fs-sm);color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
 .excel-preview{height:100%;display:flex;flex-direction:column;font-size:var(--fs-sm)}
 .excel-grid{flex:1;min-height:0;overflow:auto}
 .excel-grid table{border-spacing:0;font-variant-numeric:tabular-nums}

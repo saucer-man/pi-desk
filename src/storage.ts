@@ -35,6 +35,7 @@ export function binaryPreview(path:string, bytes:Buffer) {
   if(imageType)return {image:`data:${imageType};base64,${bytes.toString("base64")}`};
   if(bytes.subarray(0,5).toString()==="%PDF-")return {pdf:bytes.toString("base64")};
   if(ext===".xlsx"||ext===".xls")return {excel:bytes.toString("base64")};
+  if(/^\.(doc[xs]?|pptx?)$/.test(ext))return {office:bytes.toString("base64")};
 }
 export function safeError(error: unknown) { if (error && typeof error === "object" && "error" in error) error = error.error; return String(error instanceof Error ? error.message : error).replace(/(?:\bsk-[\w-]+|Bearer\s+\S+)/g, "[redacted]").slice(0, 2000); }
 export async function directory(path: string, create = false) {

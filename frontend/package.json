@@ -1,7 +1,7 @@
 {
   "name": "@pi-desk/frontend",
   "private": true,
-  "version": "2.5.4",
+  "version": "2.5.5",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -11,6 +11,7 @@
   "dependencies": {
     "@lexical/history": "0.49.0",
     "@lexical/plain-text": "0.49.0",
+    "@p10node/office-engine": "0.22.0",
     "clsx": "2.1.1",
     "highlight.js": "10.7.3",
     "lexical": "0.49.0",

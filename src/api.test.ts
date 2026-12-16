@@ -522,6 +522,11 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.equal((await request(`/files/${w.id}/preview`,{path:temp})).status,400);
   await writeFile(join(cwd,"unsupported.bin"),Buffer.from([0xff,0,1]));assert.match((await request(`/files/${w.id}/preview`,{path:"unsupported.bin"})).data.unsupported,/暂不支持/);
   await writeFile(join(cwd,"sample.pdf"),"%PDF-1.4\npreview fixture");assert.equal(Buffer.from((await request(`/files/${w.id}/preview`,{path:"sample.pdf"})).data.pdf,"base64").toString(),"%PDF-1.4\npreview fixture");
+  for(const ext of ["DOC","docs","docx","ppt","PPTX"]){
+    const path="preview."+ext,bytes=Buffer.from([0xd0,0xcf,0x11,0xe0,0,0xff]);
+    await writeFile(join(cwd,path),bytes);
+    assert.equal((await request(`/files/${w.id}/preview`,{path})).data.office,bytes.toString("base64"));
+  }
   const largeText="a".repeat(2*1024*1024)+"末尾";
   await writeFile(join(cwd,"large.txt"),largeText);
   assert.equal((await request(`/files/${w.id}?path=large.txt`)).data.text,largeText);
@@ -1166,6 +1171,7 @@ test("message file links: native paths, Markdown bases, safe protocols and code 
   }
   assert.deepEqual(resolveLink("..\\outside.txt:12:3",base),{kind:"file",path:"D:/outside.txt"});
   assert.deepEqual(resolveLink("image.png","/tmp/project/docs"),{kind:"file",path:"/tmp/project/docs/image.png"});
+  for(const ext of ["doc","docs","docx","ppt","pptx"])assert.ok(renderMarkdown("`test."+ext+"`",base).includes("data-file-path"));
   assert.match(renderMarkdown("文件 D:\\project\\.hidden\\说明.md",base),/data-file-path="D:\/project\/.hidden\/说明.md"/);
   assert.doesNotMatch(renderMarkdown("https://example.com/docs/file.md",base),/data-file-path/);
   for(const bad of ["javascript:alert(1)","data:text/html,hello","https://user:secret@example.com"])assert.equal(resolveLink(bad,base),undefined);

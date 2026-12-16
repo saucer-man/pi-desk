@@ -109,6 +109,16 @@ async function smoke() {
     await page.getByRole("button", { name: "设置", exact: true }).waitFor();
     if (win) console.log("Portable ZIP launch to usable workspace:", Math.round(performance.now() - started), "ms");
     if (!previous) {
+      await page.getByRole("heading", { name:"从想法，到实现" }).waitFor();
+      await page.keyboard.press("Control+f");
+      const find = page.getByRole("search", { name:"搜索正文" });
+      const query = find.getByRole("textbox");
+      await query.fill("从想法");
+      await find.getByText("1 / 1").waitFor();
+      await query.fill("no-such-match");
+      await find.getByText("0 / 0").waitFor();
+      await query.press("Escape");
+      await find.waitFor({state:"detached"});
       const project = join(home, "chosen project");
       await mkdir(project);
       await desktop.evaluate(({dialog}, chosen) => {

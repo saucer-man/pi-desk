@@ -32,6 +32,7 @@ async function copyText(text: string) {
 }
 
 const LazyCode = lazy(()=>import("./Code"));
+const OfficePreview = lazy(()=>import("./OfficePreview"));
 function Code(props:{text:string;path?:string;diff?:boolean}) { return <Suspense fallback={<pre className={css["file-preview"]}>{props.text}</pre>}><LazyCode {...props}/></Suspense>; }
 const separatorWidth = 9;
 const FONT_OPTIONS = [["system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif",t("系统 UI 字体（默认）")],["",t("无衬线")],["Georgia, 'Times New Roman', 'Songti SC', SimSun, serif",t("衬线（长文阅读）")],["var(--ds-font-family-code)",t("等宽字体")]] as const;
@@ -159,6 +160,72 @@ function questionSessions(request: UiRequest, sessions: readonly SessionRecord[]
     record = sessions.find(r => r.id === record!.parentId);
   }
   return chain;
+}
+
+function FindBar() {
+  const input=useRef<HTMLInputElement>(null),previous=useRef<HTMLElement|null>(null);
+  const [open,setOpen]=useState(false),[position,setPosition]=useState<number[]>();
+  function search(step=0){
+    const query=input.current?.value;
+    CSS.highlights.delete("find-match");CSS.highlights.delete("find-current");
+    if(!query){setPosition(undefined);return;}
+    const [current,total]=position??[0,0];
+    const target=step&&total?(current+step+total)%total:0;
+    const pattern=new RegExp(RegExp.escape(query),"giu"),hits=new Highlight();
+    let count=0,hit:Range|undefined,first:Range|undefined;
+    for(const root of document.querySelectorAll(`.${css.messages},.${css["file-content"]}`)){
+      const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+      for(let node=walker.nextNode();node;node=walker.nextNode()){
+        if(!node.parentElement?.getClientRects().length)continue;
+        for(const m of node.nodeValue!.matchAll(pattern)){
+          const index=count++;
+          // Keep counting dense matches without allocating a DOM range for each one.
+          if(index>=500&&index!==target)continue;
+          const range=new Range();
+          range.setStart(node,m.index);range.setEnd(node,m.index+m[0].length);
+          first??=range;
+          if(index===target)hit=range;
+          hits.add(range);
+        }
+      }
+    }
+    setPosition([hit?target:0,count]);
+    hit??=first;if(!hit)return;
+    CSS.highlights.set("find-match",hits);
+    CSS.highlights.set("find-current",new Highlight(hit));
+    for(let el=hit.startContainer.parentElement;el;el=el.parentElement){
+      if(el.scrollHeight<=el.clientHeight&&el.scrollWidth<=el.clientWidth)continue;
+      const r=hit.getBoundingClientRect(),box=el.getBoundingClientRect();
+      if(r.top<box.top||r.bottom>box.bottom)el.scrollTop+=r.top-box.top-el.clientHeight/2;
+      if(r.left<box.left||r.right>box.right)el.scrollLeft+=r.left-box.left-el.clientWidth/2;
+    }
+  }
+  function close(){
+    setOpen(false);setPosition(undefined);previous.current?.focus({preventScroll:true});
+  }
+  useEffect(()=>{
+    const key=(e:KeyboardEvent)=>{
+      if(e.isComposing)return;
+      if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==="f"){
+        e.preventDefault();e.stopPropagation();
+        if(!input.current)previous.current=document.activeElement as HTMLElement;
+        setOpen(true);input.current?.focus();input.current?.select();
+      }else if(input.current&&e.key==="Escape"){e.preventDefault();e.stopPropagation();close();}
+    };
+    window.addEventListener("keydown",key,true);
+    return ()=>window.removeEventListener("keydown",key,true);
+  },[]);
+  useEffect(()=>()=>{CSS.highlights.delete("find-match");CSS.highlights.delete("find-current");},[open]);
+  if(!open)return null;
+  return <div role="search" aria-label={t("搜索正文")} className={css.findBar} onKeyDown={e=>{
+    if(e.key==="Enter"&&!e.nativeEvent.isComposing&&e.target===input.current){e.preventDefault();search(e.shiftKey?-1:1);}
+  }}>
+    <Input autoFocus ref={input} aria-label={t("搜索正文")} placeholder={t("搜索正文")} onChange={()=>search()}/>
+    <span role="status">{position&&`${position[1]?position[0]+1:0} / ${position[1]}`}</span>
+    <IconButton icon={ChevronDown} style={{transform:"rotate(180deg)"}} label={t("上一个匹配项")} onClick={()=>search(-1)}/>
+    <IconButton icon={ChevronDown} label={t("下一个匹配项")} onClick={()=>search(1)}/>
+    <IconButton icon={X} label={t("关闭搜索")} onClick={close}/>
+  </div>;
 }
 
 export default function App() {
@@ -300,6 +367,7 @@ export default function App() {
   useEffect(()=>localStorage.setItem("pi-desk.inspector-width",String(panelWidth)),[panelWidth]);
   useEffect(()=>localStorage.setItem("pi-desk.inspector",String(inspector)),[inspector]);
   return <div className={classes(`app-shell ${collapsed?"nav-collapsed":""} ${navOpen?"nav-open":""}`)} style={{"--sidebar-width":leftWidth+"px","--separator-width":separatorWidth+"px"} as React.CSSProperties}>
+    {window.piDeskChooseDirectory&&<FindBar/>}
     {viewport<=800&&<button disabled={!drawer} aria-hidden={!drawer||undefined} tabIndex={-1} className={css["sidebar-backdrop"]} aria-label={t("关闭导航")} onClick={()=>setNavOpen(false)}/>}
     <aside id="session-sidebar" ref={sidebar} role={drawer?"dialog":undefined} aria-modal={drawer||undefined} className={css.sidebar} aria-label={t("会话导航")}><div className={css.brand}><img src={brandLogo} alt="" width={32} height={32}/><strong>Pi Desk</strong><IconButton icon={LayoutPanelLeft} label={t("收起侧边栏")} onClick={closeSidebar} onKeyDown={e=>{if(!drawer&&e.key==="Escape"){e.preventDefault();closeSidebar();}}}/></div>
     <nav className={css["global-nav"]} aria-label={t("应用")}><button onClick={()=>void createSession()}><MessageSquare size={18}/>{t("新建任务")}</button><button onClick={()=>setSchedules(true)}><Clock size={18}/>{t("定时任务")}</button></nav>
@@ -1132,7 +1200,7 @@ function Trajectory() {
   const close=()=>{setSelectedId(undefined);requestAnimationFrame(()=>{if(anchor.current?.isConnected)anchor.current.focus({preventScroll:true});});};
   return <section id="panel-trajectory" role="tabpanel" aria-labelledby="tab-trajectory" className={classes("trajectory")} aria-label={t("轨迹")}><div className={css["trace-controls"]}><span>{search?`${filtered.length} / ${rows.length}`:rows.length} {t("条记录")}</span><div className={css["trace-search"]}><Search size={14}/><Input aria-label={t("搜索轨迹")} placeholder={t("搜索")} value={search} onChange={e=>setSearch(e.target.value)}/></div></div><div className={css["trace-body"]} ref={bodyRef}><div className={css["trace-rows"]} role="list" aria-label={t("轨迹记录")}>{!filtered.length&&<Empty icon={Workflow} title={search?t("没有匹配的记录"):t("当前会话暂无轨迹")}><p>{t("发送任务后，可在这里检查模型消息与工具调用。")}</p></Empty>}{filtered.slice(0,visible).map(row=><div className={css["trace-row"]} role="listitem" key={row.id}><button type="button" data-trace-id={row.id} className={selected?.id===row.id?css["trace-selected"]:undefined} aria-expanded={selected?.id===row.id} title={row.label.slice(0,1000)} onClick={e=>{anchor.current=e.currentTarget;if(selected?.id===row.id)close();else setSelectedId(row.id);}}><small className={css["trace-round"]}>{row.round?t("第 {0} 轮", row.round):""}</small><span className={classes(`trace-kind kind-${row.kind}`)}>{row.kind}</span><span className={css["trace-label"]}>{row.label}</span>{measured(row.duration)&&<small className={css["trace-duration"]}>{time(row.duration)}</small>}</button></div>)}{filtered.length>visible&&<Button variant="ghost" onClick={()=>setVisible(n=>n+200)}>{t("加载更多（剩余")} {filtered.length-visible} {t("条）")}</Button>}</div>{selected&&wide&&<><ResizeHandle label={t("调整轨迹详情宽度")} value={detailWidth} min={280} max={640} direction={-1} onChange={setDetailWidth}/><aside className={css["trace-detail"]} style={{width:detailWidth}} ref={detailRef} tabIndex={-1} aria-label={t("轨迹详情")} onKeyDown={e=>{if(e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();close();}}}><TraceDetail key={selected.id} row={selected} onClose={close}/></aside></>}</div><Dialog open={Boolean(selected&&!wide)} onOpenChange={open=>{if(!open)close();}}><DialogContent className={css["trace-detail-dialog"]}><DialogHeader><DialogTitle>{t("轨迹详情")}</DialogTitle><DialogDescription>{t("已保存的 Pi 消息与运行事件")}</DialogDescription></DialogHeader>{selected&&<TraceDetail key={selected.id} row={selected}/>}</DialogContent></Dialog></section>;
 }
-type FileData={path:string;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdf?:string;excel?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
+type FileData={path:string;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdf?:string;excel?:string;office?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
 function inspectorLayout(id?:string){try{const saved=JSON.parse(localStorage.getItem("pi-desk.layout."+id)||"{}");return {paths:Array.isArray(saved.paths)?saved.paths.filter((p:unknown)=>typeof p==="string").slice(0,20) as string[]:[],active:typeof saved.active==="string"&&(!saved.tab||saved.tab==="files")?saved.active:"",view:saved.view==="source"?"source":"preview",expanded:Array.isArray(saved.expanded)?saved.expanded.filter((p:unknown)=>typeof p==="string").slice(0,100) as string[]:[]};}catch{return {paths:[] as string[],active:"",view:"preview",expanded:[] as string[]};}}
 const normalizeFile=(file:FileData)=>({...file,path:file.path.replace(/\\/g,"/"),entries:file.entries?.map(entry=>({...entry,path:entry.path.replace(/\\/g,"/")}))});
 function PdfPreview({base64}:{base64:string}){
@@ -1336,7 +1404,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     </div><Menu label={t("打开工具")} className={css["document-add"]} trigger={<Plus size={16}/>}>{app.agentTab&&browserEnabled&&<MenuItem selected={app.followBrowser!==false} onClick={()=>useApp.setState({followBrowser:true,browserRequest:{id:app.agentTab,version:Date.now()}})}>{t("跟随 Agent 浏览器")}</MenuItem>}<MenuItem disabled={!workspace} onClick={()=>select("")}><FolderOpen size={16}/>{t("工作区文件")}</MenuItem>{browserEnabled&&<MenuItem disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={16}/>{t("新建浏览器")}</MenuItem>}</Menu><div className={css["document-actions"]}>{onExpand&&<IconButton icon={Expand} label={full?t("还原右侧面板"):t("最大化右侧面板")} onClick={onExpand}/>} {onClose&&<IconButton icon={PanelRightClose} label={t("收起右侧面板")} onClick={onClose}/>}</div></div>
     {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label={t("开始")}><div className={css["inspector-start-actions"]}><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>{t("工作区文件")}</strong><small>{t("浏览会话工作区的文件")}</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>{t("新建浏览器")}</strong><small>{t("打开网页，与 Agent 协同操作")}</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers} onCapture={onBrowserCapture}/>:!workspace?<Empty icon={FolderOpen} title={t("尚未选择工作区")}/>:<>
     <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.name:path}</span>{panel==="file"&&path&&<small>{file?.pdf?"PDF":file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>}<IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?t("隐藏目录树"):t("显示目录树")} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>{if(!connected&&!showTree&&!directories[""])void loadDirectory("");setShowTree(!showTree);}}/></>}</div>
-    <div className={css["file-preview-body"]}>{previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
+    <div className={css["file-preview-body"]}>{previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.office!==undefined?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} base64={file.office}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
     {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label={t("目录树")}>{tree("")}</aside>}</div>
     </>}<ResourceMenu host={inspectorRef} workspace={workspace} resolve={event=>{const row=(event.target as Element).closest<HTMLElement>("[data-resource-path]");return row&&workspace?resolveLink(row.dataset.resourcePath!,workspace.path):undefined;}}/></aside>;
 }
