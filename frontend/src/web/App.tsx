@@ -203,7 +203,7 @@ function FindBar() {
   function close(){
     setOpen(false);setPosition(undefined);previous.current?.focus({preventScroll:true});
   }
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     const key=(e:KeyboardEvent)=>{
       if(e.isComposing)return;
       if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==="f"){

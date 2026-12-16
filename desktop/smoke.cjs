@@ -109,8 +109,8 @@ async function smoke() {
     await page.getByRole("button", { name: "设置", exact: true }).waitFor();
     if (win) console.log("Portable ZIP launch to usable workspace:", Math.round(performance.now() - started), "ms");
     if (!previous) {
-      await page.getByRole("heading", { name:"从想法，到实现" }).waitFor();
-      await page.keyboard.press("Control+f");
+      await page.getByRole("heading", { name:"从想法，到实现" }).click();
+      await page.keyboard.press("ControlOrMeta+f");
       const find = page.getByRole("search", { name:"搜索正文" });
       const query = find.getByRole("textbox");
       await query.fill("从想法");
