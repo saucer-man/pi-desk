@@ -228,7 +228,15 @@ export class RemoteManager {
     const result=posix.normalize(value||".");if(posix.isAbsolute(result)||result===".."||result.startsWith("../"))throw Error("路径超出远端工作区");return result;
   }
   async operation(w:Workspace,method:string,data:Record<string,unknown>,options:Parameters<HelperConnection["request"]>[2]={},cwd=w.path){const connection=await this.connect(w);const run=(root:any)=>connection.call(method,{...data,rootHandle:root.handle},options);return cwd===w.path?run(await connection.root(cwd)):connection.usingRoot(cwd,run,options.signal);}
-  async content(w:Workspace,path:string,cwd=w.path){const reply=await this.operation(w,"file.content",{path:this.logical(cwd,path)},{},cwd);if(reply.value.sha256!==createHash("sha256").update(reply.blob).digest("hex")||reply.value.size!==reply.blob.length)throw Error("远端文件内容校验失败");return reply.blob;}
+  async content(w:Workspace,path:string,cwd=w.path,preview=false){
+    const chunks:Buffer[]=[];
+    const reply=await this.operation(w,"file.content",{path:this.logical(cwd,path),preview},preview?{
+      timeout:300000,event:(method,_data,blob)=>{if(method==="file.chunk")chunks.push(blob);}
+    }:{},cwd);
+    const bytes=preview?Buffer.concat(chunks):reply.blob;
+    if(reply.value.size!==bytes.length||reply.value.sha256!==createHash("sha256").update(bytes).digest("hex"))throw Error("远端文件内容校验失败");
+    return bytes;
+  }
   async context(w:Workspace,cwd=w.path){
     const directories=[w.path];if(cwd!==w.path)directories.push(cwd);
     const parts=[];for(const dir of directories){for(const name of ["AGENTS.override.md","AGENTS.md"]){try{const bytes=await this.content(w,name,dir);if(bytes.length>256*1024)throw Error("远端项目指令超过 256 KiB");parts.push(`Instructions from ${posix.join(dir,name)}:\n${bytes.toString()}`);break;}catch(error){if(!String(error).includes("REMOTE_FILE_NOT_FOUND"))throw error;}}}
@@ -258,8 +266,8 @@ export class RemoteManager {
       return {path:path==="."?"":path,entries:listing.entries.filter((entry:any)=>entry.kind!=="symlink").map((entry:any)=>({name:posix.basename(entry.path),directory:entry.kind==="directory",path:entry.path})).sort((a:any,b:any)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name)),truncated:listing.truncated};
     }
     if(info.kind!=="file")throw Error("仅支持远端普通文件预览");
-    const metadata={path,name:posix.basename(path),size:info.size};if(info.size>2*1024*1024)return {...metadata,unsupported:"文件超过 2 MiB 预览上限"};
-    const bytes=await this.content(w,path),binary=binaryPreview(path,bytes);
+    const bytes=await this.content(w,path,w.path,true),binary=binaryPreview(path,bytes);
+    const metadata={path,name:posix.basename(path),size:bytes.length};
     if(binary)return {...metadata,...binary};
     try{const text=new TextDecoder("utf-8",{fatal:true}).decode(bytes);if(text.includes("\0"))throw Error();return {...metadata,text};}catch{return {...metadata,unsupported:"此文件格式暂不支持预览"};}
   }

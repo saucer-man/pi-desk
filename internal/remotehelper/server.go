@@ -105,6 +105,18 @@ type requestTerminal struct {
 	outcomeUnknown bool
 }
 
+type previewWriter struct {
+	server   *Server
+	envelope remoteprotocol.Envelope
+}
+
+func (w previewWriter) Write(chunk []byte) (int, error) {
+	if err := w.server.writeEvent(w.envelope, "file.chunk", nil, chunk); err != nil {
+		return 0, err
+	}
+	return len(chunk), nil
+}
+
 func NewServer(input io.Reader, output io.Writer, config Config) (*Server, error) {
 	if input == nil || output == nil {
 		return nil, errors.New("remote helper input and output are required")
@@ -388,7 +400,7 @@ func (server *Server) handleRequest(request *helperRequest, frame remoteprotocol
 			}
 		} else {
 			var request FileRequest
-			if remoteprotocol.DecodePayload(envelope.Payload, &request) != nil {
+			if remoteprotocol.DecodePayload(envelope.Payload, &request) != nil || request.Preview && envelope.Method != MethodFileContent {
 				operationErr = ErrFileInvalidPath
 			} else {
 				switch envelope.Method {
@@ -409,7 +421,11 @@ func (server *Server) handleRequest(request *helperRequest, frame remoteprotocol
 					if envelope.Method == MethodFileImage {
 						response, blob, operationErr = server.roots.Image(ctx, request.RootHandle, request.Path)
 					} else {
-						response, blob, operationErr = server.roots.Content(ctx, request.RootHandle, request.Path)
+						var preview io.Writer
+						if request.Preview {
+							preview = previewWriter{server, envelope}
+						}
+						response, blob, operationErr = server.roots.Content(ctx, request.RootHandle, request.Path, preview)
 					}
 					if operationErr == nil {
 						return requestTerminal{value: response, blob: blob, release: release}

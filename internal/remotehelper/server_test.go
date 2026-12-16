@@ -244,7 +244,7 @@ func (manager *fakeRootManager) Image(context.Context, string, string) (FileImag
 	return manager.imageResponse, manager.imageBlob, manager.fileErr
 }
 
-func (manager *fakeRootManager) Content(context.Context, string, string) (FileContentResponse, []byte, error) {
+func (manager *fakeRootManager) Content(context.Context, string, string, io.Writer) (FileContentResponse, []byte, error) {
 	return manager.contentResponse, manager.contentBlob, manager.fileErr
 }
 

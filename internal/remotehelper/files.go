@@ -2,6 +2,7 @@ package remotehelper
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -45,6 +46,7 @@ var (
 type FileRequest struct {
 	RootHandle string `json:"rootHandle"`
 	Path       string `json:"path"`
+	Preview    bool   `json:"preview,omitempty"`
 }
 
 type FileReadRequest struct {
@@ -327,7 +329,7 @@ func imageMIME(content []byte) string {
 	}
 }
 
-func (manager *rootManager) Content(ctx context.Context, handle, logicalPath string) (FileContentResponse, []byte, error) {
+func (manager *rootManager) Content(ctx context.Context, handle, logicalPath string, preview io.Writer) (FileContentResponse, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return FileContentResponse{}, nil, err
 	}
@@ -347,21 +349,25 @@ func (manager *rootManager) Content(ctx context.Context, handle, logicalPath str
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
 		return FileContentResponse{}, nil, ErrFileUnsupported
 	}
-	if info.Size() > maxReadableFileBytes {
-		return FileContentResponse{}, nil, ErrFileOutputLimit
+	var content bytes.Buffer
+	if preview == nil {
+		if info.Size() > maxReadableFileBytes {
+			return FileContentResponse{}, nil, ErrFileOutputLimit
+		}
+		preview = &content
 	}
-	content, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, maxReadableFileBytes+1))
+	digest := sha256.New()
+	written, err := io.Copy(io.MultiWriter(preview, digest), io.LimitReader(&contextReader{ctx: ctx, reader: file}, info.Size()+1))
 	if err != nil {
 		if isContextError(err) {
 			return FileContentResponse{}, nil, err
 		}
 		return FileContentResponse{}, nil, ErrFileUnsupported
 	}
-	if int64(len(content)) != info.Size() || len(content) > maxReadableFileBytes {
+	if written != info.Size() {
 		return FileContentResponse{}, nil, ErrFileOutputLimit
 	}
-	digest := sha256.Sum256(content)
-	return FileContentResponse{Path: logicalPath, Size: info.Size(), SHA256: hex.EncodeToString(digest[:])}, content, nil
+	return FileContentResponse{Path: logicalPath, Size: written, SHA256: hex.EncodeToString(digest.Sum(nil))}, content.Bytes(), nil
 }
 
 func (manager *rootManager) Hash(ctx context.Context, handle, logicalPath string) (FileHashResponse, error) {

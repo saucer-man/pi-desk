@@ -562,7 +562,6 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (info.isDirectory()) {if(!inside(w.path,path))throw new Error("工作区外仅支持文件预览，不支持目录浏览");const entries = await readdir(path, { withFileTypes: true }); json(res, { path: relative(w.path, path), entries: entries.filter(e => !e.isSymbolicLink()).map(e => ({ name: e.name, directory: e.isDirectory(), path: relative(w.path, join(path, e.name)) })).sort((a,b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)) }); return; }
     if(!info.isFile())throw new Error("仅支持普通文件预览");
     const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size};
-    if (info.size > 2 * 1024 * 1024) {json(res,{...metadata,unsupported:"文件超过 2 MiB 预览上限"});return;}
     const content=await readFile(path),binary=binaryPreview(path,content);
     if(binary){json(res,{...metadata,...binary});return;}
     try{const text=new TextDecoder("utf-8",{fatal:true}).decode(content);if(text.includes("\0"))throw new Error();let html:string|undefined;if(/\.html?$/i.test(path)){const token=[...runtime.htmlPreviews].find(([,file])=>file===path)?.[0]||randomUUID();runtime.htmlPreviews.set(token,path);if(runtime.htmlPreviews.size>128)runtime.htmlPreviews.delete(runtime.htmlPreviews.keys().next().value!);html=`/preview/${token}/${encodeURIComponent(basename(path))}`;}json(res,{...metadata,text,html});}catch{json(res,{...metadata,unsupported:"此文件格式暂不支持预览"});}return;

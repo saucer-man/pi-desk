@@ -2,7 +2,8 @@
 import { createServer, type IncomingMessage } from "node:http";
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
-import { mkdirSync, watch } from "node:fs";
+import { createReadStream, mkdirSync, watch } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { isIP, isIPv6, type AddressInfo } from "node:net";
 import { networkInterfaces } from "node:os";
@@ -101,8 +102,9 @@ const server = createServer(async (req, res) => {
       const [, ,token,...parts]=url.pathname.split("/"),file=runtime.htmlPreviews.get(token);if(!file||!["GET","HEAD"].includes(req.method||"")){res.writeHead(404).end();return;}
       const folder=dirname(file),target=await realpath(resolve(folder,decodeURIComponent(parts.join("/"))));
       if(!inside(folder,target)||!mime[extname(target).toLowerCase()]||!(await stat(target)).isFile()){res.writeHead(403).end();return;}
-      if((await stat(target)).size>2*1024*1024){res.writeHead(413).end();return;}
-      res.removeHeader("X-Frame-Options");res.setHeader("Access-Control-Allow-Origin","null");res.setHeader("Content-Security-Policy","sandbox allow-scripts; default-src 'self' data: blob: http: https:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: http: https:; style-src 'self' 'unsafe-inline' http: https:; frame-ancestors 'self'; object-src 'none'; base-uri 'self'");res.setHeader("Cache-Control","no-store");res.setHeader("Content-Type",mime[extname(target).toLowerCase()]);res.end(req.method==="HEAD"?undefined:await readFile(target));return;
+      res.removeHeader("X-Frame-Options");res.setHeader("Access-Control-Allow-Origin","null");res.setHeader("Content-Security-Policy","sandbox allow-scripts; default-src 'self' data: blob: http: https:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: http: https:; style-src 'self' 'unsafe-inline' http: https:; frame-ancestors 'self'; object-src 'none'; base-uri 'self'");res.setHeader("Cache-Control","no-store");res.setHeader("Content-Type",mime[extname(target).toLowerCase()]);
+      if(req.method==="HEAD")res.end();else await pipeline(createReadStream(target),res);
+      return;
     }
     if (url.pathname.startsWith("/api/")) { await api(runtime, req, res, url); return; }
     if (vite) { vite.middlewares(req, res); return; }

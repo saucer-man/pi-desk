@@ -85,6 +85,10 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   await writeFile(join(home,"remote.xlsx"),workbook);
   assert.equal((await runtime.remote.files({...w,path:remoteHome},"~/remote.xlsx")).excel,workbook.toString("base64"));
   await assert.rejects(runtime.remote.files(w,"~/remote.xlsx"),/路径超出远端工作区/);
+  const largeText="a".repeat(16*1024*1024-1)+"跨块末尾";
+  await writeFile(join(project,"large.txt"),largeText);
+  assert.equal((await runtime.remote.files(w,"large.txt")).text,largeText);
+  await assert.rejects(runtime.remote.content(w,"large.txt"),/REMOTE_OUTPUT_LIMIT/);
   assert.match(JSON.stringify(await invoke("bash",{command:"sleep 0.1; printf timeout-seconds-ok",timeout:2})),/timeout-seconds-ok/);
   const role={id:"Remote reviewer",name:"Remote reviewer",prompt:"SSH role preamble fixture"};
   runtime.saveRole(role.id,role);await runtime.selectRole(record.id,role.id);
