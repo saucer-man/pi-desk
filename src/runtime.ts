@@ -382,7 +382,7 @@ export class Runtime {
     return role.id;
   }
   saveRole(id: string | undefined, role?: ConversationRole) {
-    const preferences = this.store.state.preferences, previous = preferences.roles;
+    const preferences = this.store.state.preferences, previous = preferences.roles, defaultRoleId = preferences.defaultRoleId;
     const builtin = id === "default";
     if (role && !builtin && (role.name === "default" || role.name === "默认角色" || previous?.some(item => item.id === role.name && item.id !== id))) throw Error("角色名称已被使用");
     const sessions = id ? this.store.state.sessions.filter(record => record.roleId === id || (builtin && !record.roleId && !record.parentId)) : [];
@@ -390,10 +390,12 @@ export class Runtime {
     if (index < 0 && role) roles.push(role);
     if (index >= 0) roles.splice(index, 1, ...(role ? [role] : []));
     preferences.roles = roles;
+    if (id && id === defaultRoleId) preferences.defaultRoleId = role?.id;
     if (!builtin) for (const record of sessions) record.roleId = role?.id ?? (record.parentId ? "default" : undefined);
     try { this.changed(); }
     catch (error) {
       preferences.roles = previous;
+      preferences.defaultRoleId = defaultRoleId;
       if (!builtin) for (const record of sessions) record.roleId = id;
       throw error;
     }
@@ -474,12 +476,13 @@ export class Runtime {
       if (live) live.resourcesStale = true;
     }
   }
-  create(workspaceId: string, mode: Mode, extra: Partial<SessionRecord> = {}) {
+  create(workspaceId: string, mode: Mode = this.store.state.preferences.defaultModeId ?? "standard", extra: Partial<SessionRecord> = {}) {
     this.resolveMode(extra.mode ?? mode);
     const w = this.store.state.workspaces.find(w => w.id === workspaceId);
     if (!w) throw new Error("工作区不存在");
     const now = new Date().toISOString(); const defaults = SettingsManager.create(w.remote ? join(deskDir,"ssh-workspaces",w.id) : w.path, agentDir).getSettings();
     const record: SessionRecord = { id: randomUUID(), title: "新会话", workspaceId, archived: w.archived, cwd: w.path, mode, model: defaults.defaultProvider && defaults.defaultModel ? `${defaults.defaultProvider}/${defaults.defaultModel}` : undefined, depth: 0, draft: "", createdAt: now, updatedAt: now, status: "idle", ...extra };
+    if (!record.parentId && !record.scheduledTaskId && !("roleId" in extra)) record.roleId = this.store.state.preferences.defaultRoleId;
     this.store.state.sessions.unshift(record);
     try { this.changed(record); }
     catch (error) {
@@ -1069,7 +1072,7 @@ export class Runtime {
     return results.flatMap((result,i)=>result.status==="rejected"?[`${this.store.record(idle[i]).title}：${safeError(result.reason)}`]:[]);
   }
   async draftPrompts(cwd: string, mode: string | null) {
-    const settings = sessionSettings(cwd, this.resolveMode(mode ?? "standard"));
+    const settings = sessionSettings(cwd, this.resolveMode(mode ?? this.store.state.preferences.defaultModeId ?? "standard"));
     settings.setProjectTrusted(true);
     return promptCommands(await loadPrompts(cwd, settings));
   }

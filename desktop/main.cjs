@@ -1,5 +1,5 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, shell, Tray } = require("electron");
-const { fork } = require("node:child_process");
+const { fork, spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { homedir } = require("node:os");
 const { dirname, join } = require("node:path");
@@ -182,12 +182,21 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
       downloaded = true;
     } else if (action === "install" && downloaded) {
       if (windows) {
-        // Electron's relauncher waits for this process to exit before starting the replacement.
-        Object.assign(process.env, {PI_DESK_REPLACE_FROM:diskImage.path, PI_DESK_REPLACE_TO:process.execPath, PI_DESK_USER_DATA:app.getPath("userData"), PI_DESK_UI_LANG:english?"en":"zh-CN"});
-        app.relaunch({
-          execPath:join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-          args:["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",readFileSync(join(__dirname,"replace-portable.ps1"),"utf8")]
-        });
+        // Start the installer outside Node's job so it survives app exit without a console.
+        const script = readFileSync(join(__dirname,"replace-portable.ps1"),"utf8");
+        const launcher = spawn(join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+          ["-NoProfile","-NonInteractive","-Command",`
+            $ErrorActionPreference = 'Stop'
+            $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME\\powershell.exe", '-NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script,"utf16le").toString("base64")}')
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            [void][Diagnostics.Process]::Start($info)`], {
+            windowsHide:true, stdio:"ignore",
+            env:{...process.env, ELECTRON_NO_ATTACH_CONSOLE:"1", PI_DESK_REPLACE_PID:String(process.pid), PI_DESK_REPLACE_FROM:diskImage.path,
+              PI_DESK_REPLACE_TO:process.execPath, PI_DESK_USER_DATA:app.getPath("userData"), PI_DESK_UI_LANG:english?"en":"zh-CN"}
+          });
+        const [code] = await once(launcher,"exit");
+        if (code !== 0) return { error: "无法打开安装包，请重试。" };
         installing = true;
       } else if (diskImage) {
         const error = await shell.openPath(diskImage.path);
@@ -199,6 +208,7 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
     }
     return { version: updateVersion, downloaded, diskImage: !windows && !!diskImage };
   } catch (error) {
+    if (action === "install") return { error: "无法打开安装包，请重试。" };
     if (windows && ["EACCES","EPERM","EROFS"].includes(error.code)) return {error:"请将便携版移到可写目录后重试。"};
     if (error.code === "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND") return { error: "GitHub Release 暂无适用于此平台的更新包。" };
     return { error: action === "download" ? "下载更新失败，请重试。" : "检查更新失败，请稍后重试。" };
@@ -207,7 +217,12 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
   }
 });
 
-if (!app.requestSingleInstanceLock()) {
+// Older portable updaters start Electron attached to their PowerShell console.
+if (windows && process.env.PI_DESK_REPLACE_TO === process.execPath && !process.env.ELECTRON_NO_ATTACH_CONSOLE) {
+  process.env.ELECTRON_NO_ATTACH_CONSOLE = "1";
+  app.relaunch();
+  app.exit();
+} else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on("second-instance", showWindow);

@@ -265,6 +265,31 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.keyboard.press("Escape");
   const roleSettings=await manageRoles();
   const settingsNav=roleSettings.getByRole("navigation",{name:"设置",exact:true});
+  await settingsNav.getByRole("button",{name:"MCP 管理",exact:true}).click();
+  await roleSettings.getByRole("button",{name:"新增 MCP"}).click();
+  const mcpEditor=roleSettings.getByRole("region",{name:"MCP 详情"});
+  const mcpAction=(name:string)=>mcpEditor.getByRole("button",{name,exact:true}).click();
+  const mcpJson=mcpEditor.getByLabel("MCP 配置 JSON");
+  await mcpEditor.getByLabel("启动命令").fill("node");
+  await mcpEditor.getByLabel("参数",{exact:true}).fill("server.js\npath with spaces");
+  await mcpAction("JSON");
+  assert.deepEqual(JSON.parse(await mcpJson.inputValue()),{command:"node",args:["server.js","path with spaces"]});
+  await mcpJson.fill("{");
+  await mcpAction("表单");
+  await mcpEditor.getByRole("alert").waitFor();
+  assert.equal(await mcpJson.inputValue(),"{");
+  const remoteMcp={url:`http://127.0.0.1:${(model.address() as {port:number}).port}/mcp`,headers:{Authorization:"Bearer timing-fixture-secret"},protocol:"auto"};
+  await mcpJson.fill(JSON.stringify({mcpServers:{demo:remoteMcp}}));
+  await mcpAction("表单");
+  assert.equal(await mcpEditor.getByLabel("MCP 名称").inputValue(),"demo");
+  assert.equal(await mcpEditor.getByLabel("服务地址").inputValue(),remoteMcp.url);
+  await mcpAction("JSON");
+  assert.deepEqual(JSON.parse(await mcpJson.inputValue()),remoteMcp);
+  await mcpAction("调试 MCP");
+  await mcpEditor.getByText(/连接成功/).waitFor();
+  await mcpAction("返回列表");
+  await page.getByRole("button",{name:"放弃修改",exact:true}).click();
+  await roleSettings.getByText("未发现可用的 MCP。").waitFor();
   await settingsNav.getByRole("button",{name:"外观",exact:true}).click();
   assert.equal(await roleSettings.getByRole("combobox",{name:"字体",exact:true}).innerText(),"系统 UI 字体（默认）");
   assert.match(await page.evaluate(()=>getComputedStyle(document.body).fontFamily),/^system-ui/);
@@ -295,9 +320,11 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await roleSettings.getByRole("button",{name:"返回列表",exact:true}).click();
   const modeConfig = (await request("/modes")).find((mode:any)=>mode.name==="文档模式");
   assert.deepEqual(modeConfig.plugins,["builtin:question"]);
+  await customMode.hover();
+  await customMode.locator("..").getByRole("button",{name:"设为默认",exact:true}).click();
+  await customMode.locator("..").getByText("默认",{exact:true}).waitFor();
+  assert.equal((await request("/state")).preferences.defaultModeId,modeConfig.id);
   await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
-  await modePicker.click();
-  await page.getByRole("menuitemradio",{name:"文档模式",exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('button[aria-label="运行模式"]')?.textContent?.includes("文档模式"));
   await modePicker.click();
   await page.getByRole("menuitemradio",{name:"默认模式",exact:true}).click();
@@ -326,7 +353,24 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await createRole.getByRole("button",{name:"创建角色",exact:true}).click();
   const roleDetails=roleSettings.getByLabel(`展开角色 ${roleName}`,{exact:true});
   await roleDetails.waitFor();
+  const makeDefault=roleSettings.getByRole("button",{name:"设为默认",exact:true});
+  const deleteRole=roleSettings.getByRole("button",{name:`删除角色 ${roleName}`,exact:true});
+  await page.mouse.move(0,0);
+  for(const action of [makeDefault,deleteRole])assert.equal(await action.evaluate(el=>getComputedStyle(el).opacity),"0");
+  await roleDetails.hover();
+  for(const action of [makeDefault,deleteRole])assert.equal(await action.evaluate(el=>getComputedStyle(el).opacity),"1");
+  await makeDefault.click();
+  await roleDetails.locator("..").getByText("默认",{exact:true}).waitFor();
+  assert.equal(await roleDetails.getAttribute("aria-expanded"),"true");
   await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
+  assert.match(await rolePicker.innerText(),new RegExp(roleName));
+  const otherBrowser=await browser.newPage();
+  await otherBrowser.goto(launchUrl);
+  await otherBrowser.getByRole("button",{name:"选择角色",exact:true}).filter({hasText:roleName}).waitFor();
+  await otherBrowser.getByRole("button",{name:"运行模式",exact:true}).filter({hasText:"文档模式"}).waitFor();
+  await otherBrowser.close();
+  await rolePicker.click();await defaultRole.click();
+  assert.match(await rolePicker.innerText(),/默认/);
   await page.setViewportSize({width:375,height:812});
   assert.ok((await rolePicker.boundingBox())!.x>(await modePicker.boundingBox())!.x);
   await rolePicker.click();await page.getByRole("menuitemradio",{name:roleName,exact:true}).click();
@@ -348,6 +392,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.getByRole("button",{name:"停止运行及所有子任务",exact:true}).waitFor({state:"detached"});await page.getByText("回答已收到",{exact:true}).waitFor();
   const {record:exportRecord}=await request(`/sessions/${session.id}`);
   assert.equal(exportRecord.roleId,roleName);
+  assert.equal(exportRecord.mode,"standard");
   const conversation=page.getByRole("complementary",{name:"会话导航"}).getByTitle(exportRecord.title,{exact:true});
   await conversation.click({button:"right"});
   const [download]=await Promise.all([page.waitForEvent("download"),exportItem.click()]);
@@ -479,10 +524,11 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.equal(completed.record.status,"idle");assert.ok(JSON.stringify(completed.messages.at(-1).content).includes("fork-streaming-fixture回答已收到"),"the parent completes after switching to a fork");
   for(const branch of branchFiles)assert.equal(await readFile(branch.path,"utf8"),branch.text,"later parent output never enters existing forks");
   await page.getByTitle(parent.record.title,{exact:true}).click();await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
-  await manageRoles();await roleSettings.getByRole("button",{name:`删除角色 ${roleName}`,exact:true}).click();
+  await manageRoles();await roleDetails.hover();await deleteRole.click();
   await page.getByRole("dialog",{name:"删除角色",exact:true}).getByRole("button",{name:"确认删除",exact:true}).click();
   await roleDetails.waitFor({state:"detached"});
   await defaultRoleDetails.waitFor();
+  await roleSettings.getByText("默认",{exact:true}).waitFor();
   await roleSettings.getByRole("button",{name:"关闭",exact:true}).click();
   assert.match(await rolePicker.innerText(),/默认/);
   const afterRoleDeletion=await request(`/sessions/${session.id}`);
@@ -775,6 +821,36 @@ test("composer: project file search, references, file paste, reasoning sync and 
       assert.equal(catalogs,before);assert.equal(reloads,0);
       await settings.getByRole("button",{name:"关闭",exact:true}).click();
       const reply=tab.waitForResponse(r=>r.url().endsWith("/prompt")&&r.status()===202);await button.click();await reply;
+    }finally{await tab.close();}
+  });
+  await t.test("changed files default to the turn diff and can switch to the full file",async()=>{
+    const tab=await context.newPage(),history=SessionManager.create(project,join(agent,"sessions"));
+    try{
+      const file="src/app.tsx",reply={...baseReply,errorMessage:undefined};
+      history.appendMessage({role:"user",content:"Change a file",timestamp:++retryTime});
+      history.appendMessage({...reply,stopReason:"toolUse",timestamp:++retryTime,content:[
+        {type:"toolCall",name:"write",id:"write",arguments:{path:join(project,file),content:"written version\n".repeat(100)}},
+        {type:"toolCall",name:"edit",id:"edit",arguments:{path:file}},
+        {type:"toolCall",name:"write",id:"write-doc",arguments:{path:"docs/app.tsx",content:"first\r\nsecond\r\n"}},
+        {type:"toolCall",name:"edit",id:"failed",arguments:{path:"failed.tsx"}}
+      ]});
+      for(const id of ["write","edit","write-doc","failed"])history.appendMessage({role:"toolResult",toolCallId:id,toolName:id.startsWith("write")?"write":"edit",isError:id==="failed",details:id==="edit"?{diff:"-1 before\n+1 after"}:undefined,content:[],timestamp:++retryTime});
+      history.appendMessage({...reply,stopReason:"stop",content:[{type:"text",text:"Updated."}],timestamp:++retryTime});
+      await request("/discover",{});
+      await tab.goto(url+"/?sessionId="+history.getSessionId());
+      const card=tab.getByRole("region",{name:"本轮修改文件"}),row=card.getByRole("button").first(),pane=tab.getByRole("complementary",{name:"右侧文件与浏览器面板"});
+      await row.click();
+      assert.deepEqual(await card.locator("ins,del").allTextContents(),["+101","−1","+2","−0"]);
+      const diff=pane.getByLabel("差异内容");await diff.waitFor();
+      assert.match(await diff.innerText(),/written version[\s\S]+after/);
+      assert.equal(await card.locator("details,pre").count(),0);
+      assert.deepEqual(await card.evaluate(el=>[getComputedStyle(el).borderLeftWidth,getComputedStyle(el).borderRightWidth]),["1px","1px"]);
+      const full=pane.getByRole("button",{name:"完整文件"}),content=pane.getByText("fixture content",{exact:true});
+      await full.click();await content.waitFor();
+      await pane.getByRole("button",{name:"本轮修改"}).click();await diff.waitFor();
+      await full.click();await content.waitFor();
+      await row.click();await diff.waitFor();
+      assert.equal(await pane.getByRole("tab",{name:"app.tsx"}).count(),1);
     }finally{await tab.close();}
   });
   await t.test("file layout restores only the selected preview and keeps a failed tab for retry",async()=>{

@@ -44,7 +44,8 @@ export class BrowserHost {
     if(input.action==="open"||(!id&&input.action==="navigate")){
       const url=this.url(input.url),page=await(await this.start()).newPage();
       id=this.track(page,owner);if(owner)this.activeTabs.set(owner,id);onSelect?.(id);
-      if(url!=="about:blank")await page.goto(url,{waitUntil:"domcontentloaded",timeout:20000});
+      if(url!=="about:blank")try{await page.goto(url,{waitUntil:"domcontentloaded",timeout:20000});}
+      catch(error){if(!owner)await page.close().catch(()=>{});throw error;}
       const entry=this.pages.get(id);if(entry)Object.assign(entry,{requestedUrl:url,openedUrl:page.url()});
       return {id,url:page.url()};
     }

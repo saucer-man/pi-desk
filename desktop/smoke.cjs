@@ -109,12 +109,25 @@ async function smoke() {
     await page.getByRole("button", { name: "设置", exact: true }).waitFor();
     if (win) console.log("Portable ZIP launch to usable workspace:", Math.round(performance.now() - started), "ms");
     if (!previous) {
-      await page.getByRole("heading", { name:"从想法，到实现" }).click();
+      const heading = page.getByRole("heading", { name:/从想法，到实现/ });
+      await heading.click();
       await page.keyboard.press("ControlOrMeta+f");
       const find = page.getByRole("search", { name:"搜索正文" });
       const query = find.getByRole("textbox");
       await query.fill("从想法");
       await find.getByText("1 / 1").waitFor();
+      await heading.evaluate(el => el.append(" pi-find".repeat(501)));
+      await query.fill("pi-find");
+      await find.getByText("501 / 501", { exact:true }).waitFor();
+      assert.ok(await page.evaluate(() => {
+        const [hit] = CSS.highlights.get("find-current");
+        return hit.endOffset === hit.endContainer.length;
+      }));
+      await query.press("Enter");
+      await find.getByText("1 / 501", { exact:true }).waitFor();
+      await query.press("Shift+Enter");
+      await find.getByText("501 / 501", { exact:true }).waitFor();
+      await heading.evaluate(el => el.lastChild.remove());
       await query.fill("no-such-match");
       await find.getByText("0 / 0").waitFor();
       await query.press("Escape");
@@ -234,8 +247,25 @@ async function smoke() {
     await page.getByRole("button", { name: "检查更新", exact: true }).click();
     await page.getByText("发现新版本 v" + version, { exact: true }).waitFor();
     await page.getByRole("button", { name: "下载更新", exact: true }).click();
-    const install = page.getByRole("button", { name: mac ? "打开安装包" : "重启并安装", exact: true });
+    const action = { name: mac ? "打开安装包" : "重启并安装", exact: true };
+    const install = page.getByRole("dialog", { name:"设置", exact:true }).getByRole("button", action);
     await install.waitFor({ timeout: 240000 });
+    const prompt = page.getByRole("dialog", { name: mac ? "现在打开安装包吗？" : "现在重启并安装更新吗？" });
+    // Published update checks may start from a version without the prompt.
+    const confirm = !previous || await prompt.isVisible();
+    if (confirm) {
+      const later = prompt.getByRole("button", { name:"稍后" });
+      await later.waitFor();
+      assert.ok((await prompt.innerText()).includes("v" + version));
+      assert.ok(await later.evaluate(el => el === document.activeElement));
+      await later.click();
+      await prompt.waitFor({state:"hidden"});
+      await install.click();
+      await prompt.waitFor();
+      assert.ok(await later.evaluate(el => el === document.activeElement));
+      await page.keyboard.press("Escape");
+      await prompt.waitFor({state:"hidden"});
+    }
     const appDir = dirname(executablePath);
     const file = win ? join(appDir,(await readdir(appDir)).find(name => name.startsWith(".pi-desk-update-")), "update.zip") : await desktop.evaluate(({ app }, name) => process.platform === "darwin"
       ? process.mainModule.require("node:path").join(app.getPath("userData"), name)
@@ -251,7 +281,9 @@ async function smoke() {
         process.mainModule.require("electron-updater").autoUpdater.spawnLog = () => {};
       });
       try {
-        await Promise.all([once(desktop, "close", { signal: AbortSignal.timeout(90000) }), install.click()]);
+        if (confirm) await install.click();
+        const proceed = confirm ? prompt.getByRole("button", action) : install;
+        await Promise.all([once(desktop, "close", { signal: AbortSignal.timeout(90000) }), proceed.click()]);
       } catch (error) { throw new Error(`Update handoff failed: ${error.message}\n${diagnostic}`); }
       desktop = undefined;
       if (win) {
@@ -261,8 +293,22 @@ async function smoke() {
           await new Promise(resolve=>setTimeout(resolve,500));
         }
         // Close only the newly launched copy inside this test's temporary directory.
-        execFileSync("powershell",["-NoProfile","-Command","$limit=(Get-Date).AddSeconds(60); do { $main=Get-Process | Where-Object Path -eq $env:PI_TEST_PORTABLE | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1; if($main){$main.Kill(); if($main.WaitForExit(10000)){exit 0}; exit 1}; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $limit); exit 1"],
-          {env:{...process.env,PI_TEST_PORTABLE:executablePath},stdio:"pipe"});
+        execFileSync("powershell",["-NoProfile","-Command",`
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Name ConsoleProbe -Namespace Test -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool AttachConsole(int pid);'
+          $limit = (Get-Date).AddSeconds(60)
+          do {
+            $main = Get-Process | Where-Object Path -eq $env:PI_TEST_PORTABLE | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
+            if ($main) {
+              $attached = [Test.ConsoleProbe]::AttachConsole($main.Id)
+              $main.Kill()
+              if ($attached) { throw 'Relaunched Pi Desk is attached to a console' }
+              if ($main.WaitForExit(10000)) { exit 0 }
+              exit 1
+            }
+            Start-Sleep -Milliseconds 250
+          } while ((Get-Date) -lt $limit)
+          exit 1`], {env:{...process.env,PI_TEST_PORTABLE:executablePath},windowsHide:true,stdio:"pipe"});
         const runtime = execFileSync(executablePath, [join(appDir,"resources/web.asar/dist/server.js"), "--version"],
           {env:{...env,ELECTRON_RUN_AS_NODE:"1"},encoding:"utf8"}).trim();
         assert.equal(runtime, version);

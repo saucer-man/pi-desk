@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+Wait-Process -Id $env:PI_DESK_REPLACE_PID -ErrorAction SilentlyContinue
 $archive = [IO.Path]::GetFullPath($env:PI_DESK_REPLACE_FROM)
 $exe = [IO.Path]::GetFullPath($env:PI_DESK_REPLACE_TO)
 $root = [IO.Path]::GetDirectoryName($exe)

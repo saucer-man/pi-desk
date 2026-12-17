@@ -148,14 +148,24 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   if(path==="/api/applications" && method==="GET") { json(res,(await workspaceApplications()).map(({id,name,icon})=>({id,name,icon}))); return; }
   if(resource==="workspaces" && id && action==="open" && method==="POST") {
     const w=workspace(runtime,id);if(w.remote)throw new Error("SSH 工作区请使用右侧文件面板；本地打开方式不适用于远端目录"); const data=await body(req);
-    const file=data.path!==undefined,win=process.platform==="win32";
+    const win=process.platform==="win32";
+    const requested=data.path===undefined?undefined:resolve(w.path,text(data.path).replace(/^~(?=[/\\]|$)/,homedir()));
+    let file=requested!==undefined;
+    if(requested && data.directoryOnly && !(await stat(requested).catch(()=>null))?.isDirectory()){json(res,{opened:false});return;}
     const app=file&&data.applicationId==="default"
       ? {id:"default",name:"默认应用",command:win?join(process.env.SystemRoot||"C:/Windows","System32/rundll32.exe"):process.platform==="darwin"?"/usr/bin/open":"xdg-open",prefix:win?["shell32.dll,ShellExec_RunDLL"]:[]}
       : (await workspaceApplications()).find(a=>a.id===data.applicationId);
     if(!app)throw new Error("应用未安装或不可用");
     const record=data.sessionId?runtime.store.record(text(data.sessionId,100)):undefined;if(record && record.workspaceId!==w.id)throw new Error("会话不属于当前工作区");
     let cwd=await directory(record?.cwd||w.path),target=cwd;
-    if(file){if(!["default","file-manager","cursor","vscode"].includes(app.id))throw new Error("此应用不支持打开文件");target=await realpath(resolve(w.path,text(data.path).replace(/^~(?=[/\\]|$)/,homedir())));if(!(await stat(target)).isFile())throw new Error("仅支持打开普通文件");cwd=dirname(target);}
+    if(requested){
+      if(!["default","file-manager","cursor","vscode"].includes(app.id))throw new Error("此应用不支持打开文件");
+      target=await realpath(requested);
+      const info=await stat(target);
+      file=info.isFile();
+      if(!file&&!(info.isDirectory()&&app.id==="file-manager"))throw new Error("仅支持打开普通文件");
+      cwd=file?dirname(target):target;
+    }
     const location=app.id==="file-manager"&&file?cwd:target;
     const args=[...("prefix" in app?app.prefix||[]:[]),...(app.id==="powershell"?[]:app.id==="gitbash"?[`--cd=${cwd}`]:app.id==="file-manager"&&file&&process.platform==="darwin"?["-R",target]:[location])];
     // Interactive applications must not inherit Electron's Node mode or a hidden window.
@@ -275,7 +285,9 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (data.maxRetries !== undefined && (!Number.isSafeInteger(data.maxRetries) || data.maxRetries < 0 || data.maxRetries > 100)) throw new Error("最大重试次数必须是 0–100 的整数");
     const lastWorkspaceDirectory=data.lastWorkspaceDirectory===undefined?undefined:await directory(text(data.lastWorkspaceDirectory));
     const previous=runtime.store.state.preferences;
-    runtime.store.state.preferences={...previous,...(lastWorkspaceDirectory?{lastWorkspaceDirectory}:{}),...(data.language!==undefined?{language:data.language}:{}),...(data.windowsNotifications!==undefined?{windowsNotifications:data.windowsNotifications}:{}),...(data.theme!==undefined?{theme:data.theme}:{}),...(data.maxRetries!==undefined?{maxRetries:data.maxRetries}:{})};
+    runtime.store.state.preferences={...previous,...(lastWorkspaceDirectory?{lastWorkspaceDirectory}:{}),...(data.language!==undefined?{language:data.language}:{}),...(data.windowsNotifications!==undefined?{windowsNotifications:data.windowsNotifications}:{}),...(data.theme!==undefined?{theme:data.theme}:{}),...(data.maxRetries!==undefined?{maxRetries:data.maxRetries}:{}),
+      ...(data.defaultRoleId!==undefined?{defaultRoleId:runtime.resolveRoleId(data.defaultRoleId)}:{}),
+      ...(data.defaultModeId!==undefined?{defaultModeId:runtime.resolveMode(data.defaultModeId).id}:{})};
     try{runtime.changed();}catch(error){runtime.store.state.preferences=previous;throw error;}
     if(data.maxRetries!==undefined)for(const live of runtime.live.values())live.session.settingsManager.applyOverrides({retry:{enabled:true,maxRetries:data.maxRetries}});
     json(res, runtime.store.state.preferences); return;
@@ -337,7 +349,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       }
       const workspaceId = w.id;
       const startSession = data.startSession === true && !w.archived && !runtime.store.state.sessions.some(r => r.workspaceId === workspaceId && !r.parentId);
-      const initialSessionId = startSession ? runtime.create(workspaceId, "standard").id : undefined;
+      const initialSessionId = startSession ? runtime.create(workspaceId).id : undefined;
       if (!initialSessionId && !w.remote) runtime.changed();
       json(res, {...w, initialSessionId}); return;
     }
@@ -419,14 +431,14 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   if (resource === "sessions") {
     if (!id && method === "GET") { json(res, runtime.searchSessions(text(url.searchParams.get("search") ?? "", 1000))); return; }
     if (!id && method === "POST") {
-      const data = await body(req), mode = runtime.resolveMode(data.mode);
+      const data = await body(req);
       if (data.model || data.thinking !== undefined) {
         const {models} = await runtime.models(undefined, false, data.workspaceId);
         const selected = models.find(m=>`${m.provider}/${m.id}`===data.model);
         if (!selected) throw new Error("请选择工作区中已启用且已认证的模型");
         if (data.thinking !== undefined && !selected.thinkingLevels.includes(data.thinking)) throw new Error("当前模型不支持此思考强度");
       }
-      json(res, runtime.create(text(data.workspaceId), mode.id, {...(typeof data.model === "string" && data.model ? { model: data.model } : {}),...(data.thinking!==undefined?{thinking:data.thinking}:{}),roleId:runtime.resolveRoleId(data.roleId)})); return;
+      json(res, runtime.create(text(data.workspaceId), data.mode, {...(typeof data.model === "string" && data.model ? { model: data.model } : {}),...(data.thinking!==undefined?{thinking:data.thinking}:{}),...(data.roleId!==undefined?{roleId:runtime.resolveRoleId(data.roleId)}:{})})); return;
     }
     if (!id) throw new Error("缺少会话 id"); const record = runtime.store.record(id);
     if (action === "export" && method === "GET") {
@@ -557,8 +569,10 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if (resource === "files" && id && (method === "GET"&&!action || method === "POST"&&action==="preview")) {
     const w = workspace(runtime, id); if(w.remote){json(res,await runtime.remote.files(w,method==="POST"?text((await body(req)).path):url.searchParams.get("path")||".",url.searchParams.get("search")));return;} if (url.searchParams.has("search")) { json(res, await findFiles(w.path, text(url.searchParams.get("search"), 200))); return; }
-    const requested=method==="POST"?text((await body(req)).path):url.searchParams.get("path")||".";
+    const data=method==="POST"?await body(req):undefined;
+    const requested=data?text(data.path):url.searchParams.get("path")||".";
     const path=method==="POST"?await realpath(resolve(w.path,requested.replace(/^~(?=[/\\]|$)/,homedir()))):await fileIn(w.path,requested);const info=await stat(path);
+    if(info.isDirectory()&&data?.contextMenu){json(res,{path,entries:[]});return;}
     if (info.isDirectory()) {if(!inside(w.path,path))throw new Error("工作区外仅支持文件预览，不支持目录浏览");const entries = await readdir(path, { withFileTypes: true }); json(res, { path: relative(w.path, path), entries: entries.filter(e => !e.isSymbolicLink()).map(e => ({ name: e.name, directory: e.isDirectory(), path: relative(w.path, join(path, e.name)) })).sort((a,b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)) }); return; }
     if(!info.isFile())throw new Error("仅支持普通文件预览");
     const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size};

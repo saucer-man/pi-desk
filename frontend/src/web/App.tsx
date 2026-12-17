@@ -80,17 +80,29 @@ function ResizeHandle({label,value,min,max,direction=1,onChange,className=""}:{l
 }
 function Empty({ icon: Icon, title, children }: { icon: IconComponent; title: string; children?: ReactNode }) { return <div className={classes("empty-state")}><Icon size={30} strokeWidth={1.3} /><h3>{title}</h3>{children && <div>{children}</div>}</div>; }
 const textSelected=()=>window.getSelection()?.isCollapsed===false;
-function openResource(target:LinkTarget,fresh=false) {
-  if(target.kind==="file"){window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:target.path}}));return;}
-  if(useApp.getState().state?.preferences.pluginOverrides?.["builtin:browser"]===false){useApp.getState().fail(new Error(t("浏览器插件已禁用，请在插件管理中启用 desk_browser")));return;}
+const openExternal=(url:string)=>void api("/open-url",{url}).catch(useApp.getState().fail);
+type FileRequest={workspaceId:string;path:string;diff?:string};
+function previewFile(path:string,diff?:string) {
+  window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path,diff}}));
+}
+function openResource(target:LinkTarget,workspace?:Workspace,fresh=false) {
+  if(target.kind==="file"){
+    if(!workspace||workspace.remote){previewFile(target.path);return;}
+    const session=useApp.getState().activeId;
+    void api<{opened:boolean}>(`/workspaces/${workspace.id}/open`,{applicationId:"file-manager",path:target.path,directoryOnly:true})
+      .then(({opened})=>{if(!opened&&session===useApp.getState().activeId)previewFile(target.path);}).catch(useApp.getState().fail);
+    return;
+  }
+  if(useApp.getState().state?.preferences.pluginOverrides?.["builtin:browser"]===false){openExternal(target.url);return;}
   useApp.setState(s=>({followBrowser:s.agentTab?false:s.followBrowser,browserRequest:{url:target.url,fresh,version:(s.browserRequest?.version||0)+1}}));
 }
 function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};resolve:(event:MouseEvent)=>LinkTarget|undefined;workspace?:Workspace}) {
   const app=useApp(s=>({fail:s.fail,browserEnabled:s.state?.preferences.pluginOverrides?.["builtin:browser"]!==false})),[resource,setResource]=useState<LinkTarget>(),[file,setFile]=useState<FileData>();
-  useEffect(()=>{setFile(undefined);if(resource?.kind!=="file"||!workspace)return;const controller=new AbortController();void api<FileData>(`/files/${workspace.id}/preview`,{path:resource.path},"POST",controller.signal).then(setFile).catch(error=>{if(!controller.signal.aborted)app.fail(error);});return()=>controller.abort();},[resource,workspace?.id]);
+  useEffect(()=>{setFile(undefined);if(resource?.kind!=="file"||!workspace)return;const controller=new AbortController();void api<FileData>(`/files/${workspace.id}/preview`,{path:resource.path,contextMenu:true},"POST",controller.signal).then(setFile).catch(error=>{if(!controller.signal.aborted)app.fail(error);});return()=>controller.abort();},[resource,workspace?.id]);
+  const directory=file?.entries&&!workspace?.remote;
   return <Menu label={t("文件或链接操作")} className={css["resource-menu-trigger"]} contextTarget={host} contextMenu={event=>{if(textSelected())return false;const target=resolve(event);if(!target)return false;setResource(target);return true;}}>
-    {resource&&<><MenuItem disabled={resource.kind==="web"&&!app.browserEnabled} title={resource.kind==="web"&&!app.browserEnabled?t("需要启用 desk_browser 插件"):undefined} onClick={()=>openResource(resource)}>{resource.kind==="file"?t("在右侧预览"):t("在右侧打开")}</MenuItem>
-    {resource.kind==="file"?<>{workspace&&!workspace.remote?<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>{t("远端文件不支持用本机应用打开")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={()=>void copyText(resource.path).catch(app.fail)}>{t("复制完整路径")}</MenuItem>{file?.text!==undefined&&<MenuItem onClick={()=>void copyText(file.text!).catch(app.fail)}>{t("复制文本内容")}</MenuItem>}{file?.unsupported&&<MenuLabel>{file.unsupported}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,true)}>{t("在新标签中打开")}</MenuItem><MenuItem onClick={()=>void api("/open-url",{url:resource.url}).catch(app.fail)}>{t("用系统默认浏览器打开")}</MenuItem><MenuSeparator/><MenuItem onClick={()=>void copyText(resource.url).catch(app.fail)}>{t("复制链接")}</MenuItem></>}</>}
+    {resource&&<><MenuItem disabled={resource.kind==="web"&&!app.browserEnabled} title={resource.kind==="web"&&!app.browserEnabled?t("需要启用 desk_browser 插件"):undefined} onClick={()=>openResource(resource,workspace)}>{directory?t("在资源管理器打开"):resource.kind==="file"?t("在右侧预览"):t("在右侧打开")}</MenuItem>
+    {resource.kind==="file"?<>{!directory&&(workspace&&!workspace.remote?file&&<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>{t("远端文件不支持用本机应用打开")}</MenuLabel>)}<MenuSeparator/><MenuItem onClick={()=>void copyText(resource.path).catch(app.fail)}>{t("复制完整路径")}</MenuItem>{file?.text!==undefined&&<MenuItem onClick={()=>void copyText(file.text!).catch(app.fail)}>{t("复制文本内容")}</MenuItem>}{file?.unsupported&&<MenuLabel>{file.unsupported}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,workspace,true)}>{t("在新标签中打开")}</MenuItem><MenuItem onClick={()=>openExternal(resource.url)}>{t("用系统默认浏览器打开")}</MenuItem><MenuSeparator/><MenuItem onClick={()=>void copyText(resource.url).catch(app.fail)}>{t("复制链接")}</MenuItem></>}</>}
   </Menu>;
 }
 const Markdown=memo(function Markdown({text,base,sessionId,streaming}:{text:string;base?:string;sessionId?:string;streaming?:boolean}) {
@@ -117,7 +129,9 @@ const Markdown=memo(function Markdown({text,base,sessionId,streaming}:{text:stri
   const click=(e:React.MouseEvent<HTMLDivElement>)=>{if(e.button>1)return;
     const button=(e.target as Element).closest<HTMLButtonElement>("button[data-copy-code]");
     if(button){const code=button.closest("figure")?.querySelector("pre code");if(code)void copyText(code.textContent||"").then(()=>{button.textContent=t("已复制");}).catch(useApp.getState().fail);return;}
-    const resource=target(e.target as Element);if(!resource)return;e.preventDefault();if(!textSelected())openResource(resource);};
+    const resource=target(e.target as Element);if(!resource)return;e.preventDefault();if(textSelected())return;
+    if(resource.kind==="web"&&(e.ctrlKey||e.metaKey||e.button===1))openExternal(resource.url);
+    else openResource(resource,workspace);};
   return <><div ref={host} className={classes("markdown")} onClick={click} onAuxClick={click} onKeyDown={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]"))e.preventDefault();}} onKeyUp={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]")){e.preventDefault();(e.target as HTMLElement).click();}}} {...content}/>{(!content.dangerouslySetInnerHTML||content.dangerouslySetInnerHTML.__html.includes("<a "))&&<ResourceMenu host={host} resolve={event=>target(event.target as Element)} workspace={workspace}/>}</>;
 });
 
@@ -170,27 +184,28 @@ function FindBar() {
     CSS.highlights.delete("find-match");CSS.highlights.delete("find-current");
     if(!query){setPosition(undefined);return;}
     const [current,total]=position??[0,0];
-    const target=step&&total?(current+step+total)%total:0;
+    const target=step&&total?(current+step+total)%total:Infinity;
     const pattern=new RegExp(RegExp.escape(query),"giu"),hits=new Highlight();
-    let count=0,hit:Range|undefined,first:Range|undefined;
+    const range=(node:Node,start:number)=>{
+      const r=new Range();
+      r.setStart(node,start);r.setEnd(node,start+query.length);
+      return r;
+    };
+    let count=0,selected:Node|undefined,offset=0;
     for(const root of document.querySelectorAll(`.${css.messages},.${css["file-content"]}`)){
       const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
       for(let node=walker.nextNode();node;node=walker.nextNode()){
         if(!node.parentElement?.getClientRects().length)continue;
         for(const m of node.nodeValue!.matchAll(pattern)){
-          const index=count++;
+          if(count<=target){selected=node;offset=m.index;}
           // Keep counting dense matches without allocating a DOM range for each one.
-          if(index>=500&&index!==target)continue;
-          const range=new Range();
-          range.setStart(node,m.index);range.setEnd(node,m.index+m[0].length);
-          first??=range;
-          if(index===target)hit=range;
-          hits.add(range);
+          if(count++<500)hits.add(range(node,m.index));
         }
       }
     }
-    setPosition([hit?target:0,count]);
-    hit??=first;if(!hit)return;
+    setPosition([count?Math.min(target,count-1):0,count]);
+    if(!selected)return;
+    const hit=range(selected,offset);
     CSS.highlights.set("find-match",hits);
     CSS.highlights.set("find-current",new Highlight(hit));
     for(let el=hit.startContainer.parentElement;el;el=el.parentElement){
@@ -233,7 +248,7 @@ export default function App() {
   const [renaming,setRenaming]=useState<SessionRecord>();const [renameTitle,setRenameTitle]=useState("");const [renamePending,setRenamePending]=useState(false);const [renameError,setRenameError]=useState("");
   const [removing,setRemoving]=useState<SessionRecord>();const [removePending,setRemovePending]=useState(false);const [removeError,setRemoveError]=useState("");
   const [workspaceAction,setWorkspaceAction]=useState<{id:string;kind:"rename"|"delete"|"info"}>();const [workspaceName,setWorkspaceName]=useState("");const [workspacePending,setWorkspacePending]=useState("");const [workspaceError,setWorkspaceError]=useState("");const [sshInfo,setSshInfo]=useState<{hostname:string;user:string;port:number;fingerprint:string;hostFingerprints:string[]}>();
-  const [draftMode,setDraftMode]=useState<Mode>("standard");const [fileRequest,setFileRequest]=useState<{workspaceId:string;path:string}>();
+  const [fileRequest,setFileRequest]=useState<FileRequest>();
   const [navOpen,setNavOpen]=useState(false);const [collapsed,setCollapsed]=useState(()=>localStorage.getItem("pi-desk.nav-collapsed")==="true");const [search,setSearch]=useState("");const [showSearch,setShowSearch]=useState(false);
   const [group,setGroup]=useState(()=>localStorage.getItem("pi-desk.dsh.group")==="flat"?"flat":"workspace");
   const [archiveFilter,setArchiveFilter]=useState(()=>{const value=localStorage.getItem("pi-desk.dsh.archive");return value==="all"||value==="only"?value:"hide";});
@@ -265,14 +280,14 @@ export default function App() {
   useLayoutEffect(()=>{const size=Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14));document.body.style.setProperty("--ui-font-scale",String(size/14));document.body.style.setProperty("--dsh-content-font-size",size+"px");document.body.style.setProperty("--dsh-content-font-delta",size-14+"px");applyTextFont(readTextFont());},[]);
   useEffect(()=>{const change=()=>{setWide(innerWidth>=1100);setViewport(innerWidth);};window.addEventListener("resize",change);return()=>window.removeEventListener("resize",change);},[]);
   useEffect(()=>{const q=matchMedia("(prefers-color-scheme: dark)");const apply=()=>{const dark=app.state?.preferences.theme==="dark"||app.state?.preferences.theme==="system"&&q.matches;document.documentElement.classList.toggle("dark",dark);document.body.toggleAttribute("data-ds-dark-theme",dark);document.body.dataset.codeTheme=dark?app.code.darkTheme:app.code.lightTheme;};apply();q.addEventListener("change",apply);return()=>q.removeEventListener("change",apply);},[app.state?.preferences.theme,app.code.lightTheme,app.code.darkTheme]);
-  useEffect(()=>{const files=(e:Event)=>{useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});setFileRequest({workspaceId:workspace?.id||"",path:(e as CustomEvent<{path?:string}>).detail?.path||""});setInspector(true);};window.addEventListener("pi-request-files",files);window.addEventListener("pi-open-files",files);return()=>{window.removeEventListener("pi-request-files",files);window.removeEventListener("pi-open-files",files);};},[workspace?.id]);
+  useEffect(()=>{const files=(e:Event)=>{useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});const detail=(e as CustomEvent<FileRequest>).detail;setFileRequest({workspaceId:workspace?.id||"",path:detail?.path||"",diff:detail?.diff});setInspector(true);};window.addEventListener("pi-request-files",files);window.addEventListener("pi-open-files",files);return()=>{window.removeEventListener("pi-request-files",files);window.removeEventListener("pi-open-files",files);};},[workspace?.id]);
   useEffect(()=>{document.body.dataset.codeLines=String(app.code.lineNumbers);document.body.dataset.codeWrap=String(app.code.wrap);document.body.style.setProperty("--code-font-size",app.code.fontSize+"px");},[app.code]);
   useEffect(()=>{if(app.subagentId){setInspector(true);setPanelFull(false);}},[app.subagentId]);
   useEffect(()=>{if(app.browserRequest&&app.state?.preferences.pluginOverrides?.["builtin:browser"]!==false){setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined});setInspector(true);}},[app.browserRequest]);
   const closeInspector=()=>{setInspector(false);setPanelFull(false);setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});};
   const expandWorkspace=(id:string)=>setExpandedWorkspaces(ids=>ids.includes(id)?ids:[...ids,id]);
   const openWorkspaceDialog=()=>api<string>("/workspaces/default-path").then(defaultPath=>setWorkspaceDialog({defaultPath})).catch(app.fail);
-  const createSession=async(mode:Mode="standard",target=workspace)=>{try{if(!target||target.hidden){await openWorkspaceDialog();return;}const r=await api<SessionRecord>("/sessions",{workspaceId:target.id,mode});expandWorkspace(target.id);app.setPage("workbench");await app.select(r.id);setNavOpen(false);return r;}catch(e){app.fail(e);}};
+  const createSession=async(target=workspace)=>{try{if(!target||target.hidden){await openWorkspaceDialog();return;}const r=await api<SessionRecord>("/sessions",{workspaceId:target.id});expandWorkspace(target.id);app.setPage("workbench");await app.select(r.id);setNavOpen(false);return r;}catch(e){app.fail(e);}};
   const openSettings=(tab="appearance")=>{setSettingsTab(tab);setSettings(true);setNavOpen(false);};
   const rename=(record:SessionRecord)=>{setRenaming(record);setRenameTitle(record.title);setRenameError("");};
   useEffect(()=>{const handler=()=>{if(active)rename(active);};window.addEventListener("pi-session-title",handler);return()=>window.removeEventListener("pi-session-title",handler);},[active?.id,active?.title]);
@@ -282,7 +297,6 @@ export default function App() {
   const saveWorkspace=async()=>{if(!actionWorkspace||!workspaceAction||workspacePending)return;setWorkspacePending(actionWorkspace.id);setWorkspaceError("");try{await api(`/workspaces/${actionWorkspace.id}${workspaceAction.kind==="delete"?"/remove":""}`,workspaceAction.kind==="rename"?{name:workspaceName.trim()}:{},workspaceAction.kind==="rename"?"PATCH":"POST");await app.refresh();setWorkspaceAction(undefined);}catch(e){setWorkspaceError((e as Error).message);}finally{setWorkspacePending("");}};
   const toggleSsh=async(w:Workspace)=>{setWorkspacePending(w.id);try{await api(`/workspaces/${w.id}/${w.remote?.connected?"disconnect":"reconnect"}`,{});await app.refresh();}catch(e){app.fail(e);}finally{setWorkspacePending("");}};
   const patchSession=(record:SessionRecord,data:Record<string,unknown>)=>void api(`/sessions/${record.id}`,data,"PATCH").catch(app.fail);
-  const changeMode=(value:Mode)=>{if(active)void api(`/sessions/${active.id}`,{mode:value},"PATCH").then(()=>app.refresh()).catch(app.fail);else setDraftMode(value);};
   const select=async(id:string)=>{setNavOpen(false);app.setPage("workbench");await app.select(id);};
   const pendingQuestions = app.requests.flatMap(request => {
     const chain = questionSessions(request, app.state?.sessions);
@@ -386,7 +400,7 @@ export default function App() {
       {matchingWorkspaces.map(w=><div key={w.id} className={css["workspace-group-row"]}><button type="button" className={css["workspace-row"]} aria-label={t("打开工作区 {0}", w.name)} onClick={()=>showWorkspace(w.id)}><Folder size={18}/><span>{w.name}</span></button></div>)}
       {nameMatches.map(row)}{bodyMatches.map(row)}
       {!result?<p className={css["sidebar-empty"]} role="status">{t("正在搜索正文…")}</p>:result.error?<p className={css["sidebar-empty"]} role="alert">{result.error}</p>:!matchingWorkspaces.length&&!nameMatches.length&&!bodyMatches.length&&<p className={css["sidebar-empty"]}>{t("没有匹配的工作区或会话。")}</p>}
-    </>:group==="flat"?unpinned.map(r=>row(r)):<>{listedWorkspaces.map(w=>{const workspaceSessions=unpinned.filter(r=>r.workspaceId===w.id),limit=sessionLimits[w.id]||10,expanded=expandedWorkspaces.includes(w.id);const running=app.state?.sessions.some(r=>r.workspaceId===w.id&&r.status==="running")||app.state?.schedules?.some(task=>task.workspaceId===w.id&&task.lastStatus==="running");return <section key={w.id}><div className={classes(`workspace-group-row ${w.id===workspace?.id?"active":""}`)}><button className={classes(`workspace-row ${!app.activeId&&w.id===workspace?.id?"active":""}`)} title={w.remote?`${w.remote.target}:${w.path}`:w.path} aria-label={t("{0}工作区 {1}", expanded?t("折叠"):t("展开"), w.name)} aria-expanded={expanded} onClick={()=>setExpandedWorkspaces(ids=>ids.includes(w.id)?ids.filter(id=>id!==w.id):[...ids,w.id])}>{expanded?<FolderOpen size={18}/>:<Folder size={18}/>}<span>{w.name}</span>{w.pinned&&<Pin size={12} role="img" aria-hidden={false} aria-label={t("已置顶")}/>}</button>{w.remote&&(workspacePending===w.id?<span role="status" aria-label={t("SSH 正在处理")}><LoaderCircle size={14} className={css.spin}/></span>:<span role="img" aria-label={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} title={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} className={classes(`workspace-status ${w.remote.connected?"connected":"disconnected"}`)}/>)}<Menu contextMenu label={t("工作区操作：{0}", w.name)} className={css["workspace-more"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:Boolean(workspacePending)}}><MenuItem onClick={()=>void api(`/workspaces/${w.id}`,{pinned:!w.pinned},"PATCH").catch(app.fail)}><Pin size={16}/>{w.pinned?t("取消置顶"):t("置顶工作区")}</MenuItem>{w.remote&&<><MenuItem disabled={Boolean(running&&w.remote.connected)} title={running&&w.remote.connected?t("请先停止此工作区中的任务"):undefined} onClick={()=>void toggleSsh(w)}>{w.remote.connected?<X size={16}/>:<TerminalSquare size={16}/>} {w.remote.connected?t("断开 SSH 连接"):t("连接 SSH")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"info")}><FileCode2 size={16}/>{t("查看 SSH 连接信息")}</MenuItem><MenuSeparator/></>}<MenuItem onClick={()=>void createSession("standard",w)}><Plus size={16}/>{t("新建会话")}</MenuItem><MenuItem disabled={!w.archived&&running} title={!w.archived&&running?t("请先停止此工作区中的任务"):undefined} onClick={()=>void api(`/workspaces/${w.id}`,{archived:!w.archived},"PATCH").then(()=>app.refresh()).catch(app.fail)}>{w.archived?<ArchiveOff size={16}/>:<Archive size={16}/>} {w.archived?t("恢复工作区及全部会话"):t("归档工作区及全部会话")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"rename")}><Edit size={16}/>{t("重命名")}</MenuItem><MenuItem disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>setWorkspaceDialog({defaultPath:w.path,editing:w})}><FolderOpen size={16}/>{t("修改工作区目录")}</MenuItem><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>openWorkspaceAction(w,"delete")}><Trash2 size={16}/>{t("删除工作区")}</MenuItem></Menu></div>{expanded&&<>{workspaceSessions.slice(0,limit).map(row)}{workspaceSessions.length>limit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多会话", w.name)} onClick={()=>changeSessionLimit(w.id,limit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {workspaceSessions.length-limit} {t("条）")}</Button>}{limit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的会话", w.name)} onClick={()=>changeSessionLimit(w.id,10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>}</section>;})}{unpinned.some(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId))&&<section aria-label={t("未分组会话")}><div className={css["workspace-heading"]}>{t("未分组")}</div>{unpinned.filter(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId)).map(row)}</section>}</>}{!query&&!sessions.length&&(group==="flat"||!listedWorkspaces.length)&&<p className={css["sidebar-empty"]}>{app.state?.workspaces.some(w=>!w.hidden)?t("当前筛选下没有会话。"):t("添加工作区，开始新的对话。")}</p>}</div>
+    </>:group==="flat"?unpinned.map(r=>row(r)):<>{listedWorkspaces.map(w=>{const workspaceSessions=unpinned.filter(r=>r.workspaceId===w.id),limit=sessionLimits[w.id]||10,expanded=expandedWorkspaces.includes(w.id);const running=app.state?.sessions.some(r=>r.workspaceId===w.id&&r.status==="running")||app.state?.schedules?.some(task=>task.workspaceId===w.id&&task.lastStatus==="running");return <section key={w.id}><div className={classes(`workspace-group-row ${w.id===workspace?.id?"active":""}`)}><button className={classes(`workspace-row ${!app.activeId&&w.id===workspace?.id?"active":""}`)} title={w.remote?`${w.remote.target}:${w.path}`:w.path} aria-label={t("{0}工作区 {1}", expanded?t("折叠"):t("展开"), w.name)} aria-expanded={expanded} onClick={()=>setExpandedWorkspaces(ids=>ids.includes(w.id)?ids.filter(id=>id!==w.id):[...ids,w.id])}>{expanded?<FolderOpen size={18}/>:<Folder size={18}/>}<span>{w.name}</span>{w.pinned&&<Pin size={12} role="img" aria-hidden={false} aria-label={t("已置顶")}/>}</button>{w.remote&&(workspacePending===w.id?<span role="status" aria-label={t("SSH 正在处理")}><LoaderCircle size={14} className={css.spin}/></span>:<span role="img" aria-label={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} title={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} className={classes(`workspace-status ${w.remote.connected?"connected":"disconnected"}`)}/>)}<Menu contextMenu label={t("工作区操作：{0}", w.name)} className={css["workspace-more"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:Boolean(workspacePending)}}><MenuItem onClick={()=>void api(`/workspaces/${w.id}`,{pinned:!w.pinned},"PATCH").catch(app.fail)}><Pin size={16}/>{w.pinned?t("取消置顶"):t("置顶工作区")}</MenuItem>{w.remote&&<><MenuItem disabled={Boolean(running&&w.remote.connected)} title={running&&w.remote.connected?t("请先停止此工作区中的任务"):undefined} onClick={()=>void toggleSsh(w)}>{w.remote.connected?<X size={16}/>:<TerminalSquare size={16}/>} {w.remote.connected?t("断开 SSH 连接"):t("连接 SSH")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"info")}><FileCode2 size={16}/>{t("查看 SSH 连接信息")}</MenuItem><MenuSeparator/></>}<MenuItem onClick={()=>void createSession(w)}><Plus size={16}/>{t("新建会话")}</MenuItem><MenuItem disabled={!w.archived&&running} title={!w.archived&&running?t("请先停止此工作区中的任务"):undefined} onClick={()=>void api(`/workspaces/${w.id}`,{archived:!w.archived},"PATCH").then(()=>app.refresh()).catch(app.fail)}>{w.archived?<ArchiveOff size={16}/>:<Archive size={16}/>} {w.archived?t("恢复工作区及全部会话"):t("归档工作区及全部会话")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"rename")}><Edit size={16}/>{t("重命名")}</MenuItem><MenuItem disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>setWorkspaceDialog({defaultPath:w.path,editing:w})}><FolderOpen size={16}/>{t("修改工作区目录")}</MenuItem><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>openWorkspaceAction(w,"delete")}><Trash2 size={16}/>{t("删除工作区")}</MenuItem></Menu></div>{expanded&&<>{workspaceSessions.slice(0,limit).map(row)}{workspaceSessions.length>limit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多会话", w.name)} onClick={()=>changeSessionLimit(w.id,limit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {workspaceSessions.length-limit} {t("条）")}</Button>}{limit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的会话", w.name)} onClick={()=>changeSessionLimit(w.id,10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>}</section>;})}{unpinned.some(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId))&&<section aria-label={t("未分组会话")}><div className={css["workspace-heading"]}>{t("未分组")}</div>{unpinned.filter(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId)).map(row)}</section>}</>}{!query&&!sessions.length&&(group==="flat"||!listedWorkspaces.length)&&<p className={css["sidebar-empty"]}>{app.state?.workspaces.some(w=>!w.hidden)?t("当前筛选下没有会话。"):t("添加工作区，开始新的对话。")}</p>}</div>
       </section>
     </div>
     <footer className={css["sidebar-footer"]}><Button variant="ghost" size="sm" onClick={()=>openSettings()}><Settings2 size={18}/>{t("设置")}</Button><span className={css.version} aria-label={t("版本 {0}", version)}>v{version}</span></footer></aside>
@@ -394,7 +408,7 @@ export default function App() {
     <main className={css["main-shell"]}>
     <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) var(--separator-width) ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label={t("展开侧边栏")} id="sidebar-toggle" aria-controls="session-sidebar" aria-expanded={viewport<=800?navOpen:!collapsed} className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(viewport<=800&&!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||t("新会话")}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?t("关闭右侧面板"):t("打开右侧面板")} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label={t("会话视图")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>{t("对话")}</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>{t("轨迹")}</button></div></header>
     {app.error&&<div className={css["error-banner"]} role="alert"><span>{app.error}</span><IconButton icon={X} label={t("关闭提示")} onClick={()=>useApp.setState({error:""})}/></div>}
-<Conversation questionTarget={questionTarget} workspace={workspace} mode={active?.mode||draftMode} onModeChange={changeMode} onAddWorkspace={openWorkspaceDialog} onSettings={()=>openSettings("models")} historyLimit={sessionLimits[workspace?.id||""]||10} onHistoryLimitChange={limit=>{if(workspace)changeSessionLimit(workspace.id,limit);}}/>{app.page==="trajectory"&&<Trajectory/>}</div>{inspector&&wide&&<><ResizeHandle label={t("调整右侧面板宽度")} value={rightWidth} min={280} max={panelMax} direction={-1} onChange={setPanelWidth}/>{app.subagentId?<SubagentPanel onClose={closeInspector}/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector} full={panelFull} onExpand={()=>setPanelFull(!panelFull)}/>}</>}</div></main>
+<Conversation questionTarget={questionTarget} workspace={workspace} onAddWorkspace={openWorkspaceDialog} onSettings={()=>openSettings("models")} historyLimit={sessionLimits[workspace?.id||""]||10} onHistoryLimitChange={limit=>{if(workspace)changeSessionLimit(workspace.id,limit);}}/>{app.page==="trajectory"&&<Trajectory/>}</div>{inspector&&wide&&<><ResizeHandle label={t("调整右侧面板宽度")} value={rightWidth} min={280} max={panelMax} direction={-1} onChange={setPanelWidth}/>{app.subagentId?<SubagentPanel onClose={closeInspector}/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector} full={panelFull} onExpand={()=>setPanelFull(!panelFull)}/>}</>}</div></main>
     <Dialog open={inspector&&!wide} onOpenChange={open=>{if(!open)closeInspector();}}><DialogContent className={classes("mobile-inspector")}><DialogHeader><DialogTitle>{app.subagentId?t("子 Agent 对话"):t("文件与浏览器")}</DialogTitle><DialogDescription>{app.subagentId?t("查看子任务的对话与执行进度。"):t("查看工作区文件和浏览器标签。")}</DialogDescription></DialogHeader>{app.subagentId?<SubagentPanel/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector}/>}</DialogContent></Dialog>
     <Dialog open={Boolean(renaming)} onOpenChange={open=>{if(!open&&!renamePending)setRenaming(undefined);}}><DialogContent><form onSubmit={e=>{e.preventDefault();void saveName();}}><DialogHeader><DialogTitle>{t("重命名会话")}</DialogTitle><DialogDescription>{t("使用便于查找的任务名称。")}</DialogDescription></DialogHeader><Input aria-label={t("会话名称")} data-modal-autofocus maxLength={200} value={renameTitle} disabled={renamePending} onChange={e=>setRenameTitle(e.target.value)}/>{renameError&&<p className={css["inline-error"]} role="alert">{renameError}</p>}<DialogFooter><Button variant="outline" disabled={renamePending} onClick={()=>setRenaming(undefined)}>{t("取消")}</Button><Button type="submit" disabled={renamePending||!renameTitle.trim()}>{t("保存名称")}</Button></DialogFooter></form></DialogContent></Dialog>
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!removePending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除会话")}</DialogTitle><DialogDescription>{t("确认永久删除“")}{removing?.title}”{app.state?.sessions.some(r=>r.parentId===removing?.id)?t("及其所有子任务"):""}{t("？会话记录将被删除，此操作无法撤销。")}</DialogDescription></DialogHeader>{removeError&&<p className={css["inline-error"]} role="alert">{removeError}</p>}<DialogFooter><Button variant="outline" disabled={removePending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={removePending} onClick={()=>void removeSession()}>{removePending&&<LoaderCircle size={14} className={css.spin}/>}{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog>
@@ -583,8 +597,11 @@ function RecentTranscript({id,children}:{id:string;children:ReactNode}){
   return <div ref={host}>{entries.map(entry=>createPortal(entry.children,entry.node,entry.id))}</div>;
 }
 
-function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { questionTarget?: { id: string; focusAnswer?:boolean }; workspace?: Workspace; mode:Mode; onModeChange:(value:Mode)=>void; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
+function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, historyLimit, onHistoryLimitChange }: { questionTarget?: { id: string; focusAnswer?:boolean }; workspace?: Workspace; onAddWorkspace: () => void; onSettings: () => void; historyLimit:number;onHistoryLimitChange:(limit:number)=>void }) {
   const app = useApp(({traces,subagentSnapshot,...conversation})=>conversation); const snapshot = app.snapshot; const record = app.state?.sessions.find(s => s.id === app.activeId);
+  const [draftMode,setDraftMode]=useState<Mode>();
+  const mode = record?.mode ?? draftMode ?? app.state?.preferences.defaultModeId ?? "standard";
+  const onModeChange=(value:Mode)=>{if(record)void api(`/sessions/${record.id}`,{mode:value},"PATCH").then(()=>app.refresh()).catch(app.fail);else setDraftMode(value);};
   const resources = snapshot?.resources, pluginOverrides = app.state?.preferences.pluginOverrides;
   const [draftPrompts,setDraftPrompts]=useState<{key:string;items:NonNullable<typeof resources>["prompts"]}>();
   const draftPromptUrl=!app.activeId && workspace ? `/resources/${workspace.id}?view=prompts&mode=${encodeURIComponent(mode)}` : "";
@@ -623,10 +640,10 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   const [draftRoleId, setDraftRoleId] = useState<string>();
   const [changingRole, setChangingRole] = useState(false);
   const roles = app.state?.preferences.roles?.filter(role => role.id !== "default") || [];
-  const role = roles.find(role => role.id === (record ? record.roleId : draftRoleId));
+  const role = roles.find(role => role.id === (record ? record.roleId : draftRoleId ?? app.state?.preferences.defaultRoleId));
   const changeRole = async (id?: string) => {
     if (id === role?.id) return;
-    if (!record) { setDraftRoleId(id); return; }
+    if (!record) { setDraftRoleId(id ?? "default"); return; }
     setChangingRole(true);
     try {
       await api(`/sessions/${record.id}/role`, { roleId: id ?? null });
@@ -854,9 +871,9 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
       if (!targetId) {
         let creation=creating.current.get(workspace.id);
         if(!creation){
-          creation=api<SessionRecord>("/sessions",{workspaceId:workspace.id,mode,model:selectedModelId,thinking:thinkingLevel,roleId:role?.id})
+          creation=api<SessionRecord>("/sessions",{workspaceId:workspace.id,mode,model:selectedModelId,thinking:thinkingLevel,roleId:role?.id ?? null})
             .then(created=>{
-              if(stillHere()){pendingNew.current=created.id;void app.select(created.id);setDraftRoleId(undefined);}
+              if(stillHere()){pendingNew.current=created.id;void app.select(created.id);setDraftMode(undefined);setDraftRoleId(undefined);}
               return created;
             }).finally(()=>creating.current.delete(workspace.id));
           creating.current.set(workspace.id,creation);
@@ -960,14 +977,14 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
         const elapsed=index===rounds.length-1&&snapshot?.metrics.durationMs!==undefined&&end!==undefined&&Date.parse(snapshot.metrics.endedAt||"")>=end?snapshot.metrics.durationMs:start!==undefined&&end!==undefined&&end>=start?end-start:undefined;
         const duration=elapsed===undefined?"":elapsed<60000?t("{0} 秒", Math.max(1,Math.round(elapsed/1000))):t("{0} 分 {1} 秒", Math.floor(elapsed/60000), Math.floor(elapsed%60000/1000));
         const label=`${status}${finished&&duration?t("，用时 {0}", duration):""}`;
-        const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} sessionId={record?.id} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
+        const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} sessionId={record?.id} cwd={record?.cwd} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
         return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-time={round[0].timestamp} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>
           {round[0].role==="user"&&render(round[0],0)}
           {output.length>0&&<TurnOutput label={label} finished={finished} hasActivity={output.some(item=>item.activity)}>
             {output.map(({message,reply},i)=>render(message,i,!reply,finished&&reply?round:undefined))}
           </TurnOutput>}
         </div>;
-      }),[rounds,messages,busy,record?.id,record?.status,record?.outcome,snapshot?.metrics,snapshot?.execution,lastUserId,calls,results]);
+      }),[rounds,messages,busy,record?.id,record?.cwd,record?.status,record?.outcome,snapshot?.metrics,snapshot?.execution,lastUserId,calls,results]);
   return <section id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench" className={classes("conversation")} hidden={app.page!=="workbench"}>
     <div className={css["message-stage"]}>
     {!loadingHistory&&<ConversationOutline key={record?.id} messages={messages} scroll={scroll} onNavigate={pauseFollow}/>}
@@ -1028,23 +1045,42 @@ function Conversation({ questionTarget, workspace, mode, onModeChange, onAddWork
   </section>;
 }
 
-function FileChanges({messages}:{messages:ChatMessage[]}) {
+function FileChanges({messages,cwd}:{messages:ChatMessage[];cwd?:string}) {
+  const root=cwd?.replaceAll("\\","/").replace(/\/?$/,"/")||"";
   const results=new Map(messages.filter(m=>m.role==="toolResult"&&!m.isError).map(m=>[m.toolCallId,m]));
-  const files=new Map<string,{path:string;edit:number;write:number;diffs:string[]}>();
+  const files=new Map<string,{edit:number;write:number;added:number;removed:number;diffs:string[]}>();
   for(const message of messages) for(const part of Array.isArray(message.content)?message.content:[]) {
-    if(part.type!=="toolCall" || !["edit","write"].includes(part.name||"") || !results.has(part.id)) continue;
-    const args=part.arguments as {path?:string;file_path?:string;content?:string};const path=args?.path||args?.file_path;if(!path)continue;
-    const key=path.replaceAll("\\","/");const file=files.get(key)||{path,edit:0,write:0,diffs:[]};
+    if(part.type!=="toolCall" || !part.id || !["edit","write"].includes(part.name||"") || !results.has(part.id)) continue;
+    const args=part.arguments as {path?:string;file_path?:string;content?:string};
+    const path=(args?.path||args?.file_path)?.replaceAll("\\","/");if(!path)continue;
+    const key=/^(?:[a-z]:\/|\/|~\/)/i.test(path)?path:root+path.replace(/^\.\//,"");
+    const file=files.get(key)||{edit:0,write:0,added:0,removed:0,diffs:[]};
     if(part.name==="edit")file.edit++;else file.write++;
-    const diff=results.get(part.id)?.details?.diff;if(diff)file.diffs.push(diff);
-    else if(part.name==="write"&&typeof args.content==="string"){
+    const diff=results.get(part.id)?.details?.diff;
+    if(diff){
+      file.diffs.push(diff);
+      file.added+=diff.match(/^\+/gm)?.length||0;
+      file.removed+=diff.match(/^-/gm)?.length||0;
+    }else if(part.name==="write"&&typeof args.content==="string"){
       const content=args.content.replace(/\r\n?/g,"\n"),lines=content?content.replace(/\n$/,"").split("\n"):[];
+      file.added+=lines.length;
       file.diffs.push(t("整文件写入内容\n@@ -0,0 +{0},{1} @@\n", lines.length?1:0, lines.length)+lines.map(line=>"+"+line).join("\n"));
     }
     files.set(key,file);
   }
   if(!files.size)return null;
-  return <section className={css["changed-files"]} aria-label={t("本轮修改文件")}><header><FileCode2 size={15}/><strong>{t("本轮修改")} {files.size} {t("个文件")}</strong></header>{[...files.values()].map(file=><details key={file.path}><summary><File size={14}/><code>{file.path}</code><span>{[file.edit?t("编辑 {0} 次", file.edit):"",file.write?t("写入 {0} 次", file.write):""].filter(Boolean).join(" · ")}</span><ChevronDown size={12}/></summary>{file.diffs.length?<Code text={file.diffs.join("\n\n")} diff/>:<p>{t("此工具记录未保存可展示的修改内容。")}</p>}</details>)}<p>{t("依据本轮成功的 edit / write 调用汇总。")}</p></section>;
+  return <section className={css["changed-files"]} aria-label={t("本轮修改文件")}>
+    <header>{files.size===1?t("已修改 1 个文件"):t("已修改 {0} 个文件",files.size)}</header>
+    {[...files].map(([path,file])=>{
+      const parts=(path.startsWith(root)?path.slice(root.length):path).split("/"),name=parts.pop();
+      const actions=[file.edit?t("编辑 {0} 次",file.edit):"",file.write?t("写入 {0} 次",file.write):""].filter(Boolean).join(" · ");
+      return <button type="button" key={path} title={path+"\n"+actions} aria-label={t("预览文件：{0}",path)} onClick={()=>previewFile(path,file.diffs.join("\n\n"))}>
+        <span>{name}</span><small>{parts.join("/")}</small>
+        <ins>+{file.added}</ins><del>−{file.removed}</del>
+        <ChevronRight size={14}/>
+      </button>;
+    })}
+  </section>;
 }
 function openSubagent(id:string) {if(useApp.getState().subagentId!==id)useApp.setState({subagentId:id,subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});}
 function SubagentEntry({ child, compact = false }: { child: SessionRecord; compact?: boolean }) {
@@ -1101,7 +1137,7 @@ function TurnOutput({label,finished,hasActivity,children}:{label:string;finished
     <div id={id} className={css["turn-output"]} data-collapsed={!expanded||undefined}>{children}</div></>;
 }
 const messageTime=new Intl.DateTimeFormat(document.documentElement.lang,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
-const Message=memo(function Message({message,execution,footer,busy,calls,results,sessionId,readOnly,canResend,activityOnly}:{message:DisplayMessage;execution?:ExecutionState;footer?:ChatMessage[];busy?:boolean;calls:Map<string,Content>;results:Map<string,ChatMessage>;sessionId?:string;readOnly?:boolean;canResend?:boolean;activityOnly?:boolean}) {
+const Message=memo(function Message({message,execution,footer,busy,calls,results,sessionId,cwd,readOnly,canResend,activityOnly}:{message:DisplayMessage;execution?:ExecutionState;footer?:ChatMessage[];busy?:boolean;calls:Map<string,Content>;results:Map<string,ChatMessage>;sessionId?:string;cwd?:string;readOnly?:boolean;canResend?:boolean;activityOnly?:boolean}) {
   const [copied,setCopied]=useState(false);const [action,setAction]=useState<"edit"|"delete"|"exclude">();const [text,setText]=useState("");const [pending,setPending]=useState(false);const [error,setError]=useState("");
   const parts:Content[]=typeof message.content==="string"?[{type:"text",text:message.content}]:message.content||[];
   const streaming=execution?.streaming?.timestamp===message.timestamp?execution?.streaming:undefined;
@@ -1112,12 +1148,12 @@ const Message=memo(function Message({message,execution,footer,busy,calls,results
   if(message.role==="toolResult")return calls.has(message.toolCallId||"")?null:<ToolCall result={message}/>;
   return <article data-activity-only={activityOnly||undefined} className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId} streaming={Boolean(streaming)}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>{t("思考过程")}<ChevronDown size={12}/></summary><Markdown text={part.thinking||""} sessionId={sessionId}/></details>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt={t("消息附件")}/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> {t("· 连续出现")} {message.errorCount} {t("次")}</small>}</p>}</div>
     {message.manuallyExcluded&&<p className={css["excluded-note"]}>{t("已从上下文排除")}</p>}
-    {footer&&<FileChanges messages={footer}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?t("用户消息操作"):t("回复操作")}><IconButton icon={copied?Check:Copy} label={copied?t("已复制"):t("复制")} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label={t("编辑")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label={t("删除")} disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label={t("从上下文中排除")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={t("从此{0}创建分支", noun)} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{messageTime.format(message.timestamp)}</time>}</span></div>}
+    {footer&&<FileChanges messages={footer} cwd={cwd}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?t("用户消息操作"):t("回复操作")}><IconButton icon={copied?Check:Copy} label={copied?t("已复制"):t("复制")} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label={t("编辑")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label={t("删除")} disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label={t("从上下文中排除")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={t("从此{0}创建分支", noun)} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{messageTime.format(message.timestamp)}</time>}</span></div>}
     {action&&<Dialog open onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?t("编辑{0}", noun):action==="delete"?t("删除{0}", noun):t("从上下文中排除")}</DialogTitle><DialogDescription>{action==="edit"?canResend?t("保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。"):t("保存后，后续轮次将使用修改后的内容，不会自动重新执行。"):action==="delete"?t("从当前对话及后续上下文移除这条{0}。Pi 原始历史记录仍会保留。", noun):t("保留这条{0}在页面中的显示，后续模型请求不再使用它。", noun)}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={t("{0}内容", noun)} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>{t("取消")}</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?t("正在保存…"):action==="edit"?t("保存修改"):action==="delete"?t("确认删除"):t("确认排除")}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>{t("保存并重发")}</Button>}</DialogFooter></DialogContent></Dialog>}
   </article>;
 }, (a,b)=>{
   if(a.message!==b.message || a.busy!==b.busy || a.activityOnly!==b.activityOnly || a.canResend!==b.canResend ||
-    a.readOnly!==b.readOnly || a.sessionId!==b.sessionId)return false;
+    a.readOnly!==b.readOnly || a.sessionId!==b.sessionId || a.cwd!==b.cwd)return false;
   if(a.footer!==b.footer && (!a.footer || !b.footer || a.footer.length!==b.footer.length || a.footer.some((m,i)=>m!==b.footer![i])))return false;
   const m=a.message;
   if(m.role==="toolResult")return a.calls.has(m.toolCallId||"")===b.calls.has(m.toolCallId||"");
@@ -1297,10 +1333,10 @@ function BrowserPanel({tab,onTabs,onCapture}:{tab:BrowserTab;onTabs:(tabs:Browse
     </div>
   </section>;
 }
-function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onBrowserCapture}:{workspace?:Workspace;onBrowserCapture:(capture:ComposerCapture)=>void;onClose?:()=>void;onExpand?:()=>void;full?:boolean;request?:{workspaceId:string;path:string};onRequestHandled?:()=>void}) {
+function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onBrowserCapture}:{workspace?:Workspace;onBrowserCapture:(capture:ComposerCapture)=>void;onClose?:()=>void;onExpand?:()=>void;full?:boolean;request?:FileRequest;onRequestHandled?:()=>void}) {
   const app=useApp(),browserEnabled=app.state?.preferences.pluginOverrides?.["builtin:browser"]!==false;
   const [selectedPanel,setPanel]=useState("start"),[filesOpen,setFilesOpen]=useState(false),[browsers,setBrowsers]=useState<BrowserTab[]>([]);
-  const [files,setFiles]=useState<(FileData&{id:string;version:number})[]>([]),[active,setActive]=useState(""),[directories,setDirectories]=useState<Record<string,FileData>>({}),[expanded,setExpanded]=useState<string[]>([]),[fileView,setFileView]=useState("preview"),[error,setError]=useState(""),[pending,setPending]=useState(false),[loadingDirs,setLoadingDirs]=useState<string[]>([]),[ready,setReady]=useState("");
+  const [files,setFiles]=useState<(FileData&{id:string;version:number;diff?:string;showDiff?:boolean})[]>([]),[active,setActive]=useState(""),[directories,setDirectories]=useState<Record<string,FileData>>({}),[expanded,setExpanded]=useState<string[]>([]),[fileView,setFileView]=useState("preview"),[error,setError]=useState(""),[pending,setPending]=useState(false),[loadingDirs,setLoadingDirs]=useState<string[]>([]),[ready,setReady]=useState("");
   const connected=!workspace?.remote||workspace.remote.connected;
   const openingFile=request?.path&&workspace?.id===request.workspaceId;
   const lastBrowser=browserEnabled?browsers.at(-1):undefined;
@@ -1317,7 +1353,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     }
     const controller=new AbortController();
     const opening=api<{tabs:(BrowserTab&{owned:boolean})[]}>("/browser",undefined,"GET",controller.signal).then(status=>request.url?(!request.fresh&&status.tabs.find(t=>t.url===request.url||t.requestedUrl===request.url))||api<BrowserTab>("/browser",{action:"open",url:request.url},"POST",controller.signal):undefined);
-    void opening.then(tab=>{if(!controller.signal.aborted&&tab)showBrowser(tab);}).catch(e=>{if(!controller.signal.aborted)app.fail(e);}).finally(()=>{if(!controller.signal.aborted&&useApp.getState().browserRequest===request)useApp.setState({browserRequest:undefined});});return()=>controller.abort();
+    void opening.then(tab=>{if(!controller.signal.aborted&&tab)showBrowser(tab);}).catch(e=>{if(!controller.signal.aborted)request.url?openExternal(request.url):app.fail(e);}).finally(()=>{if(!controller.signal.aborted&&useApp.getState().browserRequest===request)useApp.setState({browserRequest:undefined});});return()=>controller.abort();
   },[app.browserRequest,browserEnabled]);
   useEffect(()=>{if(!browserEnabled&&panel.startsWith("browser:"))setPanel("start");},[browserEnabled,panel]);
   const file=files.find(f=>f.id===active),path=file?.path||"",isMarkdown=/\.(?:md|markdown|mdown)$/i.test(path),isHtml=/\.html?$/i.test(path);
@@ -1333,7 +1369,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   const loadDirectory=async(path:string)=>{if(!workspace)return;const generation=epoch.current;setLoadingDirs(value=>[...value,path]);try{const result=await list(path);if(generation===epoch.current)setDirectories(value=>({...value,[result.path]:result}));}catch(e){if(generation===epoch.current){lastPath.current=path;setError((e as Error).message);}}finally{if(generation===epoch.current)setLoadingDirs(value=>value.filter(p=>p!==path));}};
   useEffect(()=>{if(!showTree||!path||!workspace||/^(?:[A-Za-z]:|\/)/.test(path))return;const parts=path.split("/").slice(0,-1),parents=parts.map((_,i)=>parts.slice(0,i+1).join("/"));setExpanded(value=>[...new Set([...value,...parents])]);},[showTree,path,workspace?.id]);
   useEffect(()=>{if(showTree)previewTree.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({block:"nearest"});},[showTree,active,directories]);
-  const open=async(target:string)=>{
+  const open=async(target:string,{diff,showDiff=Boolean(diff)}:{diff?:string;showDiff?:boolean}={})=>{
     if(!workspace)return;
     const generation=epoch.current,token=++selection.current;
     lastPath.current=target;setError("");setPending(true);setPanel(target?"file":"files");
@@ -1347,7 +1383,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
         setExpanded(value=>[...new Set([...value,...data.path.split("/").map((_,i)=>data.path.split("/").slice(0,i+1).join("/"))])]);
       }else{
         const existing=current||files.find(f=>f.path===data.path);
-        const item={...data,id:existing?.id||localId(),version:Date.now()};
+        const item={...data,id:existing?.id||localId(),version:Date.now(),diff,showDiff};
         setFiles(value=>existing?value.map(f=>f.id===existing.id?item:f):[...value,item]);setActive(item.id);
         if(!existing&&/\.html?$/i.test(data.path))setFileView("preview");
       }
@@ -1356,7 +1392,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
       const message=(e as Error).message;
       if(!target)setError(message);
       else{
-        const item={path:target,id:current?.id||localId(),version:-1,error:message};
+        const item={path:target,id:current?.id||localId(),version:-1,error:message,diff,showDiff};
         setFiles(value=>current?value.map(f=>f.id===current.id?item:f):[...value,item]);setActive(item.id);
       }
     }finally{if(generation===epoch.current&&token===selection.current)setPending(false);}
@@ -1380,7 +1416,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   },[panel,showTree,ready,expanded,connected,pending]);
   const saveLayout=(tabs=files,selectedPath=path)=>{if(workspace&&ready===workspace.id)localStorage.setItem("pi-desk.layout."+workspace.id,JSON.stringify({tab:"files",paths:tabs.map(f=>f.path).slice(-20),active:selectedPath,view:fileView,expanded}));};
   useEffect(()=>saveLayout(),[workspace?.id,ready,files,active,fileView,expanded]);
-  useEffect(()=>{if(request&&request.workspaceId===workspace?.id&&ready===workspace.id){if(!request.path){setFilesOpen(true);setPanel("files");}void open(request.path);onRequestHandled?.();}},[request,ready,workspace?.id]);
+  useEffect(()=>{if(request&&request.workspaceId===workspace?.id&&ready===workspace.id){if(!request.path){setFilesOpen(true);setPanel("files");}void open(request.path,request);onRequestHandled?.();}},[request,ready,workspace?.id]);
   const absolute=path&&workspace?(resolveLink(path,workspace.path) as {path?:string})?.path||path:workspace?.path||"";
   const shownPath=workspace?.path.includes("\\")?absolute.replace(/\//g,"\\"):absolute;
   const closeFile=(id:string)=>{
@@ -1394,6 +1430,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     const tab=files.find(f=>f.id===id);
     if(!connected&&(!id||tab?.version===0))void open(tab?.path||"");
   };
+  const activeDiff=panel==="file"&&!pending&&file?.showDiff&&file.diff;
   const previewError=error||(panel==="file"&&(file?.error||(!connected&&!pending&&file?.version===0&&t("SSH 未连接，连接后可浏览远端文件。"))));
   const tree=(directory:string):ReactNode=><ul className={css["file-tree"]}>{directories[directory]?.entries?.map(entry=><li key={entry.path}><button className={classes(`file-row ${entry.path===path?"file-row-active":""}`)} title={entry.path} data-resource-path={entry.directory?undefined:entry.path} aria-current={entry.path===path?"true":undefined} aria-expanded={entry.directory?expanded.includes(entry.path):undefined} aria-busy={loadingDirs.includes(entry.path)} onClick={()=>{setError("");if(entry.directory){if(!connected&&!expanded.includes(entry.path)&&!directories[entry.path])void loadDirectory(entry.path);setExpanded(value=>value.includes(entry.path)?value.filter(p=>p!==entry.path):[...value,entry.path]);}else void open(entry.path);}}>{entry.directory&&<ChevronRight size={12} className={css["folder-chevron"]}/>} {loadingDirs.includes(entry.path)?<LoaderCircle size={16} className={css.spin}/>:entry.directory?(expanded.includes(entry.path)?<FolderOpen size={16}/>:<Folder size={16}/>):<File size={16}/>}<span>{entry.name}</span></button>{entry.directory&&expanded.includes(entry.path)&&(directories[entry.path]?tree(entry.path):!loadingDirs.includes(entry.path)&&<p className={css["file-tree-note"]}>{t("无法读取目录，请刷新后重试。")}</p>)}</li>)}{directories[directory]?.entries?.length===0&&<li className={css["file-tree-note"]}>{t("空文件夹")}</li>}</ul>;
   return <aside ref={inspectorRef} className={css.inspector} aria-label={t("右侧文件与浏览器面板")} onKeyDown={e=>{if(e.key==="Escape"&&panel==="file"&&showTree){e.preventDefault();e.stopPropagation();setShowTree(false);document.getElementById(treeId+"-toggle")?.focus();}}}><div className={css["document-header"]}><div className={css["document-tabs"]} ref={tabList} role="tablist" aria-label={t("工具标签")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const tabs=[...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')],index=tabs.indexOf(e.target as HTMLButtonElement),next=e.key==="Home"?0:e.key==="End"?tabs.length-1:(index+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].click();tabs[next].focus();}}>
@@ -1403,8 +1440,8 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     {browserEnabled&&browsers.map(tab=><div key={tab.id} className={browser?.id===tab.id?css.active:""}><button role="tab" aria-selected={browser?.id===tab.id} tabIndex={browser?.id===tab.id?0:-1} title={tab.url} onClick={()=>{useApp.setState({followBrowser:tab.id===app.agentTab});setPanel(`browser:${tab.id}`);}}><LayoutPanelLeft size={15}/><span>{tab.title||t("新建浏览器")}</span></button><IconButton icon={X} label={t("关闭浏览器：{0}", tab.title||t("新建浏览器"))} onClick={()=>void closeBrowser(tab.id)}/></div>)}
     </div><Menu label={t("打开工具")} className={css["document-add"]} trigger={<Plus size={16}/>}>{app.agentTab&&browserEnabled&&<MenuItem selected={app.followBrowser!==false} onClick={()=>useApp.setState({followBrowser:true,browserRequest:{id:app.agentTab,version:Date.now()}})}>{t("跟随 Agent 浏览器")}</MenuItem>}<MenuItem disabled={!workspace} onClick={()=>select("")}><FolderOpen size={16}/>{t("工作区文件")}</MenuItem>{browserEnabled&&<MenuItem disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={16}/>{t("新建浏览器")}</MenuItem>}</Menu><div className={css["document-actions"]}>{onExpand&&<IconButton icon={Expand} label={full?t("还原右侧面板"):t("最大化右侧面板")} onClick={onExpand}/>} {onClose&&<IconButton icon={PanelRightClose} label={t("收起右侧面板")} onClick={onClose}/>}</div></div>
     {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label={t("开始")}><div className={css["inspector-start-actions"]}><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>{t("工作区文件")}</strong><small>{t("浏览会话工作区的文件")}</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>{t("新建浏览器")}</strong><small>{t("打开网页，与 Agent 协同操作")}</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers} onCapture={onBrowserCapture}/>:!workspace?<Empty icon={FolderOpen} title={t("尚未选择工作区")}/>:<>
-    <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.name:path}</span>{panel==="file"&&path&&<small>{file?.pdf?"PDF":file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>}<IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?t("隐藏目录树"):t("显示目录树")} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>{if(!connected&&!showTree&&!directories[""])void loadDirectory("");setShowTree(!showTree);}}/></>}</div>
-    <div className={css["file-preview-body"]}>{previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.office!==undefined?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} base64={file.office}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
+    <div className={css["document-path"]}><span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.name:path}</span>{panel==="file"&&path&&(file?.diff?<Button size="sm" variant="ghost" className={css["diff-toggle"]} disabled={pending} onClick={()=>setFiles(tabs=>tabs.map(tab=>tab.id===file.id?{...tab,showDiff:!tab.showDiff}:tab))}>{file.showDiff?t("完整文件"):t("本轮修改")}</Button>:<small>{file?.pdf?"PDF":file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>)}<IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path,file);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&!activeDiff&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<><OpenWith workspace={workspace} filePath={path}/><IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?t("隐藏目录树"):t("显示目录树")} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>{if(!connected&&!showTree&&!directories[""])void loadDirectory("");setShowTree(!showTree);}}/></>}</div>
+    <div className={css["file-preview-body"]}>{activeDiff?<section className={css["file-content"]} role="tabpanel" aria-label={t("本轮修改")}><Code text={activeDiff} diff/></section>:previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current,file)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.office!==undefined?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} base64={file.office}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdf?<PdfPreview base64={file.pdf}/>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
     {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label={t("目录树")}>{tree("")}</aside>}</div>
     </>}<ResourceMenu host={inspectorRef} workspace={workspace} resolve={event=>{const row=(event.target as Element).closest<HTMLElement>("[data-resource-path]");return row&&workspace?resolveLink(row.dataset.resourcePath!,workspace.path):undefined;}}/></aside>;
 }
@@ -1528,6 +1565,10 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
   const [updateAction,setUpdateAction]=useState<UpdateAction>("check");
   const [updating,setUpdating]=useState(false);
   const [diskImage,setDiskImage]=useState(false);
+  const [confirmInstall,setConfirmInstall]=useState(false);
+  const updateLabel=diskImage && updateAction==="install" ? t("打开安装包") : updateActionLabel[updateAction];
+  const downloaded=release && updateAction==="install" ? (diskImage ? t("{0} 已下载。打开安装包后，Pi Desk 将退出。将新版本拖入「应用程序」完成更新。",release.tag) : t("{0} 已下载。重启会暂停正在运行的任务。",release.tag)) : "";
+  const status=updateStatus||downloaded;
   const desktopUpdate=(window as Window & {piDeskUpdate?:(action:UpdateAction)=>Promise<{version?:string;downloaded?:boolean;diskImage?:boolean;error?:string}>}).piDeskUpdate;
   async function runUpdate() {
     setUpdating(true);
@@ -1541,7 +1582,8 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
         const tag=result.version ? `v${result.version}` : "";
         setRelease(tag ? {tag,url:`https://github.com/saucer-man/pi-desk/releases/tag/${tag}`} : undefined);
         setUpdateAction(result.downloaded ? "install" : tag ? "download" : "check");
-        setUpdateStatus(result.downloaded ? (result.diskImage ? t("{0} 已下载。打开安装包后，Pi Desk 将退出。将新版本拖入「应用程序」完成更新。", tag) : t("{0} 已下载。重启会暂停正在运行的任务。", tag)) : tag ? t("发现新版本 {0}", tag) : t("当前版本已是最新。"));
+        setUpdateStatus(result.downloaded ? "" : tag ? t("发现新版本 {0}", tag) : t("当前版本已是最新。"));
+        if(result.downloaded)setConfirmInstall(true);
       } else {
         const {latest}=await api<{latest:{tag:string;url:string}}>("/version?check=1");
         setRelease(latest);
@@ -1559,7 +1601,7 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
   const titles:Record<string,string>={appearance:t("外观"),agent:t("Agent 设置"),modes:t("模式管理"),roles:t("角色"),models:t("模型管理"),prompts:t("提示词管理"),skills:t("技能管理"),mcp:t("MCP 管理"),plugins:t("插件管理"),about:t("关于软件")};
   const size=(value:number)=>{const n=Math.max(12,Math.min(18,value));setFontSize(n);document.body.style.setProperty("--ui-font-scale",String(n/14));localStorage.setItem("pi-desk.font-size",String(n));document.body.style.setProperty("--dsh-content-font-size",n+"px");document.body.style.setProperty("--dsh-content-font-delta",n-14+"px");};
   const font=(value:string)=>{localStorage.setItem("pi-desk.text-font",value);applyTextFont(value);};
-  return <Dialog explicitClose open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>{t("设置")}</DialogTitle><DialogDescription className={classes("sr-only")}>{t("Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。")}</DialogDescription><nav className={classes("settings-nav")} aria-label={t("设置")}>{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
+  return <><Dialog explicitClose open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>{t("设置")}</DialogTitle><DialogDescription className={classes("sr-only")}>{t("Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。")}</DialogDescription><nav className={classes("settings-nav")} aria-label={t("设置")}>{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
     {tab==="appearance"&&<>
       <section className={css["agent-settings-section"]}><h3>{t("界面设置")}</h3>
@@ -1584,8 +1626,13 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
     {tab==="prompts"&&<ResourceManager/>}
     {tab==="plugins"&&<PluginManager/>}
     {tab==="agent"&&<><section className={css["agent-settings-section"]}><h3>{t("模型请求")}</h3><div className={css["setting-row"]}><div><label htmlFor="max-retries"><strong>{t("最大重试次数")}</strong></label><p>{t("网络失败、限流或服务暂时不可用时自动重试，耗尽后停止。默认 3 次，设为 0 不重试。")}</p></div><Input id="max-retries" style={{width:88,flexShrink:0}} type="number" min={0} max={100} step={1} required value={maxRetries} disabled={pending} onChange={e=>setMaxRetries(e.target.value)} onBlur={e=>{if(!e.currentTarget.reportValidity()){setMaxRetries(String(app.state?.preferences.maxRetries??3));return;}const value=e.currentTarget.valueAsNumber;if(value===app.state?.preferences.maxRetries)return;setPending(true);setError("");void api("/preferences",{maxRetries:value}).catch(error=>{setMaxRetries(String(app.state?.preferences.maxRetries??3));fail(error);}).finally(()=>setPending(false));}}/></div></section><section className={css["agent-settings-section"]}><h3>{t("任务通知")}</h3><div className={css["setting-row"]}><div><strong>{window.piDeskWindows?t("Windows 托盘通知"):t("浏览器通知")}</strong><p>{window.piDeskWindows?t("窗口隐藏到托盘后仍会通知。点击通知返回对应会话。"):t("页面保持打开时，其他会话完成后发送通知；关闭浏览器后可通过未读标记查看结果。")}</p></div><Button variant="outline" onClick={()=>void enableNotifications()}>{(window.piDeskWindows?app.state?.preferences.windowsNotifications:notifications)?t("关闭通知"):t("启用通知")}</Button></div></section><section className={css["agent-settings-section"]}><h3>{t("输入与会话设置")}</h3><div className={classes("setting-row")}><div><strong>{t("发送消息")}</strong><p>{t("换行不会发送；中文输入法组合期间不触发发送")}</p></div><Select aria-label={t("发送消息按键")} value={enter} onValueChange={value=>{setEnter(value);localStorage.setItem("pi-desk.enter",value);}}><option value="enter">{t("Enter 发送")}</option><option value="ctrl-enter">{t("Ctrl / ⌘ + Enter 发送")}</option></Select></div></section></>}
-    {tab==="about"&&<><div className={css["about-brand"]}><span>π</span><div><h3>Pi Desk</h3><p>{desktopUpdate ? t("桌面版") : t("Node.js + Web · Pi SDK 本地工作台")}</p></div></div><dl className={css["about-versions"]}><div><dt>{t("软件版本")}</dt><dd aria-label={t("软件版本")}>v{version}</dd></div><div><dt>{t("Pi SDK 版本")}</dt><dd aria-label={t("Pi SDK 版本")}>v{piVersion}</dd></div></dl><div className={css["settings-actions"]}><Button variant="outline" disabled={updating} onClick={()=>void runUpdate()}>{diskImage && updateAction==="install" ? t("打开安装包") : updateActionLabel[updateAction]}</Button></div><p role="status" hidden={!updateStatus}>{updateStatus}</p>{release&&<a href={release.url} target="_blank" rel="noreferrer">{t("查看发布与升级说明")}</a>}</>}
-    </div></DialogContent></Dialog>;
+    {tab==="about"&&<><div className={css["about-brand"]}><span>π</span><div><h3>Pi Desk</h3><p>{desktopUpdate ? t("桌面版") : t("Node.js + Web · Pi SDK 本地工作台")}</p></div></div><dl className={css["about-versions"]}><div><dt>{t("软件版本")}</dt><dd aria-label={t("软件版本")}>v{version}</dd></div><div><dt>{t("Pi SDK 版本")}</dt><dd aria-label={t("Pi SDK 版本")}>v{piVersion}</dd></div></dl><div className={css["settings-actions"]}><Button variant="outline" disabled={updating} onClick={()=>updateAction==="install"?setConfirmInstall(true):void runUpdate()}>{updateLabel}</Button></div><p role="status" hidden={!status}>{status}</p>{release&&<a href={release.url} target="_blank" rel="noreferrer">{t("查看发布与升级说明")}</a>}</>}
+    </div></DialogContent></Dialog>
+    {confirmInstall&&<Dialog open onOpenChange={setConfirmInstall}><DialogContent>
+      <DialogHeader><DialogTitle>{diskImage?t("现在打开安装包吗？"):t("现在重启并安装更新吗？")}</DialogTitle><DialogDescription>{downloaded}</DialogDescription></DialogHeader>
+      <DialogFooter><Button variant="outline" data-modal-autofocus onClick={()=>setConfirmInstall(false)}>{t("稍后")}</Button>
+        <Button disabled={updating} onClick={()=>{setConfirmInstall(false);void runUpdate();}}>{updateLabel}</Button></DialogFooter>
+    </DialogContent></Dialog>}</>;
 }
 function ProxySettings({provider}:{provider?:string}={}) {
   const app=useApp(),config=app.state?.preferences.proxy;
@@ -1798,6 +1845,22 @@ function SkillList() {
   if(!skills)return <p className={classes("muted")} role="status">{t("正在读取 skills…")}</p>;
   return <>{error&&!removing&&<p ref={errorRef} tabIndex={-1} className={classes("inline-error")} role="alert">{error}</p>}<p className={classes("muted")}>{t("启用设置对所有会话和子 agent 生效；正在运行的任务在本轮结束后应用新设置。")}</p>{skills.length?<div className={css["skill-list"]} aria-label={t("Skill 列表")}>{skills.map(skill=><div key={skill.path} className={css["skill-row"]}><details className={css["skill-item"]} onToggle={e=>{if(e.currentTarget.open)void expand(skill.path);}}><summary><span><strong>{skill.name}</strong><span title={skill.description}>{skill.description}</span></span><ChevronRight size={16}/></summary><div className={css["skill-detail"]}><div className={css["skill-path"]}><span>{t("路径")}</span><code>{skill.path}</code></div>{contents[skill.path]?.loading?<p className={classes("muted")} role="status">{t("正在读取内容…")}</p>:contents[skill.path]?.error?<p className={classes("inline-error")} role="alert">{contents[skill.path].error}</p>:contents[skill.path]?.text!==undefined&&<pre className={css["skill-content"]} tabIndex={0} aria-label={t("Skill 内容：{0}", skill.name)}>{contents[skill.path].text}</pre>}</div></details><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={t("启用 {0}", skill.name)} title={t("对所有会话{0} {1}", app.state?.preferences.disabledSkills?.includes(skill.name)?t("启用"):t("停用"), skill.name)} checked={changing?.name===skill.name?changing.enabled:!app.state?.preferences.disabledSkills?.includes(skill.name)} disabled={pending} onChange={e=>void mutate(skill,e.target.checked)}/></label><IconButton icon={Trash2} label={t("删除 {0}", skill.name)} disabled={pending} onClick={()=>{setRemoving(skill);setError("");setNotice("");}}/></div></div>)}</div>:<p className={classes("muted")}>{t("未发现可用的 skill。")}</p>}{notice&&<p className={classes("muted")} role="status">{notice}</p>}<Dialog open={Boolean(removing)} onOpenChange={value=>{if(!value&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除 Skill")}</DialogTitle><DialogDescription>{t("确认永久删除")} {removing?.name} {t("的技能文件？此操作无法撤销。")}</DialogDescription></DialogHeader><p className={css["skill-path"]}><code>{removing?.path}</code></p>{error&&<p ref={errorRef} tabIndex={-1} className={classes("inline-error")} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={pending} onClick={()=>removing&&void mutate(removing)}>{pending&&<LoaderCircle size={14} className={css.spin}/>}{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog></>;
 }
+function useDefaultButton(key: "defaultModeId" | "defaultRoleId", setError: (text: string) => void, setNotice: (text: string) => void) {
+  const selected = useApp(s => s.state?.preferences[key]) ?? (key === "defaultModeId" ? "standard" : "default");
+  const [saving, setSaving] = useState(false);
+  const save = async (id: string) => {
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try { await api("/preferences", { [key]: id }); }
+    catch (error) { setError((error as Error).message); }
+    finally { setSaving(false); }
+  };
+  return (id: string, name: string, disabled = false) => id === selected
+    ? <Badge className={css["default-badge"]}><Check size={14}/>{t("默认")}</Badge>
+    : <Button size="sm" variant="outline" aria-description={name} disabled={disabled || saving} onClick={() => void save(id)}>{t("设为默认")}</Button>;
+}
+
 function ModeSettings() {
   const modes = agentModes(useApp(s=>s.state?.preferences.modes));
   const workspace = useApp(s=>s.state?.workspaces.find(w=>w.id===s.workspaceId&&!w.hidden));
@@ -1807,6 +1870,7 @@ function ModeSettings() {
   const [error,setError] = useState("");
   const [notice,setNotice] = useState("");
   const [saving,setSaving] = useState(false);
+  const defaultButton = useDefaultButton("defaultModeId", setError, setNotice);
   const editing = Boolean(draft);
   const groups = [["skills","Skills"],["plugins",t("插件")],["mcp","MCP"]] as const;
   useEffect(()=>{
@@ -1845,15 +1909,19 @@ function ModeSettings() {
         mode[key].length?[mode[key].length+t(" 个 ")+label]:[]).join(" · ")||t("未选择扩展资源");
     };
     return <>
-      <div className={classes("section-heading settings-list-intro")}><p>{t("为会话和定时任务配置要加载的资源。")}</p><Button size="sm" variant="outline" onClick={()=>open()}><Plus size={14}/>{t("新建模式")}</Button></div>
+      <div className={classes("section-heading settings-list-intro")}><p>{t("为会话和定时任务配置要加载的资源。设为默认仅影响新会话。")}</p><Button size="sm" variant="outline" onClick={()=>open()}><Plus size={14}/>{t("新建模式")}</Button></div>
+      {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
       {notice&&<p className={css.muted} role="status">{notice}</p>}
       {([[modes.slice(0,2),t("内置模式")],[modes.slice(2),t("自定义模式")]] as const).map(([rows,label])=>{
         if(!rows.length)return null;
         return <section className={css["settings-list-group"]} key={label}>
           <h3>{label}</h3><div className={css["skill-list"]}>
-            {rows.map(mode=><div className={css["skill-row"]} key={mode.id}><button type="button" className={css["settings-list-row"]} onClick={()=>open(mode)}>
-              <span><strong>{modeName(mode)}</strong><span>{summary(mode)}</span></span><ChevronRight size={16} aria-hidden="true"/>
-            </button></div>)}
+            {rows.map(mode=><div className={classes("skill-row settings-item")} key={mode.id}>
+              <button type="button" className={css["settings-list-row"]} onClick={()=>open(mode)}>
+                <span><strong>{modeName(mode)}</strong><span>{summary(mode)}</span></span><ChevronRight size={16} aria-hidden="true"/>
+              </button>
+              {defaultButton(mode.id,modeName(mode))}
+            </div>)}
           </div>
         </section>;
       })}
@@ -1902,25 +1970,196 @@ function ModeSettings() {
   </form>;
 }
 
-function McpManager(){
-  const app=useApp(),workspace=app.state?.workspaces.find(w=>w.id===app.workspaceId);const [catalog,setCatalog]=useState<McpCatalog>();const [editor,setEditor]=useState<(McpDefinition&{original?:string})>();const [name,setName]=useState(""),[content,setContent]=useState(""),[pending,setPending]=useState(false),[debugging,setDebugging]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");const [result,setResult]=useState<McpDebugResult>(),[removing,setRemoving]=useState<McpSummary>(),[changing,setChanging]=useState<{name:string;scope:string;enabled:boolean}>();const [discarding,setDiscarding]=useState(false);const [nextServer,setNextServer]=useState<McpSummary|null>();const pageRef=useRef<HTMLDivElement>(null),resultRef=useRef<HTMLElement>(null);const controller=useRef<AbortController>();const errorRef=useRef<HTMLParagraphElement>(null);
-  const endpoint=`/mcp/${workspace?.id}?scope=all`;const load=async()=>setCatalog(await api<McpCatalog>(endpoint));
+function parseMcpJson(text: string): { name?: string; definition: McpDefinition["definition"] } {
+  const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value));
+  let value: unknown;
+  try { value = JSON.parse(text); }
+  catch { throw Error(t("JSON 格式有误，请检查引号、逗号和括号。")); }
+  if (!object(value)) throw Error(t("{0}必须是 JSON 对象", t("MCP 配置")));
+  if (!("mcpServers" in value)) {
+    const fields = Object.keys(value);
+    if (!fields.length || fields.some(key => key === "toolExposure" || !object(value[key]))) return { definition: value };
+  }
+  const servers = "mcpServers" in value ? value.mcpServers : value;
+  if (!object(servers) || Object.keys(servers).length !== 1) throw Error(t("请填写一个 MCP 服务的配置。"));
+  const [[name, definition]] = Object.entries(servers);
+  if (!object(definition)) throw Error(t("请填写一个 MCP 服务的配置。"));
+  return { name, definition };
+}
+
+function mcpFields(config: McpDefinition["definition"]) {
+  const http = config.url !== undefined || config.type === "http" || config.type === "streamable-http";
+  const entries = (value: unknown) => {
+    if (value === undefined) return [];
+    if (!value || typeof value !== "object" || Array.isArray(value) || Object.values(value).some(item => typeof item !== "string"))
+      throw Error(t("环境变量和请求头必须是字符串键值对。"));
+    return Object.entries(value) as [string,string][];
+  };
+  if (!http && !("command" in config) && config.type !== "stdio") throw Error(t("项目覆盖配置请使用 JSON 编辑。"));
+  if (config.args !== undefined && (!Array.isArray(config.args) || config.args.some(arg => typeof arg !== "string")))
+    throw Error(t("参数必须是字符串数组。"));
+  // Keep each transport's draft separate so switching back restores its fields.
+  const {type,command,args,cwd,env,url,headers,auth,oauth,...shared} = config;
+  const other: McpDefinition["definition"] = http ? {...shared,command:"",args:[]} : {...shared,url:""};
+  return { config, other, http, env: entries(env), headers: entries(headers) };
+}
+
+function mcpFormDefinition(form: ReturnType<typeof mcpFields>) {
+  const { http, config } = form, definition = { ...config };
+  const key = http ? "headers" : "env";
+  const pairs = form[key].filter(([k,v]) => k || v);
+  if (pairs.some(([k]) => !k.trim()) || new Set(pairs.map(([k]) => k)).size !== pairs.length)
+    throw Error(t("请填写键名，且不要重复。"));
+  if (pairs.length || key in config) definition[key] = Object.fromEntries(pairs);
+  return definition;
+}
+
+function McpManager() {
+  const app=useApp(), workspace=app.state?.workspaces.find(w=>w.id===app.workspaceId);
+  const [catalog,setCatalog]=useState<McpCatalog>(), [editor,setEditor]=useState<McpDefinition>();
+  const [name,setName]=useState(""), [draft,setDraft]=useState<ReturnType<typeof mcpFields> | string>("");
+  const [pending,setPending]=useState(false), [debugging,setDebugging]=useState(false), [error,setError]=useState(""), [notice,setNotice]=useState("");
+  const [result,setResult]=useState<McpDebugResult>(), [removing,setRemoving]=useState<McpSummary>(), [changing,setChanging]=useState<{name:string;scope:string;enabled:boolean}>();
+  const [discarding,setDiscarding]=useState(false);
+  const detailRef=useRef<HTMLElement>(null), resultRef=useRef<HTMLElement>(null), controller=useRef<AbortController>(), errorRef=useRef<HTMLParagraphElement>(null);
+  const endpoint=`/mcp/${workspace?.id}?scope=all`, load=async()=>setCatalog(await api<McpCatalog>(endpoint));
   useEffect(()=>{let alive=true;setCatalog(undefined);setError("");if(workspace)void api<McpCatalog>(endpoint).then(c=>{if(alive)setCatalog(c);}).catch(e=>{if(alive)setError(e.message);});return()=>{alive=false;controller.current?.abort();};},[endpoint,workspace?.id]);
   useEffect(()=>{if(error)errorRef.current?.focus();},[error]);
-  useEffect(()=>{const detail=pageRef.current?.querySelector<HTMLElement>(t("[aria-label=\"MCP 详情\"]"));detail?.scrollIntoView({block:"nearest"});detail?.focus({preventScroll:true});},[Boolean(editor),editor?.original,editor?.scope]);
+  useEffect(()=>{detailRef.current?.scrollIntoView({block:"start"});detailRef.current?.focus({preventScroll:true});},[Boolean(editor)]);
   useEffect(()=>{if(result){resultRef.current?.scrollIntoView({block:"start"});resultRef.current?.focus({preventScroll:true});}},[result]);
-  const leave=()=>{controller.current?.abort();setEditor(undefined);setResult(undefined);setError("");setNotice("");setDiscarding(false);setNextServer(undefined);};
-  const dirty=editor&&(name!==editor.name||content!==JSON.stringify(editor.definition,null,2));
-  const open=async(server?:McpSummary,discard=false)=>{const closing=server&&editor?.original===server.name&&editor.scope===server.scope;if(dirty&&!discard){setNextServer(closing?undefined:server||null);setDiscarding(true);return;}if(closing&&!discard){leave();return;}setDiscarding(false);setPending(true);setError("");setNotice("");setResult(undefined);try{const item=server?await api<McpDefinition>(`/mcp/${workspace!.id}?scope=${server.scope}&name=${encodeURIComponent(server.name)}`):{name:"",scope:"global" as const,source:catalog!.paths.global,definition:{command:"",args:[]},revision:""};setEditor({...item,original:server?.name});setName(item.name);setContent(JSON.stringify(item.definition,null,2));}catch(e){setError((e as Error).message);}finally{setPending(false);}};
-  const payload=()=>({scope:editor!.scope,name,original:editor!.original,definition:JSON.parse(content),revision:editor!.revision||undefined});
-  const mutate=async(data:Record<string,unknown>)=>{setPending(true);setError("");setNotice("");try{setCatalog(await api<McpCatalog>(endpoint,data));setRemoving(undefined);setNotice(data.operation==="delete"?t("已删除所选文件中的配置；同名用户配置可能恢复生效"):t("已保存。正在运行的会话将在本轮结束后应用。"));return true;}catch(e){setError((e as Error).message);return false;}finally{setPending(false);setChanging(undefined);}};
-  const save=async()=>{try{if(await mutate({operation:"save",...payload()})){const saved=await api<McpDefinition>(`/mcp/${workspace!.id}?scope=${editor!.scope}&name=${encodeURIComponent(name)}`);setEditor({...saved,original:saved.name});setContent(JSON.stringify(saved.definition,null,2));}}catch(e){setError((e as Error).message);}};
+  const leave=()=>{controller.current?.abort();setEditor(undefined);setDraft("");setResult(undefined);setError("");setNotice("");setDiscarding(false);};
+  const reset = (item: McpDefinition, json = false) => {
+    setEditor(item); setName(item.name);
+    if (!json) {
+      try { setDraft(mcpFields(item.definition)); return; }
+      catch { /* Project overrides and other JSON-only definitions stay editable. */ }
+    }
+    setDraft(JSON.stringify(item.definition,null,2));
+  };
+  const read = (scope: McpDefinition["scope"], name: string) =>
+    api<McpDefinition>(`/mcp/${workspace!.id}?scope=${scope}&name=${encodeURIComponent(name)}`);
+  const open=async(server?:McpSummary)=>{
+    setPending(true);setError("");setNotice("");setResult(undefined);
+    try { reset(server ? await read(server.scope,server.name) :
+      {name:"",scope:"global",source:catalog!.paths.global,definition:{command:"",args:[]},revision:""}); }
+    catch(e){setError((e as Error).message);} finally{setPending(false);}
+  };
+  const form = typeof draft === "string" ? undefined : draft;
+  let parsed: ReturnType<typeof parseMcpJson> | undefined, invalid = "";
+  if (editor) {
+    try { parsed = typeof draft === "string" ? parseMcpJson(draft) : {definition:mcpFormDefinition(draft)}; }
+    catch(e) { invalid = (e as Error).message; }
+  }
+  const serverName = parsed?.name ?? name;
+  const definitionJson = JSON.stringify(parsed?.definition);
+  const dirty = editor && (serverName !== editor.name || definitionJson !== JSON.stringify(editor.definition));
+  const busy = pending || debugging;
+  const clearFeedback=()=>{setError("");setNotice("");setResult(undefined);};
+  const change=(next:typeof draft)=>{clearFeedback();setDraft(next);};
+  const switchEditor=()=>{
+    if (!parsed) { setError(invalid); return; }
+    try {
+      change(form ? JSON.stringify(parsed.definition,null,2) : mcpFields(parsed.definition));
+      setName(serverName);
+    } catch(e) {setError((e as Error).message);}
+  };
+  const payload=()=>{
+    if(!parsed) throw Error(invalid);
+    if(!serverName.trim()) throw Error(t("请填写 MCP 名称。"));
+    return {scope:editor!.scope,name:serverName,original:editor!.name||undefined,definition:parsed.definition,revision:editor!.revision||undefined};
+  };
+  const mutate=async(data:Record<string,unknown>)=>{
+    setPending(true);setError("");setNotice("");
+    try {
+      setCatalog(await api<McpCatalog>(endpoint,data));
+      if(data.operation==="save")reset(await read(editor!.scope,serverName),!form);
+      setRemoving(undefined);
+      setNotice(data.operation==="delete"?t("已删除所选文件中的配置；同名用户配置可能恢复生效"):t("已保存。正在运行的会话将在本轮结束后应用。"));
+    } catch(e){setError((e as Error).message);}
+    finally{setPending(false);setChanging(undefined);}
+  };
+  const save=()=>{try{void mutate({operation:"save",...payload()});}catch(e){setError((e as Error).message);}};
   const debug=async()=>{setError("");setNotice("");setResult(undefined);const abort=new AbortController();controller.current=abort;try{const data=payload();setDebugging(true);setResult(await api<McpDebugResult>(endpoint,{operation:"debug",...data},"POST",abort.signal));}catch(e){if(abort.signal.aborted)setNotice(t("调试已停止"));else setError((e as Error).message);}finally{setDebugging(false);if(controller.current===abort)controller.current=undefined;}};
   if(!workspace)return <p className={css.muted}>{t("请先选择工作区，再管理 MCP。")}</p>;
   const feedback=<>{error&&<p ref={errorRef} tabIndex={-1} className={css["inline-error"]} role="alert">{error}</p>}{notice&&<p className={css.muted} role="status">{notice}</p>}</>;
-  const detail=editor&&<section className={css["mcp-editor"]} aria-label={t("MCP 详情")} tabIndex={-1}><Button variant="ghost" disabled={pending} onClick={()=>{if(dirty){setNextServer(undefined);setDiscarding(true);}else leave();}}><X size={15}/>{editor.original?t("收起详情"):t("取消新增")}</Button><h3>{editor.original||t("新增 MCP")}</h3><p className={css["settings-path"]}>{editor.source}</p>{!editor.original&&<label className={css["field-label"]}>{t("保存位置")}<Select aria-label={t("MCP 配置作用域")} value={editor.scope} disabled={Boolean(editor.original)||pending||debugging} onValueChange={value=>setEditor({...editor,scope:value as "global"|"project",source:catalog!.paths[value as "global"|"project"]})}><option value="global">{t("用户配置")}</option><option value="project">{t("项目配置")}</option></Select></label>}<label className={css["field-label"]}>{t("名称")}<Input aria-label={t("MCP 名称")} value={name} disabled={pending||debugging} onChange={e=>{setName(e.target.value);setResult(undefined);}} placeholder="my-mcp"/></label><label className={css["field-label"]} htmlFor="mcp-definition">{t("配置 JSON")}</label><p className={css.muted}>{t("编辑此服务在 mcp.json 中的定义；[已保存] 保留原密钥。调试使用当前编辑内容，不写入文件、不调用工具。")}</p><Textarea id="mcp-definition" aria-label={t("MCP 配置 JSON")} className={css["resource-editor"]} spellCheck={false} value={content} disabled={pending||debugging} onChange={e=>{setContent(e.target.value);setResult(undefined);}}/>{feedback}<div className={css["settings-actions"]}><Button disabled={pending||debugging||!name.trim()} onClick={()=>void save()}>{t("保存配置")}</Button>{debugging?<Button variant="outline" onClick={()=>controller.current?.abort()}>{t("停止调试")}</Button>:<Button variant="outline" disabled={pending||!name.trim()} onClick={()=>void debug()}><Workflow size={14}/>{t("调试 MCP")}</Button>}</div>{debugging&&<p role="status" className={css.muted}>{t("正在连接 MCP，最长等待 60 秒…")}</p>}{result&&<section ref={resultRef} tabIndex={-1} className={css["mcp-debug"]} aria-label={t("MCP 调试结果")}><h3>{result.error?t("调试失败"):t("连接成功")} · {result.durationMs} ms</h3>{result.error?<p className={css["inline-error"]} role="alert">{result.error}</p>:<>{result.serverInfo&&<p>{result.serverInfo.name} · {result.serverInfo.version}</p>}<h4>{t("服务说明")}</h4><pre>{result.instructions||t("此 MCP 未提供服务器说明。")}</pre><h4>{t("函数列表（")}{result.tools.length}）</h4>{!result.tools.length&&<p className={css.muted}>{t("此 MCP 未公开工具。")}</p>}{result.tools.map(tool=><details key={tool.name} className={css["mcp-tool"]}><summary>{tool.name}<ChevronRight size={14}/></summary><p>{tool.description||t("此函数未提供说明。")}</p><pre>{JSON.stringify(tool.inputSchema,null,2)}</pre></details>)}</>}</section>}</section>;
-  return <div ref={pageRef}><div className={css["section-heading"]}><p>{t("用户和项目 MCP；点击条目查看或编辑。项目同名配置优先。各模式的加载范围可在「模式管理」中设置。")}</p><div className={css["resource-controls"]}><Button variant="ghost" size="sm" disabled={pending||debugging} onClick={()=>void load().catch(e=>setError(e.message))}><RotateCcw size={14}/>{t("刷新")}</Button><Button size="sm" disabled={pending||debugging||!catalog||Boolean(editor&&!editor.original)} onClick={()=>void open()}><Plus size={14}/>{t("新增 MCP")}</Button></div></div>{editor&&!editor.original&&detail}{catalog?.errors.map((message,i)=><p className={css["inline-error"]} role="alert" key={i}>{message}</p>)}{!editor&&!removing&&feedback}{!catalog&&!error&&<p className={css.muted} role="status">{t("正在读取 MCP…")}</p>}{catalog?.servers.length?<div className={css["skill-list"]} aria-label={t("MCP 列表")}>{catalog.servers.map(server=><div className={css["skill-row"]} key={server.scope+server.name}><div className={css["skill-item"]}><button type="button" className={css["mcp-row"]} aria-label={t("{0} MCP 详情：{1}", server.scope==="global"?t("用户"):t("项目"), server.name)} aria-expanded={editor?.original===server.name&&editor.scope===server.scope} disabled={pending||debugging} onClick={()=>void open(server)}><span><strong>{server.name}</strong><span title={server.description}>{server.scope==="global"?catalog?.servers.some(s=>s.scope==="project"&&s.name===server.name)?t("用户（项目同名配置优先）"):t("用户"):server.overridden?t("项目覆盖"):t("项目")} · {server.description}</span></span><ChevronRight size={16}/></button>{editor?.original===server.name&&editor.scope===server.scope&&<div className={css["skill-detail"]}>{detail}</div>}</div><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={t("启用{0} MCP：{1}", server.scope==="global"?t("用户"):t("项目"), server.name)} checked={changing?.name===server.name&&changing.scope===server.scope?changing.enabled:server.enabled} disabled={pending||debugging||Boolean(editor)} onChange={e=>{const enabled=e.target.checked;setChanging({name:server.name,scope:server.scope,enabled});void mutate({operation:"toggle",scope:server.scope,name:server.name,enabled});}}/></label><IconButton icon={Trash2} label={t("删除{0} MCP：{1}", server.scope==="global"?t("用户"):t("项目"), server.name)} disabled={pending||debugging||Boolean(editor)} onClick={()=>{setRemoving(server);setError("");}}/></div></div>)}</div>:catalog&&<p className={css.muted}>{t("未发现可用的 MCP。")}</p>}
-    <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除 MCP")}</DialogTitle><DialogDescription>{t("删除")} {removing?.name} {t("在所选文件中的定义，不删除 MCP 程序或认证。同名用户配置可能恢复生效。")}</DialogDescription></DialogHeader><p className={css["settings-path"]}>{removing?.source}</p>{feedback}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={pending} onClick={()=>removing&&void mutate({operation:"delete",scope:removing.scope,name:removing.name})}>{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog><Dialog open={discarding} onOpenChange={setDiscarding}><DialogContent><DialogHeader><DialogTitle>{t("放弃未保存的修改？")}</DialogTitle><DialogDescription>{t("当前编辑内容尚未写入配置文件。")}</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={()=>setDiscarding(false)}>{t("继续编辑")}</Button><Button variant="destructive" onClick={()=>{const next=nextServer;leave();if(next!==undefined)void open(next||undefined,true);}}>{t("放弃修改")}</Button></DialogFooter></DialogContent></Dialog></div>;
+  if (editor) {
+    const config = form?.config;
+    const update = (patch: McpDefinition["definition"]) => change({...form!, config:{...config,...patch}});
+    const key = form?.http ? "headers" : "env";
+    const pairs = form?.[key] ?? [];
+    const pairLabel = form?.http ? t("请求头") : t("环境变量");
+    const setPairs = (values: typeof pairs) => change({...form!, [key]:values});
+    const setPair = (index:number, field:number, value:string) => {
+      const next = pairs.slice();
+      next[index] = [...next[index]];
+      next[index][field] = value;
+      setPairs(next);
+    };
+    const target = parsed?.definition.url ?? parsed?.definition.command;
+    const canSave = !busy && Boolean(serverName.trim() || invalid) && (typeof target !== "string" || Boolean(target.trim()));
+    return <section ref={detailRef} className={css["mcp-editor"]} aria-label={t("MCP 详情")} tabIndex={-1}>
+      <header>
+        <IconButton icon={ArrowLeft} label={t("返回列表")} disabled={pending} onClick={()=>dirty?setDiscarding(true):leave()}/>
+        <h3>{editor.name?t("编辑 MCP"):t("新增 MCP")}</h3>
+        <div className={css["mcp-switch"]} role="group" aria-label={t("编辑方式")}>
+          <Button size="sm" variant="ghost" aria-pressed={Boolean(form)} disabled={busy} onClick={()=>!form&&switchEditor()}><List size={14}/>{t("表单")}</Button>
+          <Button size="sm" variant="ghost" aria-pressed={!form} disabled={busy} onClick={()=>form&&switchEditor()}><span aria-hidden="true">{"{ }"}</span>JSON</Button>
+        </div>
+      </header>
+      <div className={classes("model-form-grid mcp-fields")}>
+        <label>{t("名称")}<Input aria-label={t("MCP 名称")} value={serverName} disabled={busy} readOnly={parsed?.name!==undefined}
+          placeholder="my-mcp" onChange={e=>{setName(e.target.value);clearFeedback();}}/></label>
+        <label>{t("保存位置")}<Select aria-label={t("MCP 配置作用域")} value={editor.scope} disabled={Boolean(editor.name)||busy}
+          onValueChange={value=>{const scope=value as McpDefinition["scope"];setEditor({...editor,scope,source:catalog!.paths[scope]});clearFeedback();}}>
+          <option value="global">{t("用户配置")}</option><option value="project">{t("项目配置")}</option>
+        </Select></label>
+        {form ? <>
+          <label>{t("连接方式")}<Select aria-label={t("连接方式")} value={form.http?"http":"stdio"} disabled={busy}
+            onValueChange={value=>{
+              const http = value==="http";
+              if (http!==form.http) change({...form,http,config:{...form.other,timeout:form.config.timeout},other:form.config});
+            }}>
+            <option value="stdio">{t("本地命令 (stdio)")}</option><option value="http">{t("远程服务 (HTTP)")}</option>
+          </Select></label>
+          <label>{t("超时时间（秒）")}<Input type="number" min="0" step="any" disabled={busy} value={String(config?.timeout??"")} placeholder={t("使用默认值")}
+            onChange={e=>update({timeout:e.target.value?Number(e.target.value):undefined})}/></label>
+          {form.http ? <label className={css["mcp-wide"]}>{t("服务地址")}<Input type="url" spellCheck={false} disabled={busy} placeholder="https://example.com/mcp"
+            value={String(config?.url??"")} onChange={e=>update({url:e.target.value})}/></label> : <>
+            <label>{t("启动命令")}<Input disabled={busy} spellCheck={false} placeholder="npx" value={String(config?.command??"")} onChange={e=>update({command:e.target.value})}/></label>
+            <label>{t("工作目录")}<Input disabled={busy} spellCheck={false} placeholder={t("当前工作区")} value={String(config?.cwd??"")} onChange={e=>update({cwd:e.target.value||undefined})}/></label>
+            <label className={css["mcp-wide"]}><span>{t("参数")}<small>{t("每行一个")}</small></span>
+              <Textarea aria-label={t("参数")} rows={2} disabled={busy} spellCheck={false} placeholder={"-y\n@modelcontextprotocol/server-memory"}
+                value={(config?.args as string[] | undefined)?.join("\n")??""} onChange={e=>update({args:e.target.value?e.target.value.split("\n"):[]})}/>
+            </label>
+          </>}
+          <div className={classes("mcp-wide mcp-pairs")}>
+            <div><span>{pairLabel}</span><Button size="sm" variant="ghost" disabled={busy} onClick={()=>setPairs([...pairs,["",""]])}>
+              <Plus size={14}/>{t("添加")}</Button></div>
+            {pairs.map(([k,v],i)=><div key={i}>
+              <Input aria-label={t("{0} {1} 键名",pairLabel,i+1)} placeholder={form.http?"Authorization":"API_KEY"} spellCheck={false} disabled={busy} value={k} onChange={e=>setPair(i,0,e.target.value)}/>
+              <Input aria-label={t("{0} {1} 值",pairLabel,i+1)} placeholder={t("值")} spellCheck={false} autoComplete="off" disabled={busy} value={v} onChange={e=>setPair(i,1,e.target.value)}/>
+              <IconButton icon={X} label={t("移除{0} {1}",pairLabel,i+1)} disabled={busy} onClick={()=>setPairs(pairs.filter((_,j)=>j!==i))}/>
+            </div>)}
+          </div>
+        </> : <label className={css["mcp-wide"]}>{t("配置 JSON")}
+          <Textarea id="mcp-definition" aria-label={t("MCP 配置 JSON")} className={css["resource-editor"]} spellCheck={false} value={String(draft)}
+            disabled={busy} onChange={e=>change(e.target.value)}/>
+          <span className={css.muted}>{t("支持单个服务定义、带服务名的对象或 mcpServers 配置，每次编辑一个服务。")}</span>
+        </label>}
+      </div>
+      {definitionJson?.includes("[已保存]") && <p className={css.muted}>{t("保留 [已保存] 可继续使用原密钥。")}</p>}
+      {feedback}
+      <footer>
+        <span className={css["settings-path"]} title={editor.source}><File size={14}/><span><bdi dir="ltr">{editor.source}</bdi></span></span>
+        {debugging?<Button variant="outline" onClick={()=>controller.current?.abort()}>{t("停止调试")}</Button>:<Button variant="outline" disabled={!canSave} title={t("使用当前配置检查连接和工具列表，不保存修改。")} onClick={()=>void debug()}><Workflow size={14}/>{t("调试 MCP")}</Button>}
+        <Button disabled={!canSave} onClick={save}>{t("保存配置")}</Button>
+      </footer>
+      {debugging&&<p role="status" className={css.muted}>{t("正在连接 MCP，最长等待 60 秒…")}</p>}{result&&<section ref={resultRef} tabIndex={-1} className={css["mcp-debug"]} aria-label={t("MCP 调试结果")}><h3>{result.error?t("调试失败"):t("连接成功")} · {result.durationMs} ms</h3>{result.error?<p className={css["inline-error"]} role="alert">{result.error}</p>:<>{result.serverInfo&&<p>{result.serverInfo.name} · {result.serverInfo.version}</p>}<h4>{t("服务说明")}</h4><pre>{result.instructions||t("此 MCP 未提供服务器说明。")}</pre><h4>{t("函数列表（")}{result.tools.length}）</h4>{!result.tools.length&&<p className={css.muted}>{t("此 MCP 未公开工具。")}</p>}{result.tools.map(tool=><details key={tool.name} className={css["mcp-tool"]}><summary>{tool.name}<ChevronRight size={14}/></summary><p>{tool.description||t("此函数未提供说明。")}</p><pre>{JSON.stringify(tool.inputSchema,null,2)}</pre></details>)}</>}</section>}
+      <Dialog open={discarding} onOpenChange={setDiscarding}><DialogContent><DialogHeader><DialogTitle>{t("放弃未保存的修改？")}</DialogTitle><DialogDescription>{t("当前编辑内容尚未写入配置文件。")}</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={()=>setDiscarding(false)}>{t("继续编辑")}</Button><Button variant="destructive" onClick={leave}>{t("放弃修改")}</Button></DialogFooter></DialogContent></Dialog>
+    </section>;
+  }
+  return <div><div className={css["section-heading"]}><p>{t("用户和项目 MCP；点击条目查看或编辑。项目同名配置优先。各模式的加载范围可在「模式管理」中设置。")}</p><div className={css["resource-controls"]}><Button variant="ghost" size="sm" disabled={pending||debugging} onClick={()=>void load().catch(e=>setError(e.message))}><RotateCcw size={14}/>{t("刷新")}</Button><Button size="sm" disabled={pending||debugging||!catalog} onClick={()=>void open()}><Plus size={14}/>{t("新增 MCP")}</Button></div></div>{catalog?.errors.map((message,i)=><p className={css["inline-error"]} role="alert" key={i}>{message}</p>)}{!removing&&feedback}{!catalog&&!error&&<p className={css.muted} role="status">{t("正在读取 MCP…")}</p>}{catalog?.servers.length?<div className={css["skill-list"]} aria-label={t("MCP 列表")}>{catalog.servers.map(server=><div className={css["skill-row"]} key={server.scope+server.name}><div className={css["skill-item"]}><button type="button" className={css["mcp-row"]} aria-label={t("{0} MCP 详情：{1}", server.scope==="global"?t("用户"):t("项目"), server.name)} disabled={pending||debugging} onClick={()=>void open(server)}><span><strong>{server.name}</strong><span title={server.description}>{server.scope==="global"?catalog?.servers.some(s=>s.scope==="project"&&s.name===server.name)?t("用户（项目同名配置优先）"):t("用户"):server.overridden?t("项目覆盖"):t("项目")} · {server.description}</span></span><ChevronRight size={16}/></button></div><div className={css["skill-actions"]}><label className={css["skill-enable"]}><input type="checkbox" role="switch" className={css["appearance-switch"]} aria-label={t("启用{0} MCP：{1}", server.scope==="global"?t("用户"):t("项目"), server.name)} checked={changing?.name===server.name&&changing.scope===server.scope?changing.enabled:server.enabled} disabled={pending||debugging} onChange={e=>{const enabled=e.target.checked;setChanging({name:server.name,scope:server.scope,enabled});void mutate({operation:"toggle",scope:server.scope,name:server.name,enabled});}}/></label><IconButton icon={Trash2} label={t("删除{0} MCP：{1}", server.scope==="global"?t("用户"):t("项目"), server.name)} disabled={pending||debugging} onClick={()=>{setRemoving(server);setError("");}}/></div></div>)}</div>:catalog&&<p className={css.muted}>{t("未发现可用的 MCP。")}</p>}
+    <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除 MCP")}</DialogTitle><DialogDescription>{t("删除")} {removing?.name} {t("在所选文件中的定义，不删除 MCP 程序或认证。同名用户配置可能恢复生效。")}</DialogDescription></DialogHeader><p className={css["settings-path"]}>{removing?.source}</p>{feedback}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={pending} onClick={()=>removing&&void mutate({operation:"delete",scope:removing.scope,name:removing.name})}>{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog></div>;
 }
 function PluginManager() {
   const app=useApp(),workspace=app.state?.workspaces.find(w=>w.id===app.workspaceId),endpoint=`/plugins/${workspace?.id}`;
@@ -1946,6 +2185,7 @@ function RoleSettings() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const defaultButton = useDefaultButton("defaultRoleId", setError, setNotice);
   const defaultOverride = roles?.find(role => role.id === "default");
   const draft = editor?.draft ?? (expanded === "default"
     ? defaultOverride ?? (defaultPreview?.preamble ? { id: "default", name: defaultRoleName, prompt: defaultPreview.preamble } : undefined)
@@ -2024,7 +2264,6 @@ function RoleSettings() {
       {draft.id === "default" && <Button variant="outline" disabled={pending || !defaultOverride && !dirty}
         onClick={() => void mutate(draft, "restore")}>{t("恢复默认")}</Button>}
     </div>
-    {error && !removing && <p className={css["inline-error"]} role="alert">{error}</p>}
   </form>;
   const groups: [string, (ConversationRole | "default")[]][] = [
     [t("内置角色"), ["default"]],
@@ -2032,9 +2271,10 @@ function RoleSettings() {
   ];
   return <div className={css["resource-manager"]}>
     <div className={classes("section-heading settings-list-intro")}>
-      <p>{t("点击角色查看或编辑提示词。修改从下一轮请求生效。")}</p>
+      <p>{t("点击角色可编辑提示词，修改从下一轮请求生效。设为默认仅影响新会话。")}</p>
       <Button size="sm" variant="outline" disabled={pending || creating} onClick={() => openRole({ id: "", name: "", prompt: "" })}><Plus size={14}/>{t("新建角色")}</Button>
     </div>
+    {error && !removing && <p className={css["inline-error"]} role="alert">{error}</p>}
     {creating && <section className={css["resource-create"]} aria-label={t("新建角色")}>{sourceEditor}</section>}
     <div aria-label={t("角色列表")}>
       {groups.map(([label, rows]) => rows.length > 0 && <section className={css["settings-list-group"]} key={label}>
@@ -2045,18 +2285,17 @@ function RoleSettings() {
             const id = builtin ? role : role.id;
             const name = builtin ? defaultRoleName : role.name;
             const summary = builtin ? defaultOverride?.prompt || t("Pi SDK 默认系统提示词") : role.prompt;
-            return <div className={classes("skill-row resource-file-row")} key={id}>
-              <details className={css["skill-item"]} open={expanded === id}>
-                <summary className={builtin ? css["settings-list-row"] : undefined} aria-label={builtin ? name : t("展开角色 {0}", name)} aria-disabled={pending} onClick={event => { event.preventDefault(); openRole(role); }}>
+            return <div className={css["skill-row"]} key={id}>
+              <div className={css["settings-item"]}>
+                <button type="button" className={css["settings-list-row"]} aria-label={builtin ? name : t("展开角色 {0}", name)} aria-expanded={expanded === id} disabled={pending} onClick={() => openRole(role)}>
                   <span><strong title={name}>{name}</strong><span>{summary}</span></span><ChevronRight size={16}/>
-                </summary>
-                {expanded === id && <div className={css["skill-detail"]} style={{ paddingTop: 12 }}>{sourceEditor ||
-                  (defaultPreview?.error ? <p className={css["inline-error"]} role="alert">{defaultPreview.error}</p> :
-                    <p className={css.muted} role="status">{t("正在读取提示词…")}</p>)}</div>}
-              </details>
-              {!builtin && <div className={css["skill-actions"]}>
-                <IconButton icon={Trash2} label={t("删除角色 {0}", name)} disabled={pending} onClick={() => { setRemoving(role); setError(""); }}/>
-              </div>}
+                </button>
+                {defaultButton(id, name, pending)}
+                {!builtin && <IconButton icon={Trash2} label={t("删除角色 {0}", name)} disabled={pending} onClick={() => { setRemoving(role); setError(""); }}/>}
+              </div>
+              {expanded === id && <div className={css["skill-detail"]} style={{ paddingTop: 12 }}>{sourceEditor ||
+                (defaultPreview?.error ? <p className={css["inline-error"]} role="alert">{defaultPreview.error}</p> :
+                  <p className={css.muted} role="status">{t("正在读取提示词…")}</p>)}</div>}
             </div>;
           })}
         </div>
