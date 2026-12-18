@@ -82,15 +82,19 @@ function Empty({ icon: Icon, title, children }: { icon: IconComponent; title: st
 const textSelected=()=>window.getSelection()?.isCollapsed===false;
 const openExternal=(url:string)=>void api("/open-url",{url}).catch(useApp.getState().fail);
 type FileRequest={workspaceId:string;path:string;diff?:string};
+// A local directory check can outlive the link click or even the inspector.
+let resourceSelection=0;
 function previewFile(path:string,diff?:string) {
+  resourceSelection++;
   window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path,diff}}));
 }
 function openResource(target:LinkTarget,workspace?:Workspace,fresh=false) {
+  const selection=++resourceSelection;
   if(target.kind==="file"){
     if(!workspace||workspace.remote){previewFile(target.path);return;}
     const session=useApp.getState().activeId;
     void api<{opened:boolean}>(`/workspaces/${workspace.id}/open`,{applicationId:"file-manager",path:target.path,directoryOnly:true})
-      .then(({opened})=>{if(!opened&&session===useApp.getState().activeId)previewFile(target.path);}).catch(useApp.getState().fail);
+      .then(({opened})=>{if(!opened&&selection===resourceSelection&&session===useApp.getState().activeId)previewFile(target.path);}).catch(useApp.getState().fail);
     return;
   }
   if(useApp.getState().state?.preferences.pluginOverrides?.["builtin:browser"]===false){openExternal(target.url);return;}
@@ -298,7 +302,7 @@ export default function App() {
   useEffect(()=>{document.body.dataset.codeLines=String(app.code.lineNumbers);document.body.dataset.codeWrap=String(app.code.wrap);document.body.style.setProperty("--code-font-size",app.code.fontSize+"px");},[app.code]);
   useEffect(()=>{if(app.subagentId){setInspector(true);setPanelFull(false);}},[app.subagentId]);
   useEffect(()=>{if(app.browserRequest&&app.state?.preferences.pluginOverrides?.["builtin:browser"]!==false){setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined});setInspector(true);}},[app.browserRequest]);
-  const closeInspector=()=>{setInspector(false);setPanelFull(false);setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});};
+  const closeInspector=()=>{resourceSelection++;setInspector(false);setPanelFull(false);setFileRequest(undefined);useApp.setState({subagentId:"",subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});};
   const expandWorkspace=(id:string)=>setExpandedWorkspaces(ids=>ids.includes(id)?ids:[...ids,id]);
   const openWorkspaceDialog=()=>api<string>("/workspaces/default-path").then(defaultPath=>setWorkspaceDialog({defaultPath})).catch(app.fail);
   const createSession=async(target=workspace)=>{try{if(!target||target.hidden){await openWorkspaceDialog();return;}const r=await api<SessionRecord>("/sessions",{workspaceId:target.id});expandWorkspace(target.id);app.setPage("workbench");await app.select(r.id);setNavOpen(false);return r;}catch(e){app.fail(e);}};

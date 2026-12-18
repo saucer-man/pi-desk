@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { promisify } from "node:util";
 import { createServer, request as httpRequest, IncomingMessage, ServerResponse } from "node:http";
 import { WebSocket } from "ws";
+import { checkTerminal } from "../scripts/check-terminal.mjs";
 import { connect, Socket } from "node:net";
 
 async function stopChild(child:ReturnType<typeof spawn>){
@@ -539,7 +540,7 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
   await mkdir(join(temp,"desk"));await writeFile(join(temp,"desk","state.json"),JSON.stringify({version:1,preferences:{theme:"light"},sessions:[startupSession("older-history","older","2021-01-01T00:00:00.000Z"),startupSession("newest-history","ssh-menu","2022-01-01T00:00:00.000Z"),startupSession("old-remote-history","ssh-menu","2020-01-01T00:00:00.000Z")],workspaces:[{id:"empty",name:"Empty fixture",path:join(temp,"empty"),trusted:true},{id:"older",name:"Older fixture",path:join(temp,"older"),trusted:true},{id:"ssh-menu",name:"SSH menu fixture",path:"/srv/fixture",trusted:false,remote:{target:"fixture@127.0.0.1",port:2222,historyImported:true}}]}));
   let child:ReturnType<typeof spawn>;
   const start=(extraEnv:NodeJS.ProcessEnv={},secret?:string,port="0")=>{
-    child=spawn(process.execPath,[resolve("dist/server.js"),"--port",port,"--no-open",...(secret===undefined?[]:[`--secret=${secret}`])],{windowsHide:true,env:{...process.env,...(process.platform==="linux"?{PATH:openerBin+":"+process.env.PATH,PI_DESK_OPEN_TEST_ARGS:openerArgs,PI_DESK_OPEN_TEST_CWD:openerCwd}:{}),PI_CODING_AGENT_DIR:agent,PI_DESK_DIR:join(temp,"desk"),...extraEnv},stdio:["ignore","pipe","pipe"]});
+    child=spawn(process.execPath,[resolve("dist/server.js"),"--port",port,"--no-open",...(secret===undefined?[]:[`--secret=${secret}`])],{windowsHide:true,env:{...process.env,...(process.platform==="linux"?{PATH:openerBin+":"+process.env.PATH,PI_DESK_OPEN_TEST_ARGS:openerArgs,PI_DESK_OPEN_TEST_CWD:openerCwd}:{}),PI_DESK_POWERSHELL_NO_PROFILE:"1",PI_CODING_AGENT_DIR:agent,PI_DESK_DIR:join(temp,"desk"),...extraEnv},stdio:["ignore","pipe","pipe"]});
     let output="",errors="";child.stderr!.on("data",chunk=>{errors+=chunk.toString();});
     return new Promise<string>((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error("service did not start: "+errors)),30000);child.stdout!.on("data",chunk=>{output+=chunk.toString();const match=launchUrlPattern.exec(output);if(match){clearTimeout(timer);resolve(match[0]);}});child.once("exit",code=>{clearTimeout(timer);reject(new Error(`service exited ${code}: ${errors}`));});});
   };
@@ -752,9 +753,22 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       assert.equal(new URL(page.url()).search, `?sessionId=${linked.id}`);
       await page.reload();await page.getByRole("button",{name:"文件",exact:true}).click();
       const pane=page.getByRole("complementary",{name:"右侧文件与浏览器面板"});await pane.getByRole("tabpanel",{name:"hello.txt",exact:true}).getByText("workspace preview",{exact:true}).waitFor({timeout:10000});
-      assert.deepEqual(await pane.getByRole("tab").allTextContents(),["hello.txt"]);await page.getByRole("button",{name:"hello.txt",exact:true}).click();assert.equal(await pane.getByRole("tab",{name:"hello.txt",exact:true}).getAttribute("aria-selected"),"true");
+      assert.deepEqual(await pane.getByRole("tab").allTextContents(),["hello.txt"]);
+      // Hold the second link's directory check until the user has closed the last tab.
+      const lookup=`**/api/workspaces/${w.id}/open`,pending=Promise.withResolvers<void>();
+      await page.route(lookup,async route=>{await pending.promise;await route.continue();},{times:1});
+      const checked=page.waitForResponse(lookup);
+      await page.getByRole("button",{name:"hello.txt",exact:true}).click();
+      assert.equal(await pane.getByRole("tab",{name:"hello.txt",exact:true}).getAttribute("aria-selected"),"true");
       await pane.getByRole("button",{name:"关闭 hello.txt",exact:true}).press("Enter");await pane.waitFor({state:"detached"});
-      await page.getByRole("button",{name:"打开右侧面板",exact:true}).click();assert.deepEqual(await pane.getByRole("tab").allTextContents(),["开始"]);
+      pending.resolve();
+      await (await checked).finished();
+      const openStart=async()=>{
+        await page.getByRole("button",{name:"打开右侧面板",exact:true}).click();
+        await pane.getByRole("tab",{name:"开始",exact:true,selected:true}).waitFor();
+        assert.deepEqual(await pane.getByRole("tab").allTextContents(),["开始"]);
+      };
+      await openStart();
       await pane.getByRole("button",{name:"收起右侧面板",exact:true}).click();await page.getByRole("link",{name:"网页",exact:true}).click();await pane.getByRole("tab",{name:"Sidebar fixture",exact:true}).waitFor({timeout:10000});assert.equal(external,0,"web links use the embedded browser");
       const composer=page.getByRole("textbox",{name:"任务输入",exact:true});await composer.fill("已有草稿");
       await pane.getByRole("button",{name:"点选网页元素",exact:true}).click();
@@ -821,7 +835,9 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await pane.getByRole("button",{name:"文件显示方式",exact:true}).click();await page.getByRole("menuitemradio",{name:"源代码",exact:true}).click();assert.equal(await pane.locator('iframe[title="HTML 网页预览"]').count(),0);assert.match((await pane.getByRole("tabpanel",{name:"index.html",exact:true}).textContent())!,/main.js/);await pane.getByRole("button",{name:"文件显示方式",exact:true}).click();await page.getByRole("menuitemradio",{name:"网页效果",exact:true}).click();await html.getByRole("heading",{name:"HTML fixture ready",exact:true}).waitFor();assert.deepEqual(errors,[]);
       // Reopening restores the selected preview. Start is shown when there are no tools open.
       await pane.getByRole("button",{name:"收起右侧面板",exact:true}).click();await page.getByRole("button",{name:"打开右侧面板",exact:true}).click();await pane.getByRole("tab",{name:"index.html",exact:true,selected:true}).waitFor();assert.equal(await pane.getByRole("tab",{name:"开始",exact:true}).count(),0);
-      await pane.getByRole("button",{name:"收起右侧面板",exact:true}).click();await page.evaluate(key=>localStorage.removeItem(key),`pi-desk.layout.${w.id}`);await page.getByRole("button",{name:"打开右侧面板",exact:true}).click();assert.equal(await pane.getByRole("tab").count(),1);await pane.getByRole("button",{name:"关闭开始页",exact:true}).click();await pane.waitFor({state:"detached"});
+      await pane.getByRole("button",{name:"收起右侧面板",exact:true}).click();await pane.waitFor({state:"detached"});
+      await page.evaluate(key=>localStorage.removeItem(key),`pi-desk.layout.${w.id}`);await openStart();
+      await pane.getByRole("button",{name:"关闭开始页",exact:true}).click();await pane.waitFor({state:"detached"});
       await page.setViewportSize({width:375,height:812});await page.getByRole("button",{name:"文件",exact:true}).click();await pane.getByRole("tabpanel",{name:"hello.txt",exact:true}).waitFor();assert.deepEqual(await pane.getByRole("tab").allTextContents(),["hello.txt"]);await pane.getByRole("button",{name:"关闭 hello.txt",exact:true}).click();await pane.waitFor({state:"detached"});assert.deepEqual(errors,[]);
     }catch(error){await page.screenshot({path:join(temp,"resource-menu-failure.png")}).catch(()=>{});throw error;}finally{await browser.close();await request("/browser",{action:"stop"});await request(`/sessions/${linked.id}`,undefined,"DELETE");}
   });
@@ -1157,10 +1173,11 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   const reopened = await authenticatedFetch(origin + "/api/events", { signal: AbortSignal.timeout(2000) }); const replay = reopened.body!.getReader(); assert.match(new TextDecoder().decode((await replay.read()).value), /background test/); await replay.cancel();
   const terminalUrl = origin.replace("http", "ws") + `/api/terminal/${w.id}`;
   await assert.rejects(once(new WebSocket(terminalUrl + new URL(launchUrl).search, { origin }), "open"));
-  const ws = new WebSocket(terminalUrl, { origin, headers: { Cookie: cookie } }); await once(ws, "open");
-  const terminalOutput = await new Promise<string>((resolve, reject) => { let value = ""; const timer = setTimeout(() => reject(new Error("PTY timed out: " + value)), 10000); ws.on("message", chunk => { const data = JSON.parse(String(chunk)); if (data.type === "error") { clearTimeout(timer); reject(new Error(data.message)); } if (data.type === "data") { value += data.data; if (value.includes("PI_DESK_PTY_OK")) { clearTimeout(timer); resolve(value); } } }); ws.send(JSON.stringify({ type: "resize", cols: 100, rows: 25 })); ws.send(JSON.stringify({ type: "input", data: process.platform === "win32" ? "Write-Output ('PI_DESK_' + 'PTY_OK')\r" : "printf 'PI_DESK_%s\\n' 'PTY_OK'\r" })); });
+  const ws = new WebSocket(terminalUrl, { origin, headers: { Cookie: cookie } });
+  await checkTerminal({socket:ws,windows:process.platform==="win32"});
   assert.match((await request(`/workspaces/${w.id}`,{path:temp},"PATCH")).data.error,/终端/);
-  assert.match(terminalOutput, /PI_DESK_PTY_OK/); ws.send(JSON.stringify({ type: "close" })); ws.close();
+  ws.send(JSON.stringify({type:"input",data:"exit\r"}));
+  await once(ws,"close",{signal:AbortSignal.timeout(10000)});
   // Real CONNECT tunnels: global fallback, provider overrides, direct mode and Google global fetch.
   for(let index=0;index<2;index++){
     const proxy=createServer();const sockets=new Set<import("node:net").Socket>();
@@ -1360,6 +1377,21 @@ test("message file links: native paths, Markdown bases, safe protocols and code 
   assert.doesNotMatch(renderMarkdown("[文件](javascript:alert(1)) <script>alert(1)</script>",base),/<script>|href="javascript:/);
   assert.doesNotMatch(renderMarkdown("[`README.md`](https://example.com)",base),/data-file-path/);
   assert.doesNotMatch(renderMarkdown("普通文字 report.txt 与 `Math.random`、`foo.bar`",base),/data-file-path/);assert.match(renderMarkdown("`Dockerfile` 与 `src/index.ts`",base),/role="button" data-file-path=/);
+});
+
+test("Windows terminal check waits for a split prompt and ignores command echo",async()=>{
+  const sent:string[]=[];
+  const socket={send:(raw:string)=>{const msg=JSON.parse(raw);if(msg.type==="input")sent.push(msg.data);},close(){},onopen(){},onmessage(_event:{data:string}){}};
+  const data=(text:string)=>socket.onmessage({data:JSON.stringify({type:"data",data:text})});
+  const ready=checkTerminal({socket,windows:true});
+  socket.onopen();
+  data("\x1b[?9001h\x1b[2J\x1b]0;PowerShell\x07P");data("S C:\\work");
+  assert.equal(sent.length,0);
+  data(">\x1b[1C");
+  assert.equal(sent.length,1);
+  data(sent[0]);data("PI_DESK_");data("PTY_OK");
+  await ready;
+  assert.equal(sent.length,1);
 });
 
 test("terminal startup: early input survives asynchronous SSH attachment",{timeout:10000},async t=>{

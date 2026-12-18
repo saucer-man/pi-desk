@@ -10,12 +10,45 @@ on:
 permissions:
   contents: read
 
+# A tag and main can arrive in either order, including in one git push.
+concurrency:
+  group: verify-${{ github.event_name == 'push' && github.sha || github.run_id }}
+  queue: max
+
 env:
   NODE_VERSION: '26.14.0'
 
 jobs:
-  node-web:
+  artifacts:
     if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.lookup.outputs.run || github.run_id }}
+    steps:
+      - name: Find a complete verified build of this commit
+        id: lookup
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          runs=$(gh api "$api/workflows/verify.yml/runs?event=push&head_sha=$GITHUB_SHA&status=success" --jq '.workflow_runs[].id')
+          for run in $runs; do
+            names=$(gh api "$api/runs/$run/artifacts" --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name')
+            if jq -en --arg names "$names" '
+              ["pi-desk-package", "pi-desk-desktop-windows-latest", "pi-desk-desktop-macos-26", "pi-desk-desktop-ubuntu-latest"]
+              - ($names | split("\n")) == []' >/dev/null; then
+              echo "Reusing verified artifacts from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+  node-web:
+    needs: artifacts
+    if: needs.artifacts.outputs.run == github.run_id
     strategy:
       fail-fast: false
       matrix:
@@ -110,8 +143,11 @@ jobs:
           retention-days: 7
 
   homepage:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: node-web
+    needs: [artifacts, node-web]
+    if: >-
+      !cancelled() && needs.artifacts.result == 'success' &&
+      (needs.node-web.result == 'success' || needs.artifacts.outputs.run != github.run_id) &&
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     concurrency: publish-pi-desk-homepage
@@ -148,14 +184,18 @@ jobs:
           exit 1
 
   # 同步根目录和 frontend 的版本、锁文件、CHANGELOG.md 和主页启动命令。
-  # 例如 git tag 2.5.7 && git push origin 2.5.7。标签构建通过后自动发布。
+  # 例如 git tag 2.5.7 && git push origin 2.5.7。优先复用同一提交的已验证产物。
   # 发布失败时只重跑失败的作业，沿用本次验证过的包和校验值。
   release:
-    needs: node-web
-    if: github.ref_type == 'tag' && github.event_name == 'push'
+    needs: [artifacts, node-web]
+    if: >-
+      !cancelled() && needs.artifacts.result == 'success' &&
+      (needs.node-web.result == 'success' || needs.artifacts.outputs.run != github.run_id) &&
+      github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     outputs:
       stable: ${{ steps.source.outputs.stable }}
       previous: ${{ steps.source.outputs.previous }}
@@ -166,10 +206,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.artifacts.outputs.run }}
           name: pi-desk-package
           path: package
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.artifacts.outputs.run }}
           pattern: pi-desk-desktop-*
           merge-multiple: true
           path: desktop
@@ -213,7 +257,7 @@ jobs:
 
   published-update:
     needs: release
-    if: needs.release.outputs.stable == 'true'
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.stable == 'true' }}
     strategy:
       fail-fast: false
       matrix:

@@ -9,6 +9,7 @@ const { tmpdir } = require("node:os");
 const { basename, dirname, join, resolve } = require("node:path");
 const { chromium, _electron } = require("playwright-core");
 const { version } = require("../package.json");
+const { checkTerminal } = require("../scripts/check-terminal.mjs");
 
 async function downloadFromHomepage(output, name) {
   const browser = await chromium.launch();
@@ -70,7 +71,7 @@ async function smoke() {
         `https://github.com/saucer-man/pi-desk/releases/download/${previous}/${name}`]);
       if (!win && !mac) await chmod(installer, 0o755);
     }
-    const env = { ...process.env, LOCALAPPDATA: home, XDG_CACHE_HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), PI_DESK_DIR: join(home, "desk") };
+    const env = { ...process.env, LOCALAPPDATA: home, XDG_CACHE_HOME: home, PI_DESK_POWERSHELL_NO_PROFILE: "1", PI_CODING_AGENT_DIR: join(home, "agent"), PI_DESK_DIR: join(home, "desk") };
     if (win) {
       env.APPDATA = home;
       const appDir = join(home, "portable");
@@ -178,32 +179,16 @@ async function smoke() {
       app.emit("second-instance");
       if (!win.isVisible()) throw Error("Could not restore from tray");
     });
-    if (!previous) await page.evaluate(async ({ workspace, command }) => {
-      const response = await fetch("/api/workspaces", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: workspace })
-      });
-      if (!response.ok) throw new Error("Workspace creation failed: " + await response.text());
-      const { id } = await response.json();
-      return new Promise((resolve, reject) => {
-        const socket = new WebSocket(`ws://${location.host}/api/terminal/${id}`);
-        const timer = setTimeout(() => done(new Error("Desktop terminal timed out")), 15000);
-        let output = "";
-        function done(error) {
-          clearTimeout(timer);
-          socket.close();
-          if (error) reject(error);
-          else resolve();
-        }
-        socket.onopen = () => socket.send(JSON.stringify({ type: "input", data: command + "\r" }));
-        socket.onerror = () => done(new Error("Desktop terminal connection failed"));
-        socket.onmessage = event => {
-          const data = JSON.parse(event.data);
-          if (data.type === "error") done(new Error(data.message));
-          if (data.type === "data") output += data.data;
-          if (output.includes("PI_DESK_PTY_OK")) done();
-        };
-      });
-    }, { workspace: home, command: win ? "Write-Output ('PI_DESK_' + 'PTY_OK')" : "printf '%s%s\\n' PI_DESK_ PTY_OK" });
+    if (!previous) {
+      const workspaceId = await page.evaluate(async path => {
+        const response = await fetch("/api/workspaces", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path })
+        });
+        if (!response.ok) throw new Error("Workspace creation failed: " + await response.text());
+        return (await response.json()).id;
+      }, home);
+      await page.evaluate(checkTerminal, {workspaceId, windows:win});
+    }
     await page.getByRole("button", { name: "设置", exact: true }).click();
     if (!previous) {
       await page.getByRole("combobox",{name:"语言",exact:true}).click();
