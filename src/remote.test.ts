@@ -43,7 +43,7 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
     if(last.role==="user"&&content.includes("write-fixture")){delta={role:"assistant",tool_calls:[{index:0,id:"write-call",type:"function",function:{name:"write",arguments:JSON.stringify({path:"from-sdk.txt",content:"written via local SDK"})}}]};finish="tool_calls";}
     res.writeHead(200,{"Content-Type":"text/event-stream"});res.end("data: "+JSON.stringify({id:"fixture",object:"chat.completion.chunk",choices:[{index:0,delta,finish_reason:finish}]})+"\n\ndata: "+JSON.stringify({choices:[],usage:{prompt_tokens:5,completion_tokens:3,total_tokens:8}})+"\n\ndata: [DONE]\n\n");
   });const requests:any[]=[];model.listen(0,"127.0.0.1");await once(model,"listening");t.after(()=>{model.close();model.closeAllConnections();});
-  await writeFile(join(agent,"models.json"),JSON.stringify({providers:{fixture:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as any).port}/v1`,apiKey:"fixture",models:[{id:"fixture",contextWindow:100000,maxTokens:1000}]}}}));await writeFile(join(agent,"settings.json"),JSON.stringify({defaultProvider:"fixture",defaultModel:"fixture",retry:{enabled:false},compaction:{enabled:false}}));
+  await writeFile(join(agent,"models.json"),JSON.stringify({providers:{fixture:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as any).port}/v1`,apiKey:"fixture",models:[{id:"fixture",contextWindow:100000,maxTokens:1000},{id:"switched-model"}]}}}));await writeFile(join(agent,"settings.json"),JSON.stringify({defaultProvider:"fixture",defaultModel:"fixture",retry:{enabled:false},compaction:{enabled:false}}));
   const runtime=new Runtime();t.after(()=>runtime.shutdown());
   const w:Workspace={id:"fixture",name:"SSH fixture",path:remoteRoot,trusted:true,remote:{target:"fixture"}};runtime.store.state.workspaces.push(w);runtime.changed();
   await importRemoteHistory(runtime,w,connection,remoteHome);
@@ -94,9 +94,14 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   assert.match(JSON.stringify(await invoke("bash",{command:"sleep 0.1; printf timeout-seconds-ok",timeout:2})),/timeout-seconds-ok/);
   const role={id:"Remote reviewer",name:"Remote reviewer",prompt:"SSH role preamble fixture"};
   runtime.saveRole(role.id,role);await runtime.selectRole(record.id,role.id);
+  const switched=await runtime.change(record.id,{model:"fixture/switched-model"});
+  assert.ok(switched.systemPrompt?.startsWith(role.prompt));assert.match(switched.systemPrompt!,/<model>[^<]*switched-model/);
+  assert.equal(switched.stats?.contextUsage?.contextWindow,(await runtime.get(record.id)).session.model?.contextWindow);
+  assert.ok(!("messages" in switched));
   await runtime.prompt(record.id,"write-fixture");assert.equal(await readFile(join(project,"from-sdk.txt"),"utf8"),"written via local SDK");assert.ok(requests.some(request=>JSON.stringify(request.messages).includes("REMOTE_PROJECT_CONTEXT_FIXTURE")));assert.ok(runtime.store.record(record.id).sessionPath!.startsWith(join(agent,"sessions")));assert.ok(runtime.traces(record.id).some(trace=>trace.type==="tool_end"));
   const remotePrompt=requests[0].messages.find((message:any)=>message.role==="system").content;
   assert.ok(remotePrompt.startsWith(role.prompt+"\n\n<tools>"));assert.match(remotePrompt,/REMOTE_PROJECT_CONTEXT_FIXTURE/);
+  assert.match(remotePrompt,/<model>[^<]*switched-model/);
   const chunks:string[]=[];const a=await runtime.remote.shell(w,"printf 'stream-one'; sleep 0.05; printf 'stream-two'",{onData:data=>chunks.push(data.toString())});
   assert.equal(a.output,"stream-onestream-two");assert.ok(chunks.length);
   const bursts=await Promise.all(Array.from({length:24},(_,index)=>runtime.remote.shell(w,"printf burst-"+index)));assert.equal(bursts.length,24);assert.equal(bursts[23].output,"burst-23");

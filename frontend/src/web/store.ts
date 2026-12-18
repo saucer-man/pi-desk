@@ -2,8 +2,9 @@ import { t } from "./i18n.ts";
 import { useRef, useSyncExternalStore } from "react";
 import type { BrowserCapture, DraftFile, DraftImage, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
 
-export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal): Promise<T> {
-  const res = await fetch("/api" + path, { method, signal, headers: data === undefined ? undefined : { "Content-Type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
+export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal, prefix?:SessionSnapshot["transcript"]): Promise<T> {
+  const headers:HeadersInit|undefined = prefix ? {"X-Pi-Desk-Transcript":prefix.version+":"+prefix.length} : data === undefined ? undefined : { "Content-Type": "application/json" };
+  const res = await fetch("/api" + path, { method, signal, headers, body: data === undefined ? undefined : JSON.stringify(data) });
   const body = await res.json(); if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`),{status:res.status}); return body;
 }
 export interface Catalog { globalDefault?:string; defaultProvider?: string; defaultModel?: string; models: ModelInfo[]; allModels?: ModelInfo[]; selection?:Record<string,string[]>; providers: { id: string; name: string; configured: boolean; oauth: boolean; apiKey: boolean; builtinApiKey?: boolean; builtinKeyStored?:boolean; authType?:"api_key"|"oauth" }[]; warning?: string; agentDir: string }
@@ -45,7 +46,8 @@ interface AppState {
 }
 type Update = Partial<AppState> | ((state: AppState) => Partial<AppState>);
 // Keep recent transcripts available while the selected session catches up with the server.
-const recentHistory = new Map<string, ChatMessage[]>();
+type Transcript = Pick<SessionSnapshot,"messages"|"transcript">;
+const recentHistory = new Map<string, Transcript>();
 const listeners = new Set<() => void>();
 let cancelNotification: (() => void) | undefined;
 let selection: { id: string; controller: AbortController } | undefined;
@@ -59,8 +61,13 @@ const set = (update: Update, streaming=false, mode?: HistoryMode) => {
     const messages = previous.snapshot?.messages ?? previous.history;
     if (messages && state.state?.sessions.some(record => record.id === previous.activeId)) {
       recentHistory.delete(previous.activeId);
-      recentHistory.set(previous.activeId, messages);
-      if (recentHistory.size > 8) recentHistory.delete(recentHistory.keys().next().value!);
+      recentHistory.set(previous.activeId, {messages,transcript:previous.snapshot?.transcript});
+      // Keep the two mounted conversations and bound older history by message count.
+      let count=0,index=0;
+      for (const [id,entry] of [...recentHistory].reverse()) {
+        count+=entry.messages.length;
+        if (++index>8 || index>2 && count>4000) recentHistory.delete(id);
+      }
     }
   }
   if (previous.workspaceId !== state.workspaceId || previous.activeId !== state.activeId) {
@@ -89,7 +96,26 @@ const set = (update: Update, streaming=false, mode?: HistoryMode) => {
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); };
 const get = () => state;
 const notified=new Set<string>();
+function configuredSnapshot(snapshot:SessionSnapshot,configuration:SessionConfiguration){
+  const {model,thinking}=configuration;
+  return {...snapshot,...configuration,record:{...snapshot.record,model,thinking}};
+}
 let snapshotRevision=0;
+// Reuse only the immutable prefix. SDK events may have changed the in-flight tail.
+function restoreMessages(next:SessionSnapshot, previous?:Transcript, offset=0) {
+  const length = previous?.transcript && previous.transcript.version===next.transcript?.version
+    ? Math.min(previous.transcript.length,next.transcript.length) : 0;
+  if (offset>length || offset<0 || !Number.isInteger(offset)) throw Error("Invalid snapshot offset");
+  if (previous && length) {
+    const tail = next.messages.slice(length-offset);
+    next.messages = !tail.length && length===previous.messages.length ? previous.messages : previous.messages.slice(0,length).concat(tail);
+  }
+  return next;
+}
+async function loadSnapshot(id:string,signal:AbortSignal,previous?:Transcript) {
+  const snapshot=await api<SessionSnapshot & {offset?:number}>(`/sessions/${id}`,undefined,"GET",signal,previous?.transcript);
+  return restoreMessages(snapshot,previous,snapshot.offset);
+}
 const loadError=(error:unknown,timeoutMessage:string)=>error instanceof DOMException&&error.name==="TimeoutError"?new Error(timeoutMessage):error;
 let state: AppState = ({
   submissions: [],
@@ -111,21 +137,29 @@ let state: AppState = ({
     selection?.controller.abort();modelsController?.abort();
     const current={id,controller:new AbortController()};selection=current;
     const signal=AbortSignal.any([current.controller.signal,AbortSignal.timeout(15000)]);
-    const history = id === get().activeId ? get().snapshot?.messages ?? get().history : recentHistory.get(id);
+    let previous = id === get().activeId ? get().snapshot : recentHistory.get(id);
+    const history = previous?.messages ?? (id===get().activeId ? get().history : undefined);
+    recentHistory.delete(id);
     set({ activeId: id, subagentId, subagentSnapshot:undefined, workspaceId: record?.workspaceId || get().workspaceId, snapshot: undefined, configuration:undefined, history, loading: true, error: "" }, false, mode);
     if (!history && record && record.status!=="running") {
-      void api<ChatMessage[]|null>(`/sessions/${id}?history=1`,undefined,"GET",signal).then(history=>{
-        if (Array.isArray(history) && !signal.aborted && get().activeId===id && snapshotRevision===revision && !get().snapshot) set({history});
+      void api<Transcript|null>(`/sessions/${id}?history=preview`,undefined,"GET",signal).then(preview=>{
+        if (preview && !signal.aborted && get().activeId===id && snapshotRevision===revision && !get().snapshot) {
+          previous=preview;
+          set({history:preview.messages});
+        }
       }).catch(()=>{});
     }
     try {
-      // Show saved history immediately, and let quick switches skip unused SDK loads.
-      await new Promise(resolve=>setTimeout(resolve,80));
+      // Debounce cold SDK loads only. A cached transcript can refresh on the next tick.
+      await new Promise(resolve=>setTimeout(resolve,history ? 0 : 80));
       if(selection!==current)return;
       signal.throwIfAborted();
       void get().loadModels().catch(()=>{});
-      const snapshot=await api<SessionSnapshot>(`/sessions/${id}`,undefined,"GET",signal);
-      if(selection===current&&!signal.aborted&&snapshotRevision===revision)set({snapshot,history:undefined});
+      const snapshot=await loadSnapshot(id,signal,previous);
+      if(selection===current&&!signal.aborted&&snapshotRevision===revision){
+        const config=get().configuration;
+        set({snapshot:config?.sessionId===id?configuredSnapshot(snapshot,config):snapshot,history:undefined});
+      }
     } catch(error) {
       if(selection===current&&snapshotRevision===revision)get().fail(loadError(error,t("会话加载超时，请重新打开会话。")));
     } finally {
@@ -145,7 +179,7 @@ let state: AppState = ({
     if(get().subagentId&&!state.sessions.some(r=>r.id===get().subagentId))set({subagentId:"",subagentSnapshot:undefined},false,"replace");
     if(get().loading)return;
     const revision=++snapshotRevision;
-    try{const snapshot=await api<SessionSnapshot>(`/sessions/${id}`,undefined,"GET",signal);if(get().activeId===id&&snapshotRevision===revision)set({snapshot,history:undefined});}
+    try{const snapshot=await loadSnapshot(id,signal,get().snapshot);if(get().activeId===id&&snapshotRevision===revision)set({snapshot,history:undefined});}
     catch(error){if(get().activeId===id&&snapshotRevision===revision)throw loadError(error,t("会话刷新超时，请重试。"));}
   },
   loadModels: async (refresh=false) => {
@@ -177,7 +211,7 @@ let state: AppState = ({
     if(event.type==="configuration"){
       const configuration=event.data as SessionConfiguration;
       if(snapshotKey==="snapshot"&&get().snapshot)snapshotRevision++;
-      set(s=>({...(s.state?{state:{...s.state,sessions:s.state.sessions.map(r=>r.id===event.sessionId?{...r,model:configuration.model,thinking:configuration.thinking}:r)}}:{}),...(snapshotKey?{[snapshotKey]:s[snapshotKey]?{...s[snapshotKey],...configuration,record:{...s[snapshotKey]!.record,model:configuration.model,thinking:configuration.thinking}}:undefined}:{}),...(snapshotKey==="snapshot"?{configuration:{...configuration,sessionId:event.sessionId!}}:{})}));
+      set(s=>({...(s.state?{state:{...s.state,sessions:s.state.sessions.map(r=>r.id===event.sessionId?{...r,model:configuration.model,thinking:configuration.thinking}:r)}}:{}),...(snapshotKey?{[snapshotKey]:s[snapshotKey]?configuredSnapshot(s[snapshotKey]!,configuration):undefined}:{}),...(snapshotKey==="snapshot"?{configuration:{...configuration,sessionId:event.sessionId!}}:{})}));
     }
     if (snapshotKey==="snapshot" && (event.type==="snapshot" || event.type==="event" && get().snapshot)) snapshotRevision++;
     if (event.type === "snapshot" && snapshotKey) {const snapshot=event.data as SessionSnapshot,configuration=get().configuration;set({ [snapshotKey]: snapshot, ...(snapshotKey==="snapshot"?{history:undefined,...(configuration&&configuration.sessionId===event.sessionId&&configuration.model===snapshot.model&&configuration.thinking===snapshot.thinking?{configuration:undefined}:{})}:{}) });}
@@ -281,10 +315,11 @@ export function connect() {
   };
   const open = () => {
     const { activeId, subagentId } = get();
-    const query = new URLSearchParams([["sessionId", activeId], ["sessionId", subagentId]]).toString();
+    const query = new URLSearchParams([["sessionId", activeId], ["sessionId", subagentId], ["delta","1"]]).toString();
     if (events && subscription === query) return;
     subscription = query; events?.close();
     const source = events = new EventSource("/api/events?" + query);
+    const snapshots = new Map<string,SessionSnapshot>(), partials = new Map<string,ChatMessage>();
     let reconnecting=false;
     source.onopen = () => {
       if (events !== source) return;
@@ -296,8 +331,35 @@ export function connect() {
         reconnecting=false;
       }
     };
-    source.onmessage = message => { if (events !== source) return; try { get().receive(JSON.parse(message.data)); } catch (error) { get().fail(error); } };
-    source.onerror = () => { if (events === source) {reconnecting=true;set({ connected: false });} };
+    source.onmessage = message => {
+      if (events !== source) return;
+      try {
+        const event = JSON.parse(message.data) as ServerEvent & {offset?:number}, id=event.sessionId;
+        if (id && event.type==="snapshot") {
+          const current = id===activeId ? get().snapshot : get().subagentSnapshot;
+          snapshots.set(id,restoreMessages(event.data as SessionSnapshot,snapshots.get(id) ?? current,event.offset));
+        } else if (id && event.type==="event") {
+          const data = event.data as {type:string;message?:ChatMessage;assistantMessageEvent?:{type:string;contentIndex:number;delta?:string}};
+          if (data.type==="message_update") {
+            const part = data.assistantMessageEvent;
+            if (!data.message && part?.delta!==undefined) {
+              const previous=partials.get(id), field=part.type==="text_delta" ? "text" : "thinking";
+              if (!previous || !Array.isArray(previous.content) || previous.content[part.contentIndex]?.type!==field) throw Error("Missing streaming message");
+              const content=previous.content.slice(), block=content[part.contentIndex];
+              content[part.contentIndex]={...block,[field]:(block[field]??"")+part.delta};
+              data.message={...previous,content};
+            }
+            if (data.message) partials.set(id,data.message);
+          } else if (data.type==="message_end" || data.type==="agent_settled") partials.delete(id);
+        }
+        get().receive(event);
+      } catch (error) {
+        get().fail(error);
+        source.close(); events=undefined; open();
+        void get().refresh().catch(get().fail);
+      }
+    };
+    source.onerror = () => { if (events === source) {snapshots.clear();partials.clear();reconnecting=true;set({ connected: false });} };
   };
   if (typeof window !== "undefined") window.addEventListener("popstate", navigate);
   listeners.add(open); open();

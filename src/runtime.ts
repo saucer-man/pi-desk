@@ -7,8 +7,8 @@ import { dirname, join, resolve, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   createAgentSession, DefaultPackageManager, DefaultResourceLoader, SessionManager, SettingsManager, ModelRuntime, Theme, getPackageDir,
-  estimateTokens, convertToLlm, sessionEntryToContextMessages, buildSessionProjection, parseSessionEntries,
-  type CompactionEntry, type SessionHeader, type SessionInfo,
+  estimateTokens, calculateContextTokens, getLastAssistantUsage, convertToLlm, sessionEntryToContextMessages, buildSessionProjection, parseSessionEntries,
+  type CompactionEntry, type SessionEntry, type SessionHeader, type SessionInfo,
   defineTool, type AgentSession, type AgentSessionEvent, type ExtensionUIContext, type NormalizedBuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -19,12 +19,13 @@ import { Store, agentDir, deskDir, sessionRoot, subagentSessionPrefix, safeError
 import { agentModes, modeIncludes } from "./types.ts";
 import type { AgentMode, ResourceSelection, Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole, Workspace } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
-import { skillCatalog, pluginCatalog, embeddedPlugins, modeMcpFactory, modelDraft, withRequiredAdaptiveThinking } from "./resources.ts";
+import { skillCatalog, pluginCatalog, embeddedPlugins, modeMcpFactory, modelDraft, modelDefaults, modelCapabilities, withRequiredThinking } from "./resources.ts";
 import { Scheduler } from "./schedules.ts";
 import { RemoteManager } from "./remote.ts";
 import { remoteTools } from "./remote-tools.ts";
 import { BrowserHost, browserTool } from "./browser.ts";
-import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
+import { measureSessionLoad, traceSessionLoad, timeExtensionLoads, type SessionDiagnostics } from "./session-timing.ts";
+import { mcpNamespace } from "@earendil-works/pi-mcp";
 
 const themeTokens = JSON.parse(readFileSync(join(getPackageDir(), "dist/modes/interactive/theme/dark.json"), "utf8")).colors;
 // These providers use additional interactive fields to configure API authentication.
@@ -33,6 +34,18 @@ const plainColors = Object.fromEntries(Object.keys(themeTokens).map(key => [key,
 const webTheme = new Theme(plainColors as ConstructorParameters<typeof Theme>[0], plainColors as ConstructorParameters<typeof Theme>[1], "truecolor", { name: "web", appearance: "light" });
 const { buildSystemPromptSections } = await import(pathToFileURL(join(getPackageDir(), "dist/core/system-prompt.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js");
 const { substituteArgs } = await import(pathToFileURL(join(getPackageDir(), "dist/core/prompt-templates.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/prompt-templates.js");
+const { createLlamaProvider, LLAMA_PROVIDER_ID, DEFAULT_LLAMA_SERVER_URL } = await import(pathToFileURL(join(getPackageDir(), "dist/extensions/llama/provider.js")).href) as typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/extensions/llama/provider.js");
+export { LLAMA_PROVIDER_ID, DEFAULT_LLAMA_SERVER_URL };
+async function createDeskModelRuntime() {
+  const models = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false });
+  // Use the SDK router provider without loading the CLI extension or replacing a custom provider.
+  if (!models.getProvider(LLAMA_PROVIDER_ID)) {
+    models.registerNativeProvider(createLlamaProvider().provider);
+    if (models.hasConfiguredAuth(LLAMA_PROVIDER_ID) || process.env.LLAMA_BASE_URL)
+      await models.refresh({ providers: [LLAMA_PROVIDER_ID], allowNetwork: false });
+  }
+  return models;
+}
 export const defaultPreamble = buildSystemPromptSections({ cwd: "" }).preamble;
 const baseTools = ["read","bash","edit","write"];
 function sessionSettings(cwd: string, mode: AgentMode) {
@@ -67,6 +80,7 @@ function submitPrompt(session: AgentSession, text: string, images?: ImageContent
 }
 const sessionKey = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 function sessionVersion(path?: string) { const stat = path && statSync(path, { throwIfNoEntry: false }); return stat ? `${stat.mtimeMs}:${stat.size}` : undefined; }
+const messageKey = (m: ChatMessage) => `${m.role}/${m.timestamp}/${m.toolCallId || ""}`;
 
 type SessionListing = Pick<SessionInfo, "path" | "id" | "cwd" | "created" | "modified"> & { title: string; version: string };
 
@@ -114,15 +128,24 @@ globalThis.fetch = (input, init) => {
 
 interface Live {
   session: AgentSession; loader: DefaultResourceLoader; metrics: RunMetrics;
+  lastUsed: number;
+  evicting?: Promise<void>;
   submission?: { id: string; files?: PendingPrompt["files"]; received: (message: ChatMessage) => void };
   refreshRole: () => void;
   refreshPrompts: () => Promise<void>;
   runId: string; started: number; turnStarted: number; firstDelta?: number;
   lastDelta?: number; generationMs: number; output: number;
-  tools: Map<string, { started: number; trace: TraceEntry }>;
+  tools: Map<string, { started: number; trace: TraceEntry; waits?:Map<string,number> }>;
+  diagnostics:SessionDiagnostics;
+  directWait?:number;
   widgets: Record<string, string[]>;
   workingMessage?: string;
   progressTimer?: ReturnType<typeof setTimeout>;
+  stats?: {
+    leaf?: SessionEntry; count: number; contextWindow?: number;
+    value: Pick<SessionSnapshot["stats"], "userMessages" | "assistantMessages" | "toolCalls" | "tokens" | "contextUsage">;
+    performance?: SessionSnapshot["stats"]["performance"];
+  };
   modelNeedsSelection?: boolean;
   resourcesStale?: boolean;
   fileVersion?: string;
@@ -139,18 +162,22 @@ export class Runtime {
   readonly creating = new Map<string, Promise<Live>>();
   hasLocalTerminal?: (id: string) => boolean;
   private loadingManagers = new Map<string, SessionManager>();
+  private preview?: { id: string; path: string; cwd: string; version: string; manager: SessionManager; timer: NodeJS.Timeout; ms:number };
   readonly listeners = new Set<((event: ServerEvent) => void) & {sessions?: Set<string>}>();
   readonly requests = new Map<string, { request: UiRequest; resolve: (value: unknown) => void }>();
   readonly authControllers = new Map<string,AbortController>();
   private catalog?: Promise<ModelRuntime>;
   private sessionOwners = new Map<string, string>();
+  private watchedTools = new WeakSet<Promise<void>>();
   readonly delegations = new Map<string, Set<AbortController>>();
   private stopping = new Set<string>();
   private closing = false;
+  private idleTimer = setInterval(() => void this.evictIdle().catch(error=>console.error(safeError(error))),60_000).unref();
   private discovering?: Promise<void>;
   private pendingDiscovery = new Set<string | null>();
   // A checkpoint's ancestors are immutable. Reopening the JSONL creates fresh entry objects.
   private compactionTokens = new WeakMap<CompactionEntry, number>();
+  private histories = new WeakMap<SessionManager, { version: string; leaf?: SessionEntry; persisted: ChatMessage[]; hidden: Set<string>; known?: Set<string> }>();
   private proxyAgents = new Map<string, Agent | ProxyAgent>();
   private proxyRoute(provider: string) {
     const config=this.store.state.preferences.proxy;
@@ -168,7 +195,7 @@ export class Runtime {
   }
   emit(event: ServerEvent) { for (const listener of this.listeners) listener(event); }
   changed(record?: SessionRecord) { this.store.save(); this.emit({ type: "state", data: this.store.state }); if (record) this.emit({ type: "record", sessionId: record.id, data: record }); }
-  modelRuntime() { return this.catalog ??= ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false }); }
+  modelRuntime() { return this.catalog ??= createDeskModelRuntime(); }
   async models(id?: string, refresh=false, workspaceId?: string) {
     const record=id?this.store.record(id):undefined;
     const models = await this.modelRuntime();
@@ -179,22 +206,28 @@ export class Runtime {
       const results=await Promise.all(models.getProviders().filter(p=>models.hasConfiguredAuth(p.id)).map(p=>this.withProxy(p.id,()=>models.refresh({...options,providers:[p.id]}))));
       result={aborted:options.signal!.aborted||results.some(r=>r.aborted),errors:new Map(results.flatMap(r=>[...r.errors]))};
     }else result=await this.withProxy("",()=>models.refresh(options));
+    return this.modelCatalog(models, result, record, workspaceId);
+  }
+  private async modelCatalog(models: ModelRuntime, result: Awaited<ReturnType<ModelRuntime["refresh"]>>, record?: SessionRecord, workspaceId?: string) {
     const workspace=this.store.state.workspaces.find(w=>w.id===(record?.workspaceId||workspaceId));
     const manager = SettingsManager.create(workspace?.remote ? join(deskDir,"ssh-workspaces",workspace.id) : record?.cwd||workspace?.path||agentDir, agentDir);
     const settings = manager.getSettings(), global = manager.getGlobalSettings();
     if(!this.store.state.preferences.modelSelection){const selection:Record<string,string[]>={};for(const model of models.getAvailableSnapshot())(selection[model.provider]??=[]).push(model.id);this.store.state.preferences.modelSelection=selection;this.changed();}
     const selection=this.store.state.preferences.modelSelection;
     const info=(raw:ReturnType<ModelRuntime["getModels"]>[number])=>{
-      const m=withRequiredAdaptiveThinking(raw);
-      return {id:m.id,provider:m.provider,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,reasoning:Boolean(m.reasoning),thinkingLevels:getSupportedThinkingLevels(m),thinking:clampThinkingLevel(m,settings.modelThinkingLevels?.[`${m.provider}/${m.id}`]??settings.defaultThinkingLevel??"medium")};
+      const m=withRequiredThinking(raw);
+      const name=m.provider===LLAMA_PROVIDER_ID&&m.label?`${m.name} · ${m.label}`:m.name;
+      return {id:m.id,provider:m.provider,name,sdkMatch:m.provider===LLAMA_PROVIDER_ID?undefined:modelCapabilities(m.api,m.id)?.provider,contextWindow:m.contextWindow,maxTokens:m.maxTokens,reasoning:Boolean(m.reasoning),thinkingLevels:getSupportedThinkingLevels(m),thinking:clampThinkingLevel(m,settings.modelThinkingLevels?.[`${m.provider}/${m.id}`]??settings.defaultThinkingLevel??"medium")};
     };
     const available = models.getAvailableSnapshot().filter(m => selection[m.provider] === undefined || selection[m.provider].includes(m.id));
-    const providers=await Promise.all(models.getProviders().map(async p=>{
-      const apiKey=Boolean(p.auth.apiKey?.login),builtinApiKey=builtinApiKeyProviders.has(p.id)&&apiKey;
-      const authType=(await this.withProxy(p.id,()=>models.checkAuth(p.id)))?.type;
-      return {id:p.id,name:p.name,configured:models.hasConfiguredAuth(p.id),oauth:Boolean(p.auth.oauth?.login),apiKey,builtinApiKey,authType,
+    // refresh() has already resolved credentials for this availability snapshot.
+    const providers=models.getProviders().map(p=>{
+      const apiKey=Boolean(p.auth.apiKey?.login),builtinApiKey=apiKey&&(builtinApiKeyProviders.has(p.id)||p.id===LLAMA_PROVIDER_ID&&!!models.getRegisteredNativeProvider(p.id));
+      const configured=models.hasConfiguredAuth(p.id);
+      const authType = !configured ? undefined : models.isUsingOAuth(p.id) ? "oauth" as const : "api_key" as const;
+      return {id:p.id,name:p.name,configured,oauth:Boolean(p.auth.oauth?.login),apiKey,builtinApiKey,authType,
         builtinKeyStored:builtinApiKey&&authType==="api_key"&&models.getProviderAuthStatus(p.id).source==="stored"};
-    }));
+    });
     const visibleProviders=new Set(providers.filter(p=>p.configured||selection[p.id]!==undefined).map(p=>p.id));
     if (available.some(m => m.api === "openai-responses")) {
       // The composer can send as soon as it receives the catalog. SDK streams report import failures.
@@ -209,11 +242,11 @@ export class Runtime {
   }
   async selectModels(provider:string,ids:unknown) {
     this.assertModelSelection(provider,ids);
-    const models=await this.modelRuntime();await models.refresh({allowNetwork:false});
+    const models=await this.modelRuntime(), result=await this.withProxy("",()=>models.refresh({allowNetwork:false}));
     if(!models.getProvider(provider))throw new Error("供应商不存在，请刷新后重试");
     if(ids.some(id=>!models.getModel(provider,id)))throw new Error("模型不存在，请刷新后重试");
     (this.store.state.preferences.modelSelection??={})[provider]=[...new Set(ids)];this.changed();
-    const catalog=await this.models();this.emit({type:"models",data:catalog});return catalog;
+    const catalog=await this.modelCatalog(models,result);this.emit({type:"models",data:catalog});return catalog;
   }
   private async probeRuntime(draft?:Record<string,any>,sessionId?:string) {
     if(!draft)return sessionId?(await this.get(sessionId)).session.modelRuntime:await this.modelRuntime();
@@ -235,7 +268,10 @@ export class Runtime {
       if(!response.ok)throw new Error(`拉取模型失败（HTTP ${response.status}）`);
       const value=await response.json() as any,items=Array.isArray(value)?value:value.data||value.models;
       if(!Array.isArray(items))throw new Error("响应中没有模型列表，请手动填写模型 ID");
-      return [...new Map(items.filter((m:any)=>typeof (m.id||m.name)==="string").map((m:any)=>{const id=String(m.id||m.name).replace(/^models\//,"");return [id,{id,name:m.displayName||m.name||id,contextWindow:m.contextWindow||m.context_window||m.inputTokenLimit||128000,maxTokens:m.maxTokens||m.max_output_tokens||m.outputTokenLimit||16384,reasoning:Boolean(m.reasoning),input:["text"]}];})).values()];
+      return [...new Map(items.filter((m:any)=>typeof (m.id||m.name)==="string").map((m:any)=>{const id=String(m.id||m.name).replace(/^models\//,"");const contextWindow=m.contextWindow||m.context_window||m.inputTokenLimit,maxTokens=m.maxTokens||m.max_output_tokens||m.outputTokenLimit;
+        const input=m.input??m.architecture?.input_modalities;
+        return [id,modelDefaults({id,name:m.displayName||m.name||id,...(contextWindow&&{contextWindow}),...(maxTokens&&{maxTokens}),
+          ...(typeof m.reasoning==="boolean"&&{reasoning:m.reasoning}),...(Array.isArray(input)&&input.includes("text")&&{input:input.includes("image")?["text","image"]:["text"]})},protocol)];})).values()];
     });
   }
   async testModel(provider:string,id:string,sessionId?:string,options:{prompt?:string;draft?:Record<string,any>;signal?:AbortSignal;log?:(log:ModelProbeLog)=>void}={}) {
@@ -263,7 +299,7 @@ export class Runtime {
         catch(error){transportError=error;throw error;}
       };
       const usesFetch=/^(openai|azure-openai|anthropic|google|mistral)/.test(model.api);
-      const stream=models.streamSimple(withRequiredAdaptiveThinking(model),{messages:[{role:"user",content:[{type:"text",text:options.prompt||"Reply with OK."}],timestamp:Date.now()}]},{maxTokens:256,maxRetries:0,reasoning:"minimal",signal,transport:"sse",env,...(usesFetch?{fetch:loggedFetch}:{}),onPayload:payload=>{if(!usesFetch)log("request",{api:model.api,baseUrl:auth?.auth.baseUrl||model.baseUrl,payload,proxy:connection});},onResponse:response=>{status=response.status;if(!sawHTTP)log("response",response);},onProviderStreamEvent:event=>{log("response",{event});}});
+      const stream=models.streamSimple(withRequiredThinking(model),{messages:[{role:"user",content:[{type:"text",text:options.prompt||"Reply with OK."}],timestamp:Date.now()}]},{maxTokens:256,maxRetries:0,reasoning:"minimal",signal,transport:"sse",env,...(usesFetch?{fetch:loggedFetch}:{}),onPayload:payload=>{if(!usesFetch)log("request",{api:model.api,baseUrl:auth?.auth.baseUrl||model.baseUrl,payload,proxy:connection});},onResponse:response=>{status=response.status;if(!sawHTTP)log("response",response);},onProviderStreamEvent:event=>{log("response",{event});}});
       for await(const event of stream)if(event.type==="text_delta")log("output",event.delta);
       const result=await stream.result();
       if(result.stopReason==="error"||result.stopReason==="aborted")throw new Error(result.errorMessage||"模型连接测试已取消或超时",{cause:transportError});
@@ -370,7 +406,7 @@ export class Runtime {
     else if (versionsChanged) this.store.save();
     for (const [id, live] of this.live) {
       const record = this.store.record(id);
-      if (record.sessionPath && affected(record.sessionPath) && !this.remote.workspaceFor(id) && live.fileVersion !== sessionVersion(record.sessionPath) && live.session.isIdle && record.status !== "running" && !this.creating.has(id) && [...this.listeners].some(listener => !listener.sessions || listener.sessions.has(id))) {
+      if (record.sessionPath && affected(record.sessionPath) && !this.remote.workspaceFor(id) && live.fileVersion !== sessionVersion(record.sessionPath) && live.session.isIdle && record.status !== "running" && !this.creating.has(id) && this.watched(id)) {
         this.emit({ type: "snapshot", sessionId: id, data: await this.snapshot(id) });
       }
     }
@@ -492,9 +528,38 @@ export class Runtime {
     }
     return record;
   }
+  private watched(id: string) {
+    return [...this.listeners].some(listener=>!listener.sessions || listener.sessions.has(id));
+  }
+  async evictIdle(now=Date.now()) {
+    const pending: Promise<void>[] = [];
+    for (const [id,live] of this.live) {
+      if (this.closing || live.evicting || this.creating.has(id)) continue;
+      if (this.watched(id)) live.lastUsed = now;
+      if (now - live.lastUsed < 15*60_000) continue;
+      const record = this.store.record(id), {session} = live;
+      if (!session.isIdle || session.isRetrying || session.isBashRunning || session.hasPendingBashMessages ||
+          record.status==="running" || live.submission || live.progressTimer || this.stopping.has(id) || this.delegations.has(id) ||
+          record.pending?.length || session.getSteeringMessages().length || session.getFollowUpMessages().length ||
+          [...this.requests.values()].some(({request})=>request.sessionId===id)) continue;
+      // A new session can have setup entries before Pi writes the first message to disk.
+      const file = session.sessionManager.getSessionFile();
+      if (record.sessionPath ? !existsSync(record.sessionPath) :
+          session.sessionManager.getEntries().some(e=>!["model_change","thinking_level_change","session_info"].includes(e.type))) continue;
+      live.evicting = this.release(live,"reload").finally(()=>{
+        if (this.live.get(id)!==live) return;
+        this.live.delete(id);
+        if (file) this.sessionOwners.delete(sessionKey(file));
+      });
+      pending.push(live.evicting);
+    }
+    await Promise.all(pending);
+  }
   async get(id: string): Promise<Live> {
     const pending = this.creating.get(id); if (pending) return measureSessionLoad("runtime.wait-existing-load", () => pending);
     const existing = this.live.get(id);
+    if (existing?.evicting) { await existing.evicting; return this.get(id); }
+    if (existing) existing.lastUsed = Date.now();
     const record = this.store.record(id);
     if (existing && existing.session.isIdle && record.status !== "running" && !this.remote.workspaceFor(id) && record.sessionPath && existing.fileVersion !== sessionVersion(record.sessionPath)) {
       if (!existsSync(record.sessionPath)) throw new Error("Pi 会话文件已删除，请刷新会话列表");
@@ -505,19 +570,22 @@ export class Runtime {
     const source = record.sessionPath && existsSync(record.sessionPath) ? realpathSync(record.sessionPath) : undefined;
     const key = source && (process.platform === "win32" ? source.toLowerCase() : source);
     if (key) { const owner = this.sessionOwners.get(key); if (owner && owner !== id) throw new Error("此原生会话已在另一个入口打开，请切换使用或创建独立分支"); this.sessionOwners.set(key, id); }
+    const diagnostics:SessionDiagnostics={timings:[],servers:new Map(),changed:()=>{
+      if(this.live.get(id)?.diagnostics===diagnostics&&!this.creating.has(id))this.progress(id);
+    }};
     const promise = Promise.resolve().then(() => traceSessionLoad(id, () => measureSessionLoad("runtime.load", async () => {
       if (existing) {
         await measureSessionLoad("runtime.release", () => this.release(existing, "reload"));
         this.live.delete(id);
       }
-      return this.load(id);
-    })));
+      return this.load(id,diagnostics);
+    }),diagnostics));
     this.creating.set(id, promise);
     try { const live = await promise; const file = live.session.sessionManager.getSessionFile(); if (file) this.sessionOwners.set(process.platform === "win32" ? file.toLowerCase() : file, id); return live; }
     catch (error) { if (key && this.sessionOwners.get(key) === id) this.sessionOwners.delete(key); throw error; }
     finally { this.loadingManagers.delete(id); this.creating.delete(id); }
   }
-  private async load(id: string): Promise<Live> {
+  private async load(id: string,diagnostics:SessionDiagnostics): Promise<Live> {
     let record = this.store.record(id);
     const workspace = this.store.state.workspaces.find(w => w.id === record.workspaceId);
     if (!workspace) throw new Error("工作区不存在");
@@ -580,18 +648,26 @@ export class Runtime {
       return this.store.state.preferences.roles?.find(role => role.id === id)?.prompt;
     };
     let appliedRolePrompt = rolePrompt();
-    await measureSessionLoad("resources.reload", () => loader.reload({ resolveProjectTrust: async () => true }));
+    // The workspace decision is already made. Load the selected plugins in one measured pass.
+    settings.setProjectTrusted(true);
+    timeExtensionLoads(loader);
+    await measureSessionLoad("resources.reload", () => loader.reload());
     const sessionPath = record.sessionPath;
+    const preview = this.preview?.id === id ? this.preview : undefined;
+    if (preview) { clearTimeout(preview.timer); this.preview = undefined; }
     const manager = sessionPath && existsSync(sessionPath)
-      ? measureSessionLoad("history.open", () => SessionManager.open(sessionPath, dirname(sessionPath), contextCwd))
+      ? preview && preview.path === sessionPath && preview.cwd === contextCwd && preview.version === sessionVersion(sessionPath)
+        ? preview.manager
+        : measureSessionLoad("history.open", () => SessionManager.open(sessionPath, dirname(sessionPath), contextCwd))
       : SessionManager.create(contextCwd, workspace.remote?join(sessionRoot,"--ssh-"+workspace.id+"--"):join(sessionRoot, `--${record.cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`), record.parentId ? { id: subagentSessionPrefix + record.id } : undefined);
     this.loadingManagers.set(id, manager);
+    if(preview?.manager===manager)diagnostics.timings.push({phase:"history.open",ms:preview.ms});
     if (record.sessionPath && !workspace.remote) {
       const context = manager.buildSessionContext();
       record.model = context.model ? `${context.model.provider}/${context.model.modelId}` : undefined;
       record.thinking = context.thinkingLevel;
     }
-    const modelRuntime = await measureSessionLoad("models.load", () => ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false }));
+    const modelRuntime = await measureSessionLoad("models.load", createDeskModelRuntime);
     record.modelRequests = 0; record.modelRequestsEstimated = false;
     let requested = false;
     for (const entry of manager.getEntries()) {
@@ -613,10 +689,10 @@ export class Runtime {
     };
     const stream = modelRuntime.stream.bind(modelRuntime); const streamSimple = modelRuntime.streamSimple.bind(modelRuntime);
     modelRuntime.stream = (model, context, options) => { countRequest(model); return this.withProxy(model.provider,(env,proxied)=>stream(model, context, {...options,env:{...options?.env,...env},...(proxied?{transport:"sse"}:{})} as typeof options)); };
-    modelRuntime.streamSimple = (model, context, options) => { countRequest(model); return this.withProxy(model.provider,(env,proxied)=>streamSimple(withRequiredAdaptiveThinking(model), context, {...options,env:{...options?.env,...env},...(proxied?{transport:"sse"}:{})})); };
+    modelRuntime.streamSimple = (model, context, options) => { countRequest(model); return this.withProxy(model.provider,(env,proxied)=>streamSimple(withRequiredThinking(model), context, {...options,env:{...options?.env,...env},...(proxied?{transport:"sse"}:{})})); };
     const selection=this.store.state.preferences.modelSelection;
     const initialModel = record.model ? modelRuntime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === record.model) : !record.sessionPath&&selection ? modelRuntime.getAvailableSnapshot().find(m=>selection[m.provider]===undefined||selection[m.provider].includes(m.id)) : undefined;
-    const model = initialModel && withRequiredAdaptiveThinking(initialModel);
+    const model = initialModel && withRequiredThinking(initialModel);
     const subagents=record.depth<2&&enabled.has("builtin:subagent");
     const question=defineTool({name:"request_user_input",label:"向用户提问",description:"Ask the user when clarification or a decision is needed before proceeding. Supply options for a choice, or omit options for free text. The user may also enter a custom answer. Wait for the response; never invent the user's answer.",parameters:Type.Object({question:Type.String({minLength:1,maxLength:2000}),options:Type.Optional(Type.Array(Type.String({minLength:1,maxLength:500}),{minItems:2,maxItems:8}))}),execute:async(_id,args,signal)=>{
       const answer=await this.ask({sessionId:id,type:"question",title:args.question,options:args.options},signal);
@@ -661,11 +737,11 @@ export class Runtime {
     const selected = record.model && modelRuntime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === record.model);
     const sessionModel = selected || session.model;
     if (sessionModel) {
-      const effective = withRequiredAdaptiveThinking(sessionModel);
+      const effective = withRequiredThinking(sessionModel);
       if (JSON.stringify(effective) !== JSON.stringify(session.model)) await session.setModel(effective);
     }
-    const live: Live = { session: result.session, loader, refreshPrompts, metrics: {}, runId: "", started: 0, turnStarted: 0, generationMs: 0, output: 0, tools: new Map(), widgets: {}, modelNeedsSelection: Boolean(record.model && !selected || result.modelFallbackMessage || !record.model&&!record.sessionPath&&selection&&!model),
-      refreshRole: () => {
+    const live: Live = { session: result.session, lastUsed:Date.now(), loader, refreshPrompts, metrics: {}, runId: "", started: 0, turnStarted: 0, generationMs: 0, output: 0, tools: new Map(), widgets: {}, modelNeedsSelection: Boolean(record.model && !selected || result.modelFallbackMessage || !record.model&&!record.sessionPath&&selection&&!model),
+      diagnostics,refreshRole: () => {
         if (session.isIdle && record.status !== "running") appliedRolePrompt = rolePrompt();
       },
     };
@@ -687,6 +763,7 @@ export class Runtime {
     return live;
   }
   private onEvent(record: SessionRecord, live: Live, event: AgentSessionEvent) {
+    live.lastUsed = Date.now();
     const now = performance.now();
     if (event.type === "message_start" || event.type === "message_end") { record.updatedAt = new Date().toISOString(); this.changed(record); }
     if (event.type === "queue_update") {
@@ -731,8 +808,30 @@ export class Runtime {
       live.session.clearQueue();
       this.changed(record);
     }
+    if(event.type==="agent_start"&&live.directWait){live.directWait=0;this.progress(record.id);}
     if (event.type === "tool_execution_start") { const trace = this.trace(record.id, "tool_start", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }); live.tools.set(event.toolCallId, { started: now, trace }); }
-    if (event.type === "tool_execution_end") { const tool = live.tools.get(event.toolCallId); this.trace(record.id, event.isError ? "tool_error" : "tool_end", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }, tool ? now - tool.started : undefined); live.tools.delete(event.toolCallId); }
+    if ((event.type==="tool_execution_start"||event.type==="tool_execution_update"&&event.toolName==="codemode")&&live.diagnostics.servers.size) {
+      const tool=live.tools.get(event.toolCallId);
+      if(tool){
+        // Codemode publishes a running nested call before awaiting the pending namespace.
+        const calls:{name:string;status:string}[]=event.type==="tool_execution_update"?event.partialResult?.details?.calls??[]:[];
+        const names=[event.toolName,...calls.filter(c=>c.status==="running").map(c=>c.name)];
+        const all=["tool_search","list_mcp_resources","list_mcp_resource_templates","read_mcp_resource"].includes(event.toolName);
+        const waits=new Map<string,number>();
+        for(const {status} of live.diagnostics.servers.values()){
+          if(status.state!=="connecting")continue;
+          const prefix=mcpNamespace(status.name)+"__";
+          if(all||names.some(name=>name.startsWith(prefix)))waits.set(status.name,tool.waits?.get(status.name)??Date.now());
+        }
+        if(waits.size||tool.waits?.size){tool.waits=waits;this.progress(record.id);}
+      }
+    }
+    if (event.type === "tool_execution_end") {
+      const tool = live.tools.get(event.toolCallId);
+      this.trace(record.id, event.isError ? "tool_error" : "tool_end", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }, tool ? now - tool.started : undefined);
+      live.tools.delete(event.toolCallId);
+      if(tool?.waits?.size)this.progress(record.id);
+    }
     if (["compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end"].includes(event.type)) {
       const trace = this.trace(record.id, event.type, event.type.startsWith("compaction") ? "上下文压缩" : "自动重试", Object.fromEntries(Object.entries(event).filter(([key]) => key !== "type" && key !== "result")));
       if (event.type === "auto_retry_start") live.retry = trace;
@@ -743,6 +842,7 @@ export class Runtime {
       record.status = record.error ? "error" : event.aborted ? "paused" : "idle";
       record.outcome = record.error ? "failed" : event.aborted ? "cancelled" : record.outcome ?? "completed";
       live.metrics.endedAt = new Date().toISOString(); live.metrics.durationMs = live.started ? now - live.started : undefined;
+      if(record.parentId)record.lastRun=live.metrics;
       record.unread = true; record.updatedAt = live.metrics.endedAt; this.trace(record.id, "settled", event.aborted ? "运行已停止" : "运行结束", live.metrics); this.changed(record); this.progress(record.id);
     }
     if(event.type!=="message_update"){
@@ -802,30 +902,46 @@ export class Runtime {
   private progress(id: string) {
     const live = this.live.get(id); if (!live || !this.listeners.size || this.closing) return;
     const parent = this.store.record(id).parentId; if (parent) this.progress(parent);
-    const watched=()=>[...this.listeners].some(listener=>!listener.sessions||listener.sessions.has(id));
-    if(live.progressTimer||!watched())return;
+    if(live.progressTimer||!this.watched(id))return;
     live.progressTimer = setTimeout(() => {
-      live.progressTimer = undefined; if (this.live.get(id) !== live || this.closing || !watched()) return;
+      live.progressTimer = undefined; if (this.live.get(id) !== live || this.closing || !this.watched(id)) return;
       void this.snapshot(id).then(data => this.emit({ type: "snapshot", sessionId: id, data })).catch(error => this.emit({ type: "notice", sessionId: id, data: { message: safeError(error) } }));
     }, 100);
     live.progressTimer.unref();
   }
-  history(id: string): ChatMessage[] | null {
+  history(id: string): Pick<SessionSnapshot,"messages"|"transcript"> | null {
     const record = this.store.record(id);
     const live = this.live.get(id);
     if (live && !this.creating.has(id) && !live.resourcesStale && live.fileVersion === sessionVersion(record.sessionPath)) return null;
-    if (!record.sessionPath) return [];
-    if (!existsSync(record.sessionPath)) throw new Error("Pi 会话文件已删除，请刷新会话列表");
-    const manager = measureSessionLoad("history.open", () => SessionManager.open(record.sessionPath!, undefined, record.cwd));
-    const {persisted,hidden}=this.historyMessages(manager);
-    return persisted.filter(message=>!hidden.has(message.entryId!));
+    const {sessionPath:path,cwd}=record;
+    if (!path) return {messages:[]};
+    const version=sessionVersion(path);
+    if (!version) throw new Error("Pi 会话文件已删除，请刷新会话列表");
+    const started=performance.now();
+    const manager = measureSessionLoad("history.open", () => SessionManager.open(path, dirname(path), cwd));
+    // Keep at most one preview while the selected session starts. A switch can cancel startup.
+    clearTimeout(this.preview?.timer);
+    const history=this.historyMessages(manager);
+    this.preview={id,path,cwd,version,manager,ms:Math.round(performance.now()-started),timer:setTimeout(()=>{this.preview=undefined;},5000).unref()};
+    const messages=history.hidden.size ? history.persisted.filter(m=>!history.hidden.has(m.entryId!)) : history.persisted;
+    return {messages,transcript:{version:history.version,length:messages.length}};
   }
   private historyMessages(manager: SessionManager) {
     return measureSessionLoad("history.project", () => {
-      // Display the full branch, including compacted/excluded history; the SDK controls model context.
-      const branch = manager.getBranch();
+      // Append-only branches can reuse their displayed prefix. Edits can change earlier rows.
+      const previous = this.histories.get(manager), leaf = manager.getLeafEntry();
+      if (previous && previous.leaf === leaf) return previous;
+      const tail: SessionEntry[] = [];
+      let cursor = leaf;
+      while (previous && cursor && cursor !== previous.leaf) {
+        if (cursor.type === "context_edit" || cursor.type === "custom" && cursor.customType?.startsWith("pi-desk-message-")) break;
+        tail.push(cursor);
+        cursor = cursor.parentId ? manager.getEntry(cursor.parentId) : undefined;
+      }
+      const prefix = previous && cursor === previous.leaf ? previous : undefined;
+      const entries = prefix ? tail.reverse() : manager.getBranch();
       const excluded = new Map<string,"native"|"manual">(); const hidden = new Set<string>(); const replacements = new Map<string,ChatMessage["content"]>();
-      for(const entry of branch) {
+      for(const entry of entries) {
         if(entry.type === "context_edit") {
           if(entry.replacement === null) excluded.set(entry.targetId,excluded.get(entry.targetId) ?? "native");
           else { excluded.delete(entry.targetId); replacements.set(entry.targetId,entry.replacement.content as ChatMessage["content"]); }
@@ -836,82 +952,193 @@ export class Runtime {
           if(entry.customType === "pi-desk-message-exclude" && excluded.has(target)) excluded.set(target,"manual");
         }
       }
-      const persisted = branch.flatMap(sourceEntry => {
+      const added = entries.flatMap(sourceEntry => {
         let estimatedTokensAfter: number | undefined;
         if (sourceEntry.type === "compaction") {
           estimatedTokensAfter = this.compactionTokens.get(sourceEntry);
           if (estimatedTokensAfter === undefined) {
-            estimatedTokensAfter = buildSessionProjection(branch, sourceEntry.id).messages.reduce((sum, m) => sum + estimateTokens(m), 0);
+            estimatedTokensAfter = buildSessionProjection(prefix ? manager.getBranch(sourceEntry.id) : entries, sourceEntry.id).messages.reduce((sum, m) => sum + estimateTokens(m), 0);
             this.compactionTokens.set(sourceEntry, estimatedTokensAfter);
           }
         }
         return sessionEntryToContextMessages(sourceEntry).map(message=>({...message, ...(message.role==="compactionSummary"?{estimatedTokensAfter}:{}), ...(replacements.has(sourceEntry.id)?{content:replacements.get(sourceEntry.id)}:{}), entryId:sourceEntry.id, completedAt:Date.parse(sourceEntry.timestamp), contextExcluded:excluded.has(sourceEntry.id), ...(excluded.get(sourceEntry.id)==="manual"?{manuallyExcluded:true}:{})} as ChatMessage));
-    });
-    return {persisted,hidden};
+      });
+      const known = prefix?.known;
+      if (known) for (const message of added) known.add(messageKey(message));
+      const history = {version:prefix?.version ?? randomUUID(), leaf, persisted:prefix ? prefix.persisted.concat(added) : added, hidden:prefix?.hidden ?? hidden, known};
+      this.histories.set(manager, history);
+      return history;
     });
   }
-  async snapshot(id: string): Promise<SessionSnapshot> {
-    const record = this.store.record(id);
-    const { session, loader, metrics, streaming, tools, retry, refreshRole } = await this.get(id);
-    refreshRole();
-    const stats = measureSessionLoad("snapshot.stats", () => session.getSessionStats());
-    const traces = measureSessionLoad("snapshot.traces", () => this.traces(id));
-    const timing = new Map(traces.filter(t=>t.type === "assistant").map(t=>[(t.data as {messageTimestamp?:number}|undefined)?.messageTimestamp,t]));
-    const toolTiming = new Map(traces.filter(t=>t.type === "tool_end" || t.type === "tool_error").map(t=>[(t.data as {toolCallId?:string}|undefined)?.toolCallId,t.durationMs]));
+  private appendStats(stats: NonNullable<Live["stats"]>, manager: SessionManager) {
+    const entries = manager.getEntries().slice(stats.count);
+    if (entries.at(-1) !== manager.getLeafEntry()) return;
+    let parent = stats.leaf;
+    const value = {...stats.value, tokens:{...stats.value.tokens}};
+    let {performance} = stats;
+    for (const entry of entries) {
+      if ((entry.parentId ? manager.getEntry(entry.parentId) : undefined) !== parent) return;
+      parent = entry;
+      if (entry.type === "custom") {
+        const type = (entry.data as {type?:string} | undefined)?.type;
+        if (entry.customType === "pi-desk-event" && (type === "assistant" || type === "tool_end" || type === "tool_error")) performance = undefined;
+        continue;
+      }
+      // Let Pi reproject system changes, edits, compaction and other special entries.
+      if (entry.type !== "message" || !("content" in entry.message) || entry.message.content == null) return;
+      const m = entry.message;
+      if (m.role === "user") value.userMessages++;
+      else if (m.role === "assistant" || m.role === "toolResult") {
+        performance = undefined;
+        if (m.role === "assistant") {
+          value.assistantMessages++;
+          value.toolCalls += m.content.filter(c=>c.type==="toolCall").length;
+        }
+        if (m.usage) {
+          for (const key of ["input","output","cacheRead","cacheWrite"] as const) value.tokens[key] += m.usage[key];
+          value.tokens.total = value.tokens.input + value.tokens.output + value.tokens.cacheRead + value.tokens.cacheWrite;
+        }
+      } else return;
+      const context = value.contextUsage;
+      if (context) {
+        const usage = getLastAssistantUsage([entry]);
+        const tokens = usage ? calculateContextTokens(usage) : context.tokens === null ? null : context.tokens + estimateTokens(m);
+        value.contextUsage = {...context,tokens,percent:tokens === null ? null : tokens/context.contextWindow*100};
+      }
+    }
+    return {value, performance};
+  }
+  private sessionStats(live: Live) {
+    const {session,stats} = live, manager = session.sessionManager;
+    // Totals cover all branches, but context usage follows the current leaf and model.
+    const leaf = manager.getLeafEntry(), count = manager.getEntryCount(), contextWindow = (session.routedModel?.model ?? session.model)?.contextWindow;
+    if (stats && stats.leaf === leaf && stats.count === count && stats.contextWindow === contextWindow) return stats;
+    const next = measureSessionLoad("snapshot.stats", () => {
+      const appended = stats && count > stats.count && stats.contextWindow === contextWindow ? this.appendStats(stats,manager) : undefined;
+      return appended ?? {value:session.getSessionStats()};
+    });
+    live.stats = {leaf,count,contextWindow,...next};
+    return live.stats;
+  }
+  private performanceStats(session: AgentSession) {
+    const entries = session.sessionManager.getEntries();
+    const timing = new Map<number, TraceEntry>(), toolTiming = new Map<string, number | undefined>();
+    for (const entry of entries) {
+      if (entry.type !== "custom" || entry.customType !== "pi-desk-event") continue;
+      const trace = entry.data as TraceEntry | undefined;
+      if (typeof trace?.label !== "string") continue;
+      const data = trace.data as {messageTimestamp?:number; toolCallId?:string} | undefined;
+      if (trace.type === "assistant" && data?.messageTimestamp !== undefined) timing.set(data.messageTimestamp,trace);
+      if ((trace.type === "tool_end" || trace.type === "tool_error") && data?.toolCallId !== undefined) toolTiming.set(data.toolCallId,trace.durationMs);
+    }
+    let lastFirstTokenMs:number|undefined;
     let modelMs=0, toolMs=0, timedResponses=0, timedTools=0, ttftMs=0, ttftCount=0, decodeMs=0, decodeTokens=0;
-    for(const entry of session.sessionManager.getEntries()) {
+    for(const entry of entries) {
       if(entry.type !== "message") continue;
       const m=entry.message;
       if(m.role === "assistant") {
         const trace=timing.get(m.timestamp), data=trace?.data as {firstTokenMs?:number;decodeMs?:number}|undefined;
         const duration=m.durationMs ?? trace?.durationMs;
         if(duration !== undefined && Number.isFinite(duration) && duration >= 0) {modelMs+=duration;timedResponses++;}
-        if(data?.firstTokenMs !== undefined && Number.isFinite(data.firstTokenMs) && data.firstTokenMs >= 0) {ttftMs+=data.firstTokenMs;ttftCount++;}
+        if(data?.firstTokenMs !== undefined && Number.isFinite(data.firstTokenMs) && data.firstTokenMs >= 0) {lastFirstTokenMs=data.firstTokenMs;ttftMs+=data.firstTokenMs;ttftCount++;}
         if(data?.decodeMs && data.decodeMs > 0 && Number.isFinite(data.decodeMs) && m.usage.output > 0) {decodeMs+=data.decodeMs;decodeTokens+=m.usage.output;}
       } else if(m.role === "toolResult") {
         const duration=m.durationMs ?? toolTiming.get(m.toolCallId);
         if(duration !== undefined && Number.isFinite(duration) && duration >= 0) {toolMs+=duration;timedTools++;}
       }
     }
-    const performance={modelMs:timedResponses?modelMs:undefined,toolMs:timedTools?toolMs:undefined,firstTokenMs:ttftCount?ttftMs/ttftCount:undefined,tokensPerSecond:decodeMs>0?decodeTokens/(decodeMs/1000):undefined,timedResponses};
+    return {modelMs:timedResponses?modelMs:undefined,toolMs:timedTools?toolMs:undefined,firstTokenMs:ttftCount?ttftMs/ttftCount:undefined,lastFirstTokenMs,tokensPerSecond:decodeMs>0?decodeTokens/(decodeMs/1000):undefined,timedResponses};
+  }
+  private modelContext(record:SessionRecord,live:Live) {
+    const {session}=live;
+    live.refreshRole();
+    const cached = this.sessionStats(live), stats = cached.value;
+    const performance = cached.performance ??= measureSessionLoad("snapshot.traces", () => this.performanceStats(session));
+    const systemPrompt = session.systemPrompt, activeTools = session.getActiveToolNames();
     let contextUsage: SessionSnapshot["stats"]["contextUsage"] = stats.contextUsage;
     if(contextUsage?.tokens != null) {
       // SDK occupancy is provider-anchored; component shares are character-based estimates, not billing counts.
-      const active=new Set(session.getActiveToolNames());
-      const weights={system:Math.ceil(session.systemPrompt.length/4),tools:Math.ceil(JSON.stringify(session.getAllTools().filter(t=>active.has(t.name)).map(({name,description,parameters})=>({name,description,parameters}))).length/4),messages:convertToLlm(session.messages).filter(m=>m.role!=="system").reduce((sum,m)=>sum+estimateTokens(m),0)};
+      const active=new Set(activeTools);
+      const weights={system:Math.ceil(systemPrompt.length/4),tools:Math.ceil(JSON.stringify(session.getAllTools().filter(t=>active.has(t.name)).map(({name,description,parameters})=>({name,description,parameters}))).length/4),messages:convertToLlm(session.messages).filter(m=>m.role!=="system").reduce((sum,m)=>sum+estimateTokens(m),0)};
       const total=weights.system+weights.tools+weights.messages;
       const system=total?Math.round(contextUsage.tokens*weights.system/total):0, tools=total?Math.min(contextUsage.tokens-system,Math.round(contextUsage.tokens*weights.tools/total)):0;
       contextUsage={...contextUsage,breakdown:{system,tools,messages:contextUsage.tokens-system-tools}};
     }
     const own = { userMessages: stats.userMessages, assistantMessages: stats.assistantMessages, modelRequests: record.modelRequests || 0, modelRequestsEstimated: record.modelRequestsEstimated, toolCalls: stats.toolCalls, tokens: stats.tokens, contextUsage, performance };
     record.lastStats = own;
+    return {systemPrompt,tools:activeTools,stats:own};
+  }
+  async snapshot(id: string): Promise<SessionSnapshot> {
+    const record = this.store.record(id), live = await this.get(id);
+    const { session, loader, metrics, streaming, tools, retry } = live;
+    const {systemPrompt,tools:activeTools,stats:own}=this.modelContext(record,live);
     const related = new Set([id]); let changed = true;
     while (changed) { changed = false; for (const r of this.store.state.sessions) if (r.parentId && related.has(r.parentId) && !related.has(r.id)) { related.add(r.id); changed = true; } }
     const aggregate = { ...own, tokens: { ...own.tokens }, sessions: 1 }; const seen = new Set([record.sessionPath || id]);
     for (const child of this.store.state.sessions.filter(r => r.id !== id && related.has(r.id))) {
       const identity = child.sessionPath || child.id; if (seen.has(identity)) continue; seen.add(identity);
-      const liveStats = this.live.get(child.id)?.session.getSessionStats();
-      const totals = liveStats || child.lastStats; if (!totals) continue;
+      const childLive = this.live.get(child.id);
+      const totals = childLive ? this.sessionStats(childLive).value : child.lastStats; if (!totals) continue;
       aggregate.sessions++; aggregate.userMessages += totals.userMessages; aggregate.assistantMessages += totals.assistantMessages; aggregate.modelRequests += child.modelRequests || 0; aggregate.toolCalls += totals.toolCalls;
       aggregate.modelRequestsEstimated ||= child.modelRequestsEstimated;
       for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) aggregate.tokens[key] += totals.tokens[key];
     }
-    const {persisted,hidden} = this.historyMessages(session.sessionManager);
-    const key = (m:ChatMessage) => `${m.role}/${m.timestamp}/${m.toolCallId||""}`;
-    const known = new Set(persisted.map(key));
-    const messages = persisted.filter(m=>!hidden.has(m.entryId!));
-    const pending = [...session.messages as ChatMessage[], ...(session.state.streamingMessage ? [session.state.streamingMessage as ChatMessage] : [])];
-    for (const message of pending) if (!known.has(key(message))) { messages.push(message); known.add(key(message)); }
-    return { record, messages, stats: own, aggregate, metrics, execution: { streaming, runningTools: [...tools.keys()], retry: record.status === "running" ? retry : undefined }, widgets: this.live.get(id)!.widgets, thinkingLevels: session.getAvailableThinkingLevels(), systemPrompt: session.systemPrompt,
-      tools: session.getActiveToolNames(), model: session.model && `${session.model.provider}/${session.model.id}`, thinking: session.thinkingLevel,
+    const history = this.historyMessages(session.sessionManager), {persisted,hidden} = history;
+    const messages = hidden.size ? persisted.filter(m=>!hidden.has(m.entryId!)) : persisted.slice();
+    // Only persisted rows survive unchanged across snapshots of this branch.
+    const transcript = {version:history.version, length:messages.length};
+    const finalized = session.messages as ChatMessage[], partial = session.state.streamingMessage as ChatMessage | undefined;
+    const same = (a:ChatMessage,b:ChatMessage) => a.role === b.role && a.timestamp === b.timestamp && (a.toolCallId || "") === (b.toolCallId || "");
+    // The SDK normally exposes the same ordered messages. Only index a divergent projection.
+    let i = 0;
+    while (i < finalized.length && i < persisted.length && same(finalized[i],persisted[i])) i++;
+    if (i < finalized.length) {
+      const known = history.known ??= new Set(persisted.map(messageKey));
+      const transient = new Set<string>();
+      const pending = finalized.slice(i);
+      if (partial) pending.push(partial);
+      for (const message of pending) {
+        const key = messageKey(message);
+        if (!known.has(key) && !transient.has(key)) { messages.push(message); transient.add(key); }
+      }
+    } else if (partial && !persisted.some(m=>same(m,partial))) messages.push(partial);
+    const extensions=loader.getExtensions(),pending=extensions.runtime.pendingNamespaces;
+    const pendingTools:string[]=[];
+    for(const {namespace:{name,aliases},ready} of pending.values()){
+      pendingTools.push(name.startsWith("mcp__")?`MCP · ${aliases?.[0]||name.slice(5)}`:name);
+      if(this.watchedTools.has(ready))continue;
+      this.watchedTools.add(ready);
+      const settled=()=>{if(this.live.get(id)===live&&!live.evicting)this.progress(id);};
+      ready.then(settled,settled);
+    }
+    const mcp=Array.from(live.diagnostics.servers.values(),({connection,status})=>{
+      if(status.state!=="connecting")return status;
+      const config=connection.entry.config;
+      let waitingSince=live.directWait&&[config.exposure,...Object.values(config.toolExposure??{})].includes("direct")?live.directWait:undefined;
+      for(const call of tools.values())waitingSince??=call.waits?.get(status.name);
+      return {...status,waitingSince};
+    });
+    return { record, messages, transcript, stats: own, aggregate, metrics, timings:live.diagnostics.timings, mcp, execution: { streaming, runningTools: [...tools.keys()], retry: record.status === "running" ? retry : undefined }, widgets: live.widgets, thinkingLevels: session.getAvailableThinkingLevels(), systemPrompt,
+      tools: activeTools, model: session.model && `${session.model.provider}/${session.model.id}`, thinking: session.thinkingLevel,
       resources: {
         skills: loader.getSkills().skills.map(s => ({ name: s.name, description: s.description })),
-        extensions: loader.getExtensions().extensions.filter(e=>!e.hidden).map(e => e.path),
+        extensions: extensions.extensions.filter(e=>!e.hidden).map(e => e.path),
+        pendingTools: pendingTools.length ? pendingTools : undefined,
         prompts: promptCommands(loader),
         commands: session.extensionRunner.getRegisteredCommands().map(c => ({ name: c.invocationName, description: c.description })),
       },
       queue: { steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() },
     };
+  }
+  async reconnectMcp(id:string,name:string){
+    const live=await this.get(id),runner=live.session.extensionRunner;
+    const server=live.diagnostics.servers.get(name);
+    const command=runner.getRegisteredCommands().find(c=>c.name==="mcp"&&c.sourceInfo.path==="builtin:mcp");
+    if(!command||!server||/\s/.test(name))throw Error("当前会话没有该 MCP 服务");
+    if(!["failed","disconnected","needs-auth"].includes(server.status.state))throw Error("该服务正在连接或已就绪");
+    const ctx=runner.createCommandContext();
+    await command.handler("reconnect "+name,{...ctx,ui:{...ctx.ui,notify(){}}});
+    this.progress(id);
   }
   async preparePrompt(id: string) {
     const record = this.store.record(id), live = await this.get(id);
@@ -920,7 +1147,7 @@ export class Runtime {
       await live.session.modelRuntime.refresh({ allowNetwork: false });
       const current = live.session.model;
       const available = current && live.session.modelRuntime.getAvailableSnapshot().find(m => m.provider === current.provider && m.id === current.id);
-      const model = available && withRequiredAdaptiveThinking(available);
+      const model = available && withRequiredThinking(available);
       if (current && !model) live.modelNeedsSelection = true;
       if (model && JSON.stringify(model) !== JSON.stringify(current)) await live.session.setModel(model);
       // Minimal settings are in memory; reload model-specific compaction without enabling resources.
@@ -979,19 +1206,28 @@ export class Runtime {
     if (record.title === "新会话") { record.title = text.trim().slice(0, 64) || "图片任务"; live.session.setSessionName(record.title); }
     live.runId = randomUUID(); live.started = performance.now(); live.generationMs = 0; live.output = 0;
     live.metrics = { startedAt: new Date().toISOString() };
+    if(record.parentId)record.lastRun=live.metrics;
+    if(live.directWait===undefined&&!text.startsWith("/")){
+      live.directWait=Date.now();
+      if(live.diagnostics.servers.size)this.progress(id);
+    }
     this.trace(id, "run_start", "任务开始"); this.changed(record);
     live.submission = submission;
     try { await submitPrompt(live.session, text, images); await live.session.waitForIdle(); }
     catch (error) { record.status = this.stopping.has(id) ? "paused" : "error"; record.outcome = record.status === "paused" ? "cancelled" : "failed"; record.error = safeError(error); this.trace(id, "error", record.error); throw error; }
     finally {
       if (live.submission === submission) live.submission = undefined;
+      if(live.directWait)live.directWait=0;
       if (record.status === "running") record.status = "idle";
+      clearTimeout(live.progressTimer); live.progressTimer = undefined;
       record.updatedAt = new Date().toISOString(); const snapshot = await this.snapshot(id); this.changed(record); this.emit({ type: "snapshot", sessionId: id, data: snapshot });
+      if(record.parentId)this.progress(record.parentId);
       const next = record.pending?.find(p => !p.paused && !p.queuedText);
       if (next && snapshot.record.outcome !== "truncated" && record.status === "idle" && !this.closing && !this.stopping.has(id)) void this.sendQueued(id, next.id, false).catch(error => this.emit({ type: "notice", sessionId: id, data: { message: safeError(error) } }));
     }
   }
   async stop(id: string) {
+    if(this.stopping.has(id))return;
     this.stopping.add(id);
     for (const controller of this.delegations.get(id) ?? []) controller.abort();
     try { for (const child of this.store.state.sessions.filter(r => r.parentId === id && r.status === "running")) await this.stop(child.id); await this.live.get(id)?.session.abort(); const record = this.store.record(id); record.status = "paused"; record.outcome = "cancelled"; for (const pending of record.pending || []) pending.paused = true; this.changed(record); }
@@ -1001,13 +1237,24 @@ export class Runtime {
     if (options.mode !== undefined) this.resolveMode(options.mode);
     const record = this.store.record(id); const live = await this.get(id);
     if (options.mode && options.mode !== record.mode && (!live.session.isIdle || record.status === "running")) throw new Error("请先停止运行，再修改模式");
-    if (options.model) { const runtime = live.session.modelRuntime; await runtime.refresh({ allowNetwork: false }); const model = runtime.getAvailableSnapshot().find(m => `${m.provider}/${m.id}` === options.model); if (!model) throw new Error("模型不可用"); await live.session.setModel(withRequiredAdaptiveThinking(model)); record.model = options.model; record.thinking = live.session.thinkingLevel; live.modelNeedsSelection = false; }
+    const current=live.session.model;
+    // A router refresh can change the template's effort levels without changing the model ID.
+    const modelId=options.model||(options.thinking&&current?.provider===LLAMA_PROVIDER_ID?`${current.provider}/${current.id}`:undefined);
+    if (modelId) {
+      const runtime=live.session.modelRuntime;
+      await runtime.refresh({allowNetwork:false});
+      const model=runtime.getAvailableSnapshot().find(m=>`${m.provider}/${m.id}`===modelId);
+      if(!model)throw new Error("模型不可用");
+      if(options.model||JSON.stringify(model)!==JSON.stringify(current))await live.session.setModel(withRequiredThinking(model));
+      record.model=modelId;record.thinking=live.session.thinkingLevel;live.modelNeedsSelection=false;
+    }
     if (options.thinking) { if (!live.session.getAvailableThinkingLevels().includes(options.thinking as Parameters<AgentSession["setThinkingLevel"]>[0])) throw new Error("当前模型不支持此思考强度"); live.session.setThinkingLevel(options.thinking as Parameters<AgentSession["setThinkingLevel"]>[0]); record.thinking = live.session.thinkingLevel; }
     if (options.mode && options.mode !== record.mode) { try { await this.release(live, "reload"); } finally { this.live.delete(id); } const previous = record.mode; record.mode = options.mode;
       try { await this.get(id); } catch (error) { record.mode = previous; throw error; } }
     if(options.mode)this.changed(record);else this.store.save();
-    const session=this.live.get(id)!.session;
-    const configuration={model:session.model&&`${session.model.provider}/${session.model.id}`,thinking:session.thinkingLevel,thinkingLevels:session.getAvailableThinkingLevels()};
+    const active=this.live.get(id)!,session=active.session;
+    const configuration={model:session.model&&`${session.model.provider}/${session.model.id}`,thinking:session.thinkingLevel,thinkingLevels:session.getAvailableThinkingLevels(),
+      ...(modelId&&!options.mode?this.modelContext(record,active):{})};
     this.emit({type:"configuration",sessionId:id,data:configuration});
     if(options.mode){const snapshot=await this.snapshot(id);this.emit({type:"snapshot",sessionId:id,data:snapshot});return snapshot;}
     return configuration;
@@ -1216,7 +1463,16 @@ export class Runtime {
     return { select: async (title, options, opts) => await ask("select", title, { options }, opts) as string | undefined,
       confirm: async (title, message, opts) => Boolean(await ask("confirm", title, { message }, opts)),
       input: async (title, placeholder, opts) => await ask("input", title, { message: placeholder }, opts) as string | undefined,
-      notify: (message, type) => this.emit({ type: "notice", sessionId, data: { message, type } }),
+      notify: (message, type) => {
+        // Keep configuration warnings, but don't leave stale connection errors above the live status.
+        if(type==="warning"&&message.startsWith("MCP servers need attention:\n")){
+          const servers=this.live.get(sessionId)?.diagnostics.servers;
+          const lines=message.split("\n").filter(line=>!servers?.has(/^  ([^:]+): (?:failed:|needs sign-in)/.exec(line)?.[1]??""));
+          if(lines.length===2)return;
+          message=lines.join("\n");
+        }
+        this.emit({type:"notice",sessionId,data:{message,type}});
+      },
       setStatus,
       setWidget: (key, value) => { const live = this.live.get(sessionId); if (!live) return; if (Array.isArray(value)) live.widgets[key] = value; else if (!value) delete live.widgets[key]; this.emit({ type: "widget", sessionId, data: { key, lines: live.widgets[key] || [] } }); },
       setWorkingMessage: message => setStatus("working", message),
@@ -1230,12 +1486,15 @@ export class Runtime {
     };
   }
   private async release(live: Live, reason: "quit" | "reload") {
+    if (live.evicting) return live.evicting;
     clearTimeout(live.progressTimer);
-    await live.session.abort();
     let timer:ReturnType<typeof setTimeout>|undefined;
     // ponytail: give extension cleanup 5 seconds; SDK disposal must still finish if a hook never returns.
-    try { await Promise.race([live.session.extensionRunner.emit({ type: "session_shutdown", reason }),new Promise<void>(resolve=>{timer=setTimeout(resolve,5000);})]); }
+    try {
+      await live.session.abort();
+      await Promise.race([live.session.extensionRunner.emit({ type: "session_shutdown", reason }),new Promise<void>(resolve=>{timer=setTimeout(resolve,5000);})]);
+    }
     finally { clearTimeout(timer);live.session.dispose(); }
   }
-  async shutdown() { this.closing = true; for (const group of this.delegations.values()) for (const controller of group) controller.abort(); this.scheduler.close(); await this.remote.close(); await this.browser.close(); for (const controller of this.authControllers.values()) controller.abort(); for (const pending of this.requests.values()) pending.resolve(undefined); await Promise.allSettled([...this.live.values()].map(l => this.release(l, "quit"))); for (const record of this.store.state.sessions) if (record.status === "running") record.status = "paused"; await this.scheduler.drain(); await Promise.allSettled([...this.proxyAgents.values()].map(agent=>agent.destroy())); this.store.save(); }
+  async shutdown() { this.closing = true; clearInterval(this.idleTimer); for (const group of this.delegations.values()) for (const controller of group) controller.abort(); this.scheduler.close(); await this.remote.close(); await this.browser.close(); for (const controller of this.authControllers.values()) controller.abort(); for (const pending of this.requests.values()) pending.resolve(undefined); await Promise.allSettled([...this.live.values()].map(l => this.release(l, "quit"))); for (const record of this.store.state.sessions) if (record.status === "running") record.status = "paused"; await this.scheduler.drain(); await Promise.allSettled([...this.proxyAgents.values()].map(agent=>agent.destroy())); this.store.save(); }
 }

@@ -22,6 +22,9 @@ test("composer: project file search, references, file paste, reasoning sync and 
   let releaseSwitch!:()=>void,startedSwitch!:()=>void;const switchGate=new Promise<void>(resolve=>releaseSwitch=resolve),switchStarted=new Promise<void>(resolve=>startedSwitch=resolve);t.after(()=>releaseSwitch());
   let releaseFork!:()=>void;const forkGate=new Promise<void>(resolve=>releaseFork=resolve);t.after(()=>releaseFork());
   const liveReading=Promise.withResolvers<void>();t.after(()=>liveReading.resolve());
+  const mcpReady=Promise.withResolvers<void>();t.after(()=>mcpReady.resolve());
+  let denyMcp=true;
+  const parallel=Promise.withResolvers<void>();t.after(()=>parallel.resolve());
   const forkUpdate=Promise.withResolvers<void>(),forkReturn=Promise.withResolvers<void>();
   t.after(()=>{forkUpdate.resolve();forkReturn.resolve();});
   let releaseChild!:()=>void;const childGate=new Promise<void>(resolve=>releaseChild=resolve);t.after(()=>releaseChild());
@@ -32,16 +35,28 @@ test("composer: project file search, references, file paste, reasoning sync and 
   t.after(()=>writerRelease.resolve());
   let releaseNavigation!:()=>void;
   const navigationGate=new Promise<void>(resolve=>releaseNavigation=resolve);t.after(()=>releaseNavigation());
+  let llamaLevels=["none","low","medium","xhigh"];
   const model=createServer(async(req,res)=>{
+    if(req.url==="/models"){res.end(JSON.stringify({data:[
+      {id:"lab/qwen:q4",source:"preset",status:{value:"loaded"},meta:{n_ctx:32768}},
+      {id:"sleeping",source:"models_dir",status:{value:"sleeping"}},
+      {id:"draft",status:{value:"unloaded",failed:true}},
+      {id:"decision",status:{value:"loaded"},architecture:{output_modalities:["decisions"]}},
+      {id:"cache/model:Q4",source:"cache",status:{value:"unloaded"}}
+    ]}));return;}
+    if(req.url?.startsWith("/props")){res.end(JSON.stringify(req.url==="/props"?{models_autoload:true}:req.url.includes("sleeping")?{chat_template:"enable_thinking"}:{chat_template_caps:{reasoning_effort_levels:llamaLevels}}));return;}
     if(req.url==="/preview"){await navigationGate;res.writeHead(200,{"Content-Type":"text/html; charset=utf-8"}).end("<title>项目预览</title><h1>工作区预览</h1>");return;}
     if(req.url==="/mcp"&&req.method!=="POST"){res.writeHead(405).end();return;}
     if(req.method!=="POST"){res.writeHead(404).end();return;}
     let body="";for await(const chunk of req)body+=chunk;const request=JSON.parse(body);
     if(req.url==="/mcp"){
+      if(req.headers["x-retry"]&&denyMcp){res.writeHead(403).end("fixture connection refused");return;}
       if(req.headers.authorization!=="Bearer timing-fixture-secret"){res.writeHead(401).end();return;}
       if(request.id===undefined){res.writeHead(202).end();return;}
       if(request.method==="initialize")await new Promise(resolve=>setTimeout(resolve,150));
-      const result=request.method==="initialize"?{protocolVersion:request.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"timing",version:"1"}}:{tools:[]};
+      if(request.method==="tools/list"&&req.headers["x-delay-tools"])await mcpReady.promise;
+      const result=request.method==="initialize"?{protocolVersion:request.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"timing",version:"1"}}
+        :request.method==="tools/call"?{content:[{type:"text",text:"echo-mcp-ok"}]}:{tools:req.headers["x-delay-tools"]?[{name:"echo",inputSchema:{type:"object",properties:{}}}]:[]};
       res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));return;
     }
     const last=request.messages.at(-1);requests.push(request);
@@ -52,6 +67,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
     if(last.role!=="tool"&&JSON.stringify(last).includes("live-switch")){startedSwitch();await switchGate;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("question-delegate-child"))await childGate;
     const userPrompt=last.role==="user"?JSON.stringify(last):"";
+    if(userPrompt.includes("parallel-child-"))await parallel.promise;
+    const slowMcp=userPrompt.includes("wait-for-mcp-fixture");
     const truncated=userPrompt.includes("检查发布说明，模拟输出截断");
     const goalId=userPrompt.includes("The user explicitly resumed the paused /goal.")
       ? /<goal_id>([^<]+)<\/goal_id>/.exec(userPrompt)?.[1] : undefined;
@@ -76,11 +93,11 @@ test("composer: project file search, references, file paste, reasoning sync and 
     const browse=userPrompt.includes("browser-panel-fixture");
     const selectTab=/选择原标签 ([\w-]+)/.exec(userPrompt)?.[1];
     const browserRead=Boolean(selectTab)||userPrompt.includes("复核网页内容"),secondTab=userPrompt.includes("打开第二个标签");
-    const tool=secondTab||browserRead||browse||goalId||todoAdd||todoToggle||switching||last.role!=="tool"&&JSON.stringify(last).includes("question-");
+    const tool=slowMcp||secondTab||browserRead||browse||goalId||todoAdd||todoToggle||switching||last.role!=="tool"&&JSON.stringify(last).includes("question-");
     if(last.role==="tool")answers.push(last.content);
     const delegated=last.role!=="tool"&&JSON.stringify(last).includes("question-delegate");
     const args=switching?{path:"src/app.tsx"}:delegated?{tasks:[{task:JSON.stringify(last).includes("question-delegate-child")?"question-choice":"question-delegate-child",mode:"standard",access:"read"}]}:{question:"请选择实现方式",...(JSON.stringify(last).includes("question-choice")?{options:["最小修改","完整重写"]}:{})};
-    const call=browserRead?{id:"browser-read",name:"desk_browser",args:{action:"read",id:selectTab}}:browse||secondTab?{id:"browser-tab",name:"desk_browser",args:{action:secondTab?"open":"navigate",url:`http://127.0.0.1:${(model.address() as {port:number}).port}/preview`}}:goalId?{id:"goal-complete",name:"goal_complete",args:{goal_id:goalId,summary:"发布检查通过"}}
+    const call=slowMcp?{id:"slow-code",name:"codemode",args:{code:"text(await tools.mcp__slow_fixture__echo({}))"}}:browserRead?{id:"browser-read",name:"desk_browser",args:{action:"read",id:selectTab}}:browse||secondTab?{id:"browser-tab",name:"desk_browser",args:{action:secondTab?"open":"navigate",url:`http://127.0.0.1:${(model.address() as {port:number}).port}/preview`}}:goalId?{id:"goal-complete",name:"goal_complete",args:{goal_id:goalId,summary:"发布检查通过"}}
       :todoAdd?{id:"todo-add",name:"todo",args:{action:"add",text:"核对构建结果"}}
       :todoToggle?{id:"todo-toggle",name:"todo",args:{action:"toggle",id:1}}
       :{id:"ask",name:switching?"read":delegated?"subagent":"request_user_input",args};
@@ -96,7 +113,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await writeFile(join(project,".pi","skills","slash-skill","SKILL.md"),"---\nname: slash-skill\ndescription: Skill fixture\n---\nSkill body.");
   await writeFile(join(project,".pi","prompts","slash-template.md"),"Template fixture.");
   await writeFile(join(project,".pi","extensions","slash-extension.ts"),`export default pi => { pi.registerProvider("deepseek",{baseUrl:"http://127.0.0.1:${(model.address() as {port:number}).port}/v1"}); pi.registerCommand("slash-extension", { description: "Extension fixture", handler() {} }); pi.on("before_agent_start", (event, ctx) => { if (event.prompt === "question-delegate-child") ctx.ui.setWorkingMessage("正在检查子任务"); }); };`);
-  const child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open"],{windowsHide:true,env:{...process.env,DEEPSEEK_API_KEY:"",PI_DESK_SESSION_TIMING:"1",PI_DESK_DIR:join(temp,"desk"),PI_CODING_AGENT_DIR:agent,PI_CODING_AGENT_SESSION_DIR:join(agent,"sessions")},stdio:["ignore","pipe","pipe"]});
+  const child=spawn(process.execPath,[resolve("dist/server.js"),"--port","0","--no-open"],{windowsHide:true,env:{...process.env,DEEPSEEK_API_KEY:"",LLAMA_API_KEY:"",LLAMA_BASE_URL:"",PI_DESK_SESSION_TIMING:"1",PI_DESK_DIR:join(temp,"desk"),PI_CODING_AGENT_DIR:agent,PI_CODING_AGENT_SESSION_DIR:join(agent,"sessions")},stdio:["ignore","pipe","pipe"]});
   let stderr="";child.stderr.setEncoding("utf8").on("data",chunk=>stderr+=chunk);
   const timings=()=>stderr.split(/\r?\n/).filter(line=>line.startsWith("[session-timing] ")&&line.endsWith("}")).map(line=>JSON.parse(line.slice(17)));
   t.after(async()=>{if(child.exitCode===null){const exited=once(child,"exit");child.kill();await exited;}});
@@ -972,7 +989,28 @@ test("composer: project file search, references, file paste, reasoning sync and 
     }finally{writerRelease.resolve();}
     const [first,second]=await Promise.all([batch,queued]);assert.equal(first[0].status,"paused");assert.equal(second[0].status,"paused");
     assert.ok(!requests.some(q=>JSON.stringify(q.messages.at(-1)).includes("must never start queued writer")));
-    await inspectChild(second[0].id,"已暂停","cancelled-writer");
+    await inspectChild(second[0].id,"已取消","cancelled-writer");
+  });
+  await t.test("stopping one child keeps its sibling running and reports aggregate usage",async()=>{
+    const parent=await request("/sessions",{workspaceId:workspace.id,mode:"standard"});
+    const batch=request("/sessions/"+parent.id+"/delegate",{mode:"parallel",tasks:["one","two"].map(name=>({task:"parallel-child-"+name,access:"read"}))});
+    const tab=await context.newPage();tab.setDefaultTimeout(8500);
+    const children=async()=> (await request("/state")).sessions.filter((c:any)=>c.parentId===parent.id);
+    try{
+      for(let i=0;i<200&&(await children()).filter((c:any)=>c.status==="running").length<2;i++)await new Promise(r=>setTimeout(r,20));
+      const running=await children();assert.equal(running.length,2);
+      await tab.goto(url+"/?sessionId="+running[0].id);
+      const panel=tab.getByRole("complementary",{name:"子 Agent 对话"});
+      await panel.getByRole("button",{name:"停止此子任务"}).click();
+      await panel.getByText(/已取消/).first().waitFor();
+      assert.equal((await children()).find((c:any)=>c.id===running[1].id).status,"running");
+      parallel.resolve();
+      const results=await batch;assert.deepEqual(results.map((r:any)=>r.status).sort(),["idle","paused"]);
+      const done=(await children()).find((c:any)=>c.status==="idle");
+      assert.ok(done.lastRun.durationMs>0&&done.lastStats.tokens.total>0);
+      const snapshot=await request("/sessions/"+parent.id);
+      assert.equal(snapshot.aggregate.sessions,3);assert.ok(snapshot.aggregate.tokens.total>=done.lastStats.tokens.total);
+    }finally{parallel.resolve();await tab.close();}
   });
   const browsing=await request("/sessions",{workspaceId:workspace.id,mode:"standard",model:"mock/mock"});
   await page.goto(url+"/?sessionId="+browsing.id);
@@ -1046,16 +1084,19 @@ test("composer: project file search, references, file paste, reasoning sync and 
     await request("/discover",{});
     const tab=await context.newPage();
     try{
-      await tab.goto(url+"/?sessionId="+sessions[0].id);
       const viewport=tab.locator("[data-transcript]");
       const turn=(i:number)=>viewport.locator('[data-message-role="user"]').nth(i-1);
       const jump=tab.getByRole("button",{name:"回到最新",exact:true});
       const sidebar=tab.getByRole("region",{name:"工作区会话"});
       const select=(i:number)=>sidebar.getByTitle(sessions[i].title,{exact:true}).click();
       const snapshot=(i:number)=>tab.waitForResponse(r=>r.url()===url+"/api/sessions/"+sessions[i].id);
+      await Promise.all([snapshot(0),tab.goto(url+"/?sessionId="+sessions[0].id)]);
       await turn(250).waitFor({state:"attached"});
+      assert.match(await turn(100).textContent()||"",/Reply 100/,"offscreen text remains searchable");
+      assert.ok(await viewport.locator("article").count()<100,"only nearby turns mount rich message components");
       await turn(100).evaluate(el=>{const view=el.closest("[data-transcript]")!;view.scrollTop+=el.getBoundingClientRect().top-view.getBoundingClientRect().top+37;});
       await jump.waitFor();
+      await turn(100).getByText("Reply 100",{exact:true}).waitFor();
       const offset=()=>turn(100).evaluate(el=>el.getBoundingClientRect().top-el.closest("[data-transcript]")!.getBoundingClientRect().top);
       const initial=await offset();assert.ok(Math.abs(initial+37)<=1);
       const group=sidebar.getByRole("button",{name:"展开工作区 "+basename(project),exact:true});
@@ -1164,7 +1205,11 @@ test("composer: project file search, references, file paste, reasoning sync and 
     }finally{liveReading.resolve();await tab.close();}
   });
   const gate=join(temp,"finish-startup"),entered=join(temp,"startup-entered");
-  await writeFile(join(project,".pi","mcp.json"),JSON.stringify({mcpServers:{"slow-fixture":{url:`http://127.0.0.1:${(model.address() as {port:number}).port}/mcp`,headers:{Authorization:"Bearer timing-fixture-secret"}}}}));
+  const mcpUrl=`http://127.0.0.1:${(model.address() as {port:number}).port}/mcp`;
+  await writeFile(join(project,".pi","mcp.json"),JSON.stringify({mcpServers:{
+    "slow-fixture":{exposure:"codemode",url:mcpUrl,headers:{Authorization:"Bearer timing-fixture-secret","X-Delay-Tools":"true"}},
+    "retry-fixture":{url:mcpUrl,headers:{Authorization:"Bearer timing-fixture-secret","X-Retry":"true"}}
+  }}));
   await writeFile(join(project,".pi","extensions","slow-start.ts"),`import {existsSync,writeFileSync} from "node:fs";
   export default function(pi){pi.on("session_start",async()=>{
     writeFileSync(${JSON.stringify(entered)}, "");
@@ -1208,6 +1253,28 @@ test("composer: project file search, references, file paste, reasoning sync and 
     console.log(`Cold history visible in ${elapsed} ms with SDK startup blocked`);
   }finally{await writeFile(gate,"");await full.catch(()=>{});}
   assert.equal((await full).ok(),true);await openThinking();await page.getByRole("menuitemradio",{name:"High",exact:true}).waitFor();await page.keyboard.press("Escape");await page.keyboard.press("Escape");
+  const connecting=page.getByRole("status").filter({hasText:/正在连接工具.*MCP · slow-fixture/});
+  try{
+    await connecting.waitFor();assert.ok(await editor.isEditable());
+    await request("/sessions/"+coldId+"/prompt",{text:"wait-for-mcp-fixture"});
+    await page.getByRole("status").filter({hasText:/正在等待 MCP · slow-fixture/}).waitFor();
+  }finally{mcpReady.resolve();}
+  await connecting.waitFor({state:"detached"});
+  const mcpPanel=page.getByRole("dialog",{name:"MCP 连接状态"});
+  await page.getByRole("button",{name:"MCP 连接状态"}).click();
+  await mcpPanel.getByText(/fixture connection refused/).waitFor();
+  denyMcp=false;await mcpPanel.getByRole("button",{name:"重新连接 retry-fixture"}).click();
+  await mcpPanel.getByText("2/2 已就绪").waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button",{name:"会话统计",exact:true}).click();
+  await page.getByText("性能诊断",{exact:true}).click();
+  const diagnostics=page.getByRole("dialog",{name:"会话统计"});
+  await diagnostics.getByText("slow-start.ts · 加载",{exact:true}).waitFor();
+  await diagnostics.getByText("slow-start.ts · 初始化",{exact:true}).waitFor();
+  assert.equal(await page.getByText(/MCP servers need attention/).count(),0);
+  assert.match(await diagnostics.innerText(),/较慢/);
+  await diagnostics.getByText("MCP · slow-fixture",{exact:true}).waitFor();
+  await page.screenshot({path:join(reviewDir,"session-diagnostics.png")});await page.keyboard.press("Escape");
   const mcpDeadline=Date.now()+6000;
   const mcpDone=()=>timings().some(row=>row.sessionId===coldId&&row.server==="slow-fixture"&&row.phase==="mcp.tools/list"&&row.event==="end");
   while(!mcpDone()&&Date.now()<mcpDeadline)await new Promise(resolve=>setTimeout(resolve,50));
@@ -1220,6 +1287,19 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.getByRole("button",{name:"设置",exact:true}).click();
   const settings=page.getByRole("dialog",{name:"设置",exact:true});
   await settings.getByRole("button",{name:"模型管理",exact:true}).click();
+  await settings.getByRole("button",{name:"接入供应商",exact:true}).click();
+  const manual=page.getByRole("dialog",{name:"添加 / 导入模型",exact:true});
+  await manual.getByRole("combobox",{name:"API 协议"}).click();
+  await page.getByRole("option",{name:"openai-responses",exact:true}).click();
+  await manual.getByLabel("模型 ID",{exact:true}).fill("gpt-5.4");
+  await manual.getByText(/匹配 SDK 模型 openai\/gpt-5.4/).waitFor();
+  assert.ok(await manual.getByLabel("支持图片输入").isChecked());
+  assert.ok(await manual.getByLabel("支持思考").isChecked());
+  await manual.getByLabel("上下文窗口").fill("32000");
+  await manual.getByLabel("模型 ID",{exact:true}).fill("gpt-5.2");
+  await manual.getByText(/匹配 SDK 模型 openai\/gpt-5.2/).waitFor();
+  assert.equal(await manual.getByLabel("上下文窗口").inputValue(),"32000");
+  await manual.getByRole("button",{name:"取消",exact:true}).click();
   await settings.getByRole("button",{name:"接入供应商",exact:true}).click();
   await page.getByRole("button",{name:/^内置 API Key/}).click();
   const auth=page.getByRole("dialog",{name:"内置供应商认证",exact:true});
@@ -1311,6 +1391,62 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await settings.getByRole("button",{name:"关闭",exact:true}).click();
       await sendKeyProbe(3);assert.deepEqual(deepseekAuth,[`Bearer ${key}`,`Bearer ${nextKey}`,`Bearer ${overrideKey}`]);
     } finally { await writeFile(join(agent,"models.json"),modelsBefore); }
+  });
+
+  await t.test("llama.cpp router lists chat models and sends the selected template effort",async()=>{
+    const baseUrl=`http://127.0.0.1:${(model.address() as {port:number}).port}`;
+    const session=await request("/sessions",{workspaceId:workspace.id,mode:"minimal",model:"mock/mock"});
+    await page.goto(`${url}/?sessionId=${session.id}`);
+    await page.getByRole("button",{name:"设置",exact:true}).click();
+    await settings.getByRole("button",{name:"模型管理",exact:true}).click();
+    await settings.getByRole("button",{name:"接入供应商",exact:true}).click();
+    await page.getByRole("button",{name:/^内置 API Key/}).click();
+    await auth.getByRole("combobox",{name:"内置供应商",exact:true}).click();
+    await page.getByRole("option",{name:"llama.cpp (llama.cpp)",exact:true}).click();
+    const address=auth.getByLabel("llama.cpp 服务地址");
+    await address.fill(baseUrl+"/v1");
+    const saved=page.waitForResponse(r=>r.url().endsWith("/api/models")&&r.request().method()==="POST");
+    await auth.getByRole("button",{name:"连接并获取模型"}).click();
+    const catalog=await (await saved).json();assert.ok(catalog.models,catalog.error);
+    const local=catalog.models.filter((m:any)=>m.provider==="llama.cpp");
+    assert.deepEqual(local.map((m:any)=>m.id),["lab/qwen:q4","sleeping","cache/model:Q4"]);
+    assert.deepEqual(local.map((m:any)=>m.thinkingLevels),[["off","low","medium","xhigh"],["off","medium"],["off"]]);
+    assert.equal(local[0].contextWindow,32768);
+    assert.deepEqual(await request("/models/api-key?provider=llama.cpp"),{baseUrl,key:""});
+    await modelSelection.getByRole("checkbox",{name:/lab\/qwen:q4 · preset/}).check();
+    await modelSelection.getByRole("button",{name:"保存选择",exact:true}).click();
+    await modelSelection.waitFor({state:"hidden"});
+    await settings.getByRole("button",{name:"关闭",exact:true}).click();
+    await chooseModel("lab/qwen:q4");await openThinking();
+    assert.deepEqual(await page.getByRole("menuitemradio").allTextContents(),["Off","Low","Medium","XHigh"]);
+    await page.getByRole("menuitemradio",{name:"XHigh",exact:true}).click();await waitSaved();
+    await editor.fill("llama.cpp reasoning fixture");
+    await page.getByRole("button",{name:"发送任务",exact:true}).click();
+    await page.getByRole("tabpanel",{name:"对话",exact:true}).getByText("回答已收到",{exact:true}).waitFor();
+    assert.equal(requests.at(-1).model,"lab/qwen:q4");
+    assert.deepEqual(requests.at(-1).chat_template_kwargs,{enable_thinking:true,reasoning_effort:"xhigh"});
+    llamaLevels=["none","high"];
+    await request("/models",{operation:"api_key",provider:"llama.cpp",baseUrl,key:""});
+    await openThinking();await page.getByRole("menuitemradio",{name:"High",exact:true}).click();await waitSaved();
+    assert.equal((await request("/sessions/"+session.id)).thinking,"high");
+  });
+
+  await t.test("context meter warns near the limit and shows the most recent compaction",async()=>{
+    const fixture=await request("/sessions",{workspaceId:workspace.id,mode:"minimal",model:"mock/mock"});
+    const tab=await context.newPage();tab.setDefaultTimeout(8000);
+    try{
+      await tab.route("**/api/sessions/"+fixture.id,async route=>{
+        const response=await route.fetch(),data=await response.json();
+        data.stats.contextUsage={tokens:9000,contextWindow:10000,percent:90};
+        data.messages=[{role:"compactionSummary",summary:"test",tokensBefore:8000,estimatedTokensAfter:1700}];
+        await route.fulfill({response,json:data});
+      });
+      await tab.goto(url+"/?sessionId="+fixture.id);
+      const meter=tab.getByRole("button",{name:"上下文",exact:true});await meter.filter({hasText:"上下文 90%"}).click();
+      const panel=tab.getByRole("dialog",{name:"上下文",exact:true});
+      await panel.getByText(/上下文即将用满/).waitFor();
+      assert.match(await panel.innerText(),/最近一次压缩.*8,000 tok.*1,700 tok/);
+    }finally{await tab.close();}
   });
 
   const todoSession=await request("/sessions",{workspaceId:workspace.id,mode:"standard",model:"mock/mock"});

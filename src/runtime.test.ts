@@ -211,9 +211,16 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const oauthModels=await ModelRuntime.create({authPath:oauthAuth,modelsPath:null,catalogBaseUrl:`http://127.0.0.1:${(catalogServer.address() as {port:number}).port}`,allowModelNetwork:false});
   const modelRuntimeMock=t.mock.method(runtime,"modelRuntime",async()=>oauthModels);
   try {
-    assert.ok(!(await runtime.models()).models.some(m=>m.id.startsWith("oauth-refresh-fixture")));assert.equal(catalogHits,0,"background loads remain cache-only");
+    const authChecks=t.mock.method(oauthModels,"checkAuth");
+    const initialCatalog=await runtime.models();
+    assert.ok(!initialCatalog.models.some(m=>m.id.startsWith("oauth-refresh-fixture")));assert.equal(catalogHits,0,"background loads remain cache-only");
+    assert.equal(initialCatalog.providers.find(p=>p.id==="openai")?.authType,"oauth");
+    assert.equal(authChecks.mock.callCount(),0,"catalog reads the SDK auth snapshot without repeating provider checks");
     assert.ok((await runtime.models(undefined,true)).allModels.some(m=>m.id==="oauth-refresh-fixture-1"));assert.ok(!(await runtime.models()).models.some(m=>m.id==="oauth-refresh-fixture-1"),"new OAuth catalog models require explicit import");
+    const refresh=t.mock.method(oauthModels,"refresh");
     assert.ok((await runtime.selectModels("openai",["oauth-refresh-fixture-1"])).models.some(m=>m.id==="oauth-refresh-fixture-1"));
+    assert.equal(refresh.mock.callCount(),1,"selection validates and returns the same refreshed catalog");
+    refresh.mock.restore();
     assert.ok(responsesLoaded, "the Responses adapter is loaded before the composer receives its enabled models");
     assert.equal(quotaRequests, 0, "loading the adapter must not send a prompt");
     runtime.store.state.preferences.proxy={providers:{openai:null}};
@@ -246,6 +253,8 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     assert.deepEqual(saved.sessions.filter(record => record.sessionPath === path).map(record => record.id), [minimal.id]);
   });
   assert.ok(progress.some(snapshot => snapshot.record.status === "running" && snapshot.stats.modelRequests === 1));
+  assert.equal(progress.filter(s=>s.record.status==="idle").length,1);
+  assert.equal(runtime.live.get(minimal.id)!.progressTimer,undefined,"final snapshot cancels the delayed progress snapshot");
   assert.ok(progress.some(snapshot => snapshot.execution?.streaming?.thinkingIndex === 0 && snapshot.messages.some((m:any)=>m.timestamp===snapshot.execution.streaming.timestamp&&m.content.some((p:any)=>p.type==="thinking"))), "live snapshots retain the active reasoning message and block");
   assert.deepEqual((await runtime.get(minimal.id)).session.getActiveToolNames(), ["read", "bash", "edit", "write"]);
   await assert.rejects(access(marker));
@@ -253,9 +262,117 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   const snapshot = await runtime.snapshot(minimal.id);
   const savedStats=JSON.parse(await readFile(runtime.store.path,"utf8")).sessions.find((record:any)=>record.id===minimal.id).lastStats;
   assert.deepEqual(savedStats.tokens,snapshot.stats.tokens,"task completion persists final statistics before returning");
-  const snapshotSaves=t.mock.method(runtime.store,"save");
-  try{for(let i=0;i<20;i++)await runtime.snapshot(minimal.id);assert.equal(snapshotSaves.mock.callCount(),0,"reading warmed-up snapshots never saves metadata");}
-  finally{snapshotSaves.mock.restore();}
+  const snapshotSaves=t.mock.method(runtime.store,"save"),statsReads=t.mock.method(runtime.live.get(minimal.id)!.session,"getSessionStats");
+  try{
+    for(let i=0;i<20;i++)assert.equal((await runtime.snapshot(minimal.id)).messages[0],snapshot.messages[0]);
+    assert.equal(snapshotSaves.mock.callCount(),0,"reading warmed-up snapshots never saves metadata");
+    assert.equal(statsReads.mock.callCount(),0,"unchanged history reuses SDK totals");
+  }finally{snapshotSaves.mock.restore();statsReads.mock.restore();}
+  await t.test("snapshots reuse appended history and invalidate it on branch changes",async()=>{
+    const record=runtime.create("project","minimal"),{session}=await runtime.get(record.id);
+    const manager=session.sessionManager;
+    const append=(text:string)=>manager.appendMessage({role:"user",content:text,timestamp:Date.now()});
+    const root=append("root"),first=await runtime.snapshot(record.id);
+    append("branch one");
+    const branches=t.mock.method(manager,"getBranch");
+    const second=await runtime.snapshot(record.id);
+    assert.equal(branches.mock.callCount(),0,"new rows do not need a full branch walk");
+    branches.mock.restore();
+    assert.equal(second.messages[0],first.messages[0]);
+    assert.equal(first.messages.length,1);
+    assert.equal(second.stats.userMessages,2);
+    manager.branch(root);append("branch two");
+    const third=await runtime.snapshot(record.id);
+    assert.deepEqual(third.messages.map(m=>m.content),["root","branch two"]);
+    assert.equal(third.stats.userMessages,3,"usage covers both branches");
+    manager.branch(root);
+    assert.deepEqual((await runtime.snapshot(record.id)).messages,first.messages);
+    await runtime.remove(record.id,false);
+  });
+  await t.test("appended messages match full Pi statistics, including parent totals and late timings",async()=>{
+    const parent=runtime.create("project","minimal"), child=runtime.create("project","minimal",{parentId:parent.id,depth:1});
+    const {session}=await runtime.get(child.id), manager=session.sessionManager;
+    const original=await runtime.snapshot(child.id), fullStats=session.getSessionStats.bind(session);
+    const reads=t.mock.method(session,"getSessionStats");
+    const check=async()=>{
+      session.refreshContext();
+      const snap=await runtime.snapshot(child.id), expected=fullStats();
+      for(const key of ["userMessages","assistantMessages","toolCalls","tokens"] as const)assert.deepEqual(snap.stats[key],expected[key]);
+      const {breakdown,...context}=snap.stats.contextUsage!;
+      assert.deepEqual(context,expected.contextUsage);
+      if(context.tokens!==null)assert.equal(breakdown!.system+breakdown!.tools+breakdown!.messages,context.tokens);
+      return snap;
+    };
+    const sample=runtime.live.get(minimal.id)!.session.messages.at(-1);
+    assert.ok(sample?.role==="assistant");
+    const timestamp=Date.now(), usage={...sample.usage,input:31,output:5,cacheRead:2,cacheWrite:3,totalTokens:47};
+    const reply={...sample,timestamp,usage,content:[{type:"toolCall" as const,id:"a",name:"read",arguments:{path:"x"}}]};
+    manager.appendMessage({role:"user",content:"hello",timestamp});
+    const user=await check();
+    manager.appendMessage(reply);
+    for(const toolCallId of ["a","b"])manager.appendMessage({role:"toolResult",timestamp,toolCallId,toolName:"read",isError:false,content:[{type:"text",text:"done"}],usage});
+    const aggregate=(await runtime.snapshot(parent.id)).aggregate;
+    const response=await check();
+    assert.equal(response.messages.length,4);
+    assert.deepEqual(aggregate.tokens,response.stats.tokens);
+    assert.equal(aggregate.toolCalls,1);
+    assert.equal(user.stats.tokens.total,0,"later appends preserve earlier snapshots");
+    assert.equal(original.stats.userMessages,0);
+    runtime.trace(child.id,"tool_end","read",{toolCallId:"a"},123);
+    assert.equal((await check()).stats.performance?.toolMs,123);
+    manager.appendMessage({...reply,timestamp:timestamp+1,stopReason:"aborted"});
+    await check();
+    assert.equal(reads.mock.callCount(),0,"straight appends do not reproject the entire session");
+    manager.appendUsage("cache_warm","mock","mock",usage);
+    await check();
+    assert.equal(reads.mock.callCount(),1,"special entries use the SDK");
+    manager.appendCompaction("summary",null,100);
+    assert.equal((await check()).stats.contextUsage?.tokens,null);
+    manager.appendMessage({role:"user",content:"after compaction",timestamp:timestamp+2});
+    assert.equal((await check()).stats.contextUsage?.tokens,null);
+    manager.appendMessage({...reply,timestamp:timestamp+3});
+    const compacted=await check();
+    assert.equal(compacted.stats.contextUsage?.tokens,47);
+    assert.equal(compacted.messages.length,8,"projected rows do not duplicate compacted history");
+    const pending={...reply,timestamp:timestamp+4};
+    session.state.messages=[...session.messages,pending,pending];
+    for(let i=0;i<2;i++)assert.equal((await runtime.snapshot(child.id)).messages.length,9,"unpersisted rows are deduplicated only within the current snapshot");
+    assert.equal((await check()).messages.length,8);
+    reads.mock.restore();
+    await runtime.remove(parent.id,true);
+  });
+  await t.test("idle SDK eviction protects active work and waits for cleanup before reopening",async t=>{
+    const listeners=[...runtime.listeners],watched=Object.assign(()=>{},{sessions:new Set(runtime.live.keys())});
+    runtime.listeners.clear();runtime.listeners.add(watched);
+    const record=runtime.create("project","minimal");
+    t.after(async()=>{runtime.listeners.delete(watched);for(const l of listeners)runtime.listeners.add(l);await runtime.remove(record.id,false);});
+    await runtime.prompt(record.id,"idle history");
+    record.draft="unsent";runtime.changed(record);
+    const before=await runtime.snapshot(record.id),live=runtime.live.get(record.id)!;
+    const now=Date.now()+16*60_000;
+    await runtime.evictIdle(Date.now()+14*60_000);
+    assert.equal(runtime.live.get(record.id),live);
+    record.status="running";await runtime.evictIdle(now);record.status="idle";
+    record.pending=[{id:"wait",text:"later",files:[],images:[],behavior:"followUp",paused:true}];
+    await runtime.evictIdle(now);record.pending=[];
+    runtime.delegations.set(record.id,new Set());await runtime.evictIdle(now);runtime.delegations.delete(record.id);
+    const answer=runtime.ask({sessionId:record.id,type:"confirm",title:"hold"});
+    await runtime.evictIdle(now);[...runtime.requests.values()].find(r=>r.request.sessionId===record.id)!.resolve(true);await answer;
+    assert.equal(runtime.live.get(record.id),live);
+    const gate=Promise.withResolvers<void>(),dispose=t.mock.method(live.session,"dispose");
+    t.mock.method(live.session.extensionRunner,"emit",async()=>{await gate.promise;});
+    const evict=runtime.evictIdle(now);
+    assert.ok(live.evicting);
+    const reopened=runtime.get(record.id);
+    gate.resolve();await evict;
+    assert.notEqual(await reopened,live);
+    assert.equal(dispose.mock.callCount(),1);
+    const after=await runtime.snapshot(record.id);
+    assert.deepEqual(after.messages,before.messages);assert.deepEqual(after.stats.tokens,before.stats.tokens);
+    assert.notEqual(after.transcript?.version,before.transcript?.version);
+    assert.equal(record.draft,"unsent");
+    assert.ok(runtime.live.has(minimal.id),"a watched conversation remains resident");
+  });
   const sdkUnavailable=t.mock.method(runtime,"get",async()=>{throw Error("session startup must not block the catalog");});
   try{assert.ok((await runtime.models(minimal.id)).models.some(m=>m.id==="mock"));}
   finally{sdkUnavailable.mock.restore();}
@@ -268,6 +385,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   assert.equal(snapshot.stats.modelRequests, 1);
   assert.ok(snapshot.metrics.firstTokenMs! > 0); assert.ok(snapshot.metrics.tokensPerSecond! > 0);
   assert.equal(snapshot.stats.performance?.timedResponses,1);
+  assert.equal(snapshot.stats.performance?.lastFirstTokenMs,snapshot.stats.performance?.firstTokenMs);
   assert.ok(snapshot.stats.performance!.modelMs! > 0); assert.ok(snapshot.stats.performance!.firstTokenMs! > 0); assert.ok(snapshot.stats.performance!.tokensPerSecond! > 0);
   await assert.rejects(access(join(temp,"desk","traces")),"runtime events share the native session file");
   const context=snapshot.stats.contextUsage!;assert.ok(context.contextWindow>0);assert.ok(context.tokens!>0);
@@ -824,8 +942,8 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     assert.equal(await readFile(join(cwd,"from-grandchild.txt"),"utf8"),"later edit");
     await runtime.remove(grandchild.id,false);
   }
-  const cancelled = runtime.create("project", "minimal"); const pending = runtime.prompt(cancelled.id, "slow request");
-  await new Promise(resolve => setTimeout(resolve, 100)); await runtime.stop(cancelled.id); await pending;
+  const cancelled = runtime.create("project", "minimal");
+  await whileModelIsWaiting(cancelled.id, "slow request", () => runtime.stop(cancelled.id));
   assert.equal(cancelled.status, "paused");
   assert.ok(runtime.traces(cancelled.id).some(e=>e.type==="settled"&&e.label==="运行已停止"));
   const toolEvents=runtime.traces(writer.id).filter(e=>e.type.startsWith("tool_"));

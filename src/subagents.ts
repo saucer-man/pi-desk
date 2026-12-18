@@ -161,7 +161,7 @@ async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Inp
     if (task.access !== undefined && task.access !== "read" && task.access !== "write") throw Error("无效子任务访问权限");
     if (task.mode !== undefined) runtime.resolveMode(task.mode);
   }
-  const run = async (task: Task, id: string, previous = "") => {
+  const run = async (task: Task, id: string, signal:AbortSignal, previous = "") => {
     signal?.throwIfAborted();
     runtime.resolveRoleId(task.roleId);
     const readOnly = Boolean(parent.readOnly || task.access === "read");
@@ -233,13 +233,18 @@ async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Inp
     return execute();
   };
   const executeTask = async (task: Task, previous = "") => {
-    const id = randomUUID();
+    const id = randomUUID(),controller=new AbortController(),group=new Set([controller]);
+    runtime.delegations.set(id,group);
+    const childSignal=AbortSignal.any([signal,controller.signal]);
     try {
-      return await run(task, id, previous);
+      return await run(task, id, childSignal, previous);
     } catch (error) {
-      if (input.mode !== "parallel" && input.mode !== "chain") throw error;
+      if (!controller.signal.aborted&&input.mode !== "parallel" && input.mode !== "chain") throw error;
       const started = runtime.store.state.sessions.some(r => r.id === id);
-      return { ...(started && { id }), status: signal?.aborted ? "paused" as const : "error" as const, result: safeError(error), started };
+      return { ...(started && { id }), status: childSignal.aborted ? "paused" as const : "error" as const, result: safeError(error), started };
+    } finally {
+      group.delete(controller);
+      if(!group.size)runtime.delegations.delete(id);
     }
   };
   if (input.mode === "parallel") return Promise.all(tasks.map(task => executeTask(task)));

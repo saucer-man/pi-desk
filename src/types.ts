@@ -49,7 +49,7 @@ export interface SessionRecord {
   error?: string; readOnly?: boolean; model?: string; thinking?: string; instructions?: string; roleId?: string;
   remoteHistory?: {sourcePath:string;sha256:string;importedAt:string};
   modelRequests?: number; modelRequestsEstimated?: boolean;
-  userTurns?: number; lastStats?: Stats;
+  userTurns?: number; lastStats?: Stats; lastRun?: RunMetrics;
   parentToolCallId?: string;
   worktree?: { root: string; path?: string; branch: string; baseHead: string; baseBranch: string; commit?: string; integrationBase?: string; integratedCommit?: string; integrated?: boolean };
 }
@@ -60,21 +60,25 @@ export interface RunMetrics { startedAt?: string; endedAt?: string; durationMs?:
 export interface Stats {
   userMessages: number; assistantMessages: number; modelRequests: number; modelRequestsEstimated?: boolean; toolCalls: number;
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
-  performance?: { modelMs?: number; toolMs?: number; firstTokenMs?: number; tokensPerSecond?: number; timedResponses: number };
+  performance?: { modelMs?: number; toolMs?: number; firstTokenMs?: number; lastFirstTokenMs?: number; tokensPerSecond?: number; timedResponses: number };
   contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null; breakdown?: { system: number; tools: number; messages: number } };
 }
 export interface ExecutionState { streaming?: { timestamp: number; thinkingIndex?: number }; runningTools: string[]; retry?: TraceEntry }
 export interface SlashCommandInfo { name: string; description?: string }
+export interface LoadTiming { phase:string; ms:number; plugin?:string }
+export interface McpStatus { name:string; state:"connecting"|"connected"|"failed"|"needs-auth"|"disconnected"; startedAt:number; durationMs?:number; tools:number; error?:string; waitingSince?:number }
 export interface SessionSnapshot {
+  timings?: LoadTiming[]; mcp?: McpStatus[];
+  transcript?: { version: string; length: number };
   record: SessionRecord; messages: ChatMessage[]; stats: Stats; metrics: RunMetrics; execution?: ExecutionState;
-  tools: string[]; resources: { skills: { name: string; description: string }[]; extensions: string[]; prompts: { name: string; description: string }[]; commands: SlashCommandInfo[] };
+  tools: string[]; resources: { skills: { name: string; description: string }[]; extensions: string[]; pendingTools?: string[]; prompts: { name: string; description: string }[]; commands: SlashCommandInfo[] };
   model?: string; thinking: string; queue: { steering: readonly string[]; followUp: readonly string[] };
   widgets: Record<string, string[]>;
   aggregate: Stats & { sessions: number };
   thinkingLevels: string[]; systemPrompt: string;
 }
-export type SessionConfiguration = Pick<SessionSnapshot, "model" | "thinking" | "thinkingLevels">;
-export interface ModelInfo { id: string; provider: string; name: string; contextWindow: number; reasoning: boolean; thinkingLevels: string[]; thinking: string }
+export type SessionConfiguration = Pick<SessionSnapshot, "model" | "thinking" | "thinkingLevels"> & Partial<Pick<SessionSnapshot, "systemPrompt" | "tools" | "stats">>;
+export interface ModelInfo { id: string; provider: string; name: string; sdkMatch?:string; contextWindow: number; reasoning: boolean; thinkingLevels: string[]; thinking: string }
 export interface ModelProbeLog { at:string; kind:"info"|"request"|"response"|"output"|"result"|"error"; data:unknown }
 export interface OAuthState { provider: string; url?: string; message?: string; userCode?: string; status: "waiting" | "complete" | "error" | "cancelled" }
 export interface UiRequest { id: string; sessionId?: string; type: string; title: string; message?: string; options?: string[]; url?: string; oauth?: { provider: string; kind: string; placeholder?: string; labels?: string[] } }

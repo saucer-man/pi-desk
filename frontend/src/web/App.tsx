@@ -141,8 +141,9 @@ function mergeRepeatedErrors(messages:DisplayMessage[]):DisplayMessage[] {
   const merged:DisplayMessage[]=[];let previousError:string|undefined,recovered=false;
   for(let i=messages.length-1;i>=0;i--){
     const message=messages[i];
-    const empty=typeof message.content==="string"?!message.content.trim():(message.content||[]).every(part=>part.type==="text"&&!part.text?.trim());
-    const error=message.role==="assistant"&&empty&&!message.manuallyExcluded?message.errorMessage:undefined,previous=merged.at(-1);
+    const emptyError=message.role==="assistant"&&message.errorMessage&&!message.manuallyExcluded&&
+      (typeof message.content==="string"?!message.content.trim():(message.content||[]).every(part=>part.type==="text"&&!part.text?.trim()));
+    const error=emptyError?message.errorMessage:undefined,previous=merged.at(-1);
     if(message.role==="user")recovered=false;
     if(message.role==="assistant"&&message.entryId&&!message.errorMessage&&message.stopReason!=="error"&&message.stopReason!=="aborted")recovered=true;
     if(recovered&&error==="Connection error."){previousError=undefined;continue;}
@@ -151,6 +152,19 @@ function mergeRepeatedErrors(messages:DisplayMessage[]):DisplayMessage[] {
     previousError=error;
   }
   return merged.reverse();
+}
+function useTranscript(rows?:ChatMessage[]) {
+  return useMemo(()=>{
+    const messages=mergeRepeatedErrors(rows||[]).filter(m=>m.role!=="system");
+    const rounds:DisplayMessage[][]=[],calls=new Map<string,Content>(),results=new Map<string,ChatMessage>();
+    for(const message of messages) {
+      if(!rounds.length || message.role==="user" || message.role==="compactionSummary" || rounds.at(-1)![0].role==="compactionSummary") rounds.push([]);
+      rounds.at(-1)!.push(message);
+      if(message.role==="toolResult"&&message.toolCallId)results.set(message.toolCallId,message);
+      if(Array.isArray(message.content))for(const part of message.content)if(part.type==="toolCall"&&part.id)calls.set(part.id,part);
+    }
+    return {messages,rounds,calls,results};
+  },[rows]);
 }
 const relativeTime=(value:string)=>{const minutes=Math.max(0,Math.floor((Date.now()-Date.parse(value))/60000));return minutes<1?t("刚刚"):minutes<60?t("{0}分钟", minutes):minutes<1440?t("{0}小时", Math.floor(minutes/60)):new Date(value).toLocaleDateString(document.documentElement.lang,{month:"numeric",day:"numeric"});};
 const defaultRoleName = t("默认角色");
@@ -446,10 +460,10 @@ function outlinePreview(message:ChatMessage) {
 const ConversationOutline=memo(function ConversationOutline({messages,scroll,onNavigate}:{messages:ChatMessage[];scroll:React.RefObject<HTMLDivElement>;onNavigate:()=>void}) {
   const rail=useRef<HTMLElement>(null),timer=useRef<ReturnType<typeof setTimeout>>(),jumpUntil=useRef(0);
   const [active,setActive]=useState(""),[preview,setPreview]=useState<{index:number;top:number;open:boolean}>();
-  const items=useMemo(()=>{const items:{key:string;title:string;answer:string}[]=[];
+  const items=useMemo(()=>{const items:{key:string;title:string;answer?:ChatMessage}[]=[];
   for(const message of messages) {
-    if(message.role==="user")items.push({key:message.entryId||String(message.timestamp),title:outlinePreview(message)||t("图片消息"),answer:""});
-    else if(message.role==="assistant"&&items.length){const answer=outlinePreview(message);if(answer)items.at(-1)!.answer=answer;}
+    if(message.role==="user")items.push({key:message.entryId||String(message.timestamp),title:outlinePreview(message)||t("图片消息")});
+    else if(message.role==="assistant"&&items.length&&traceParts(message).some(p=>p.type==="text"&&p.text?.trim()))items.at(-1)!.answer=message;
   }return items;},[messages]);
   const close=()=>{if(preview&&document.activeElement?.id==="conversation-outline-preview")rail.current?.querySelector<HTMLButtonElement>(`[data-turn-index="${preview.index}"]`)?.focus({preventScroll:true});setPreview(p=>p?{...p,open:false}:p);};
   const keep=()=>clearTimeout(timer.current);
@@ -492,7 +506,7 @@ const ConversationOutline=memo(function ConversationOutline({messages,scroll,onN
     e.preventDefault();const target=buttons[e.key==="Home"?0:e.key==="End"?buttons.length-1:Math.max(0,Math.min(buttons.length-1,index+(e.key==="ArrowDown"?1:-1)))];target?.scrollIntoView({behavior:"instant",block:"nearest",inline:"nearest"});target?.focus({preventScroll:true});
   }}>
     <div className={css["conversation-outline-list"]} onWheel={close} onTouchMove={close}>{items.map((item,index)=>{const distance=hovered<0?Infinity:Math.abs(index-hovered),scale=distance===0?3.6:distance===1?2.6:distance===2?1.8:distance===3?1.2:active===item.key?1.8:1;return <button type="button" key={item.key} data-turn-index={index} data-hovered={hovered===index||undefined} aria-label={t("第 {0} 轮：{1}", index+1, item.title)} aria-current={active===item.key?"step":undefined} aria-describedby={hovered===index?"conversation-outline-preview":undefined} tabIndex={item.key===(active||items[0].key)?0:-1} onPointerEnter={e=>{if(e.pointerType!=="touch")show(index,e.currentTarget);}} onFocus={e=>show(index,e.currentTarget)} onClick={()=>navigate(item)} style={{"--outline-scale":scale,"--outline-emphasis":distance===0?1:distance<4?.8:.5} as React.CSSProperties}><span aria-hidden="true"/></button>;})}</div>
-    {item&&<button type="button" id="conversation-outline-preview" className={css["conversation-outline-preview"]} data-open={preview.open||undefined} aria-hidden={!preview.open} tabIndex={preview.open?0:-1} onPointerEnter={keep} onClick={()=>navigate(item)} style={{"--outline-preview-top":preview.top+"px"} as React.CSSProperties}><small>{t("第")} {preview.index+1} {t("轮")}</small><strong>{item.title}</strong><span>{item.answer||t("等待回复…")}</span></button>}
+    {item&&<button type="button" id="conversation-outline-preview" className={css["conversation-outline-preview"]} data-open={preview.open||undefined} aria-hidden={!preview.open} tabIndex={preview.open?0:-1} onPointerEnter={keep} onClick={()=>navigate(item)} style={{"--outline-preview-top":preview.top+"px"} as React.CSSProperties}><small>{t("第")} {preview.index+1} {t("轮")}</small><strong>{item.title}</strong><span>{item.answer&&outlinePreview(item.answer)||t("等待回复…")}</span></button>}
   </nav>;
 });
 
@@ -581,6 +595,26 @@ async function saveDraft(id:string, buffer:DraftBuffer):Promise<void> {
   try {await buffer.writing;}
   catch(error){if((error as {status?:number}).status===409)buffer.conflict=true;throw error;}
   finally {buffer.writing=undefined;}
+}
+
+function ConversationTurn({round,defer,children}:{round:ChatMessage[];defer:boolean;children:()=>ReactNode}) {
+  const host=useRef<HTMLDivElement>(null),first=round[0];
+  const [visible,setVisible]=useState(!defer || typeof ContentVisibilityAutoStateChangeEvent==="undefined");
+  useLayoutEffect(()=>{
+    if(typeof ContentVisibilityAutoStateChangeEvent==="undefined")return;
+    const el=host.current!;
+    const update=(event:Event)=>{
+      if(!(event instanceof ContentVisibilityAutoStateChangeEvent)||event.target!==el||!el.isConnected)return;
+      if(event.skipped&&el.querySelector('details[open],[aria-expanded="true"]'))return;
+      setVisible(!event.skipped);
+    };
+    el.addEventListener("contentvisibilityautostatechange",update);
+    return ()=>el.removeEventListener("contentvisibilityautostatechange",update);
+  },[]);
+  // Keep anchors and searchable text even when the browser skips layout for this turn.
+  return <div ref={host} className={css["conversation-turn"]} data-message-role={first.role} data-message-time={first.timestamp} data-message-id={first.entryId||String(first.timestamp)}>
+    {!defer||visible?children():<div className={css["turn-placeholder"]}>{round.map(m=>m.role==="user"||m.role==="assistant"?traceParts(m).map(p=>p.type==="text"?p.text:"").join(""):"").join("\n")}</div>}
+  </div>;
 }
 
 // Keep the three most recently visited transcripts, including their expanded messages.
@@ -704,15 +738,21 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
     if(!el||app.page!=="workbench")return;
     const position=record && readingPositions.current.get(record.id);
     follow.current=!position;
-    const anchor=position?.messageId && el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(position.messageId)}"],[data-message-time="${CSS.escape(position.messageId)}"]`);
     if(position&&hasTranscript)el.scrollTop=position.top;
     const align=()=>{
       if(returnFrame.current)return;
       if(follow.current){
         el.scrollTop=el.scrollHeight;lastTop.current=el.scrollTop;
-      }else if(anchor&&position&&record&&el.contains(anchor)&&readingPositions.current.get(record.id)===position){
-        el.scrollTop+=anchor.getBoundingClientRect().top-el.getBoundingClientRect().top-position.offset;
-        lastTop.current=el.scrollTop;
+      }else if(record){
+        const current=readingPositions.current.get(record.id);
+        if(current?.messageId){
+          const key=CSS.escape(current.messageId);
+          const anchor=el.querySelector<HTMLElement>(`[data-message-id="${key}"],[data-message-time="${key}"]`);
+          if(anchor){
+            el.scrollTop+=anchor.getBoundingClientRect().top-el.getBoundingClientRect().top-current.offset;
+            lastTop.current=current.top=el.scrollTop;
+          }
+        }
       }
       setAtBottom(follow.current||el.scrollHeight-el.scrollTop-el.clientHeight<100);
     };
@@ -787,7 +827,9 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
       setConflict(false);
     }catch(error){app.fail(error);}
   };
-  const childRecords = record ? app.state?.sessions.filter(s => s.parentId === record.id && s.status === "running") || [] : [];
+  const children=record?app.state?.sessions.filter(s=>s.parentId===record.id)??[]:[];
+  const childRecords=children.filter(s=>s.status==="running");
+  const childBatch=children.filter(s=>s.parentToolCallId&&childRecords.some(c=>c.parentToolCallId===s.parentToolCallId));
   const questions = record ? app.requests.filter(request => questionSessions(request, app.state?.sessions).some(r => r.id === record.id)) : [];
   const question = questions.find(request => request.id === questionTarget?.id) ?? questions[0];
   useEffect(() => {
@@ -936,12 +978,13 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
   const selectedModel=app.catalog?.models.find(m=>`${m.provider}/${m.id}`===model)||(!record||!model&&!snapshot?(app.catalog?.models.find(m=>m.provider===app.catalog?.defaultProvider&&m.id===app.catalog?.defaultModel)||app.catalog?.models[0]):undefined);
   const selectedModelId=selectedModel?`${selectedModel.provider}/${selectedModel.id}`:model;
   const sessionModelMatches=Boolean(record&&snapshot?.model===selectedModelId);
-  const availableThinkingLevels=(!changing&&configuration?.model===selectedModelId?configuration.thinkingLevels:undefined)||selectedModel?.thinkingLevels||(sessionModelMatches?snapshot!.thinkingLevels:undefined);
+  const availableThinkingLevels=selectedModel?.thinkingLevels||(!changing&&configuration?.model===selectedModelId?configuration.thinkingLevels:undefined)||(sessionModelMatches?snapshot!.thinkingLevels:undefined);
   const thinkingLevels=availableThinkingLevels||[];
   const thinkingLoading=!availableThinkingLevels&&app.modelsLoading;
-  const thinkingLevel=thinking&&thinkingLevels.includes(thinking)?thinking:(!changing&&configuration?.model===selectedModelId?configuration.thinking:undefined)||(!changing&&sessionModelMatches?snapshot!.thinking:undefined)||selectedModel?.thinking||record?.thinking||"off";
+  const savedThinking=thinking||(!changing&&configuration?.model===selectedModelId?configuration.thinking:undefined)||(!changing&&sessionModelMatches?snapshot!.thinking:undefined)||(!changing?record?.thinking:undefined);
+  const thinkingLevel=savedThinking&&thinkingLevels.includes(savedThinking)?savedThinking:selectedModel?.thinking||"off";
   const tasks = Math.max(record?.userTurns || 0, snapshot?.stats.userMessages || 0);
-  const messages = useMemo(()=>mergeRepeatedErrors(snapshot?.messages||app.history||[]).filter(m=>m.role!=="system"),[snapshot?.messages,app.history]);
+  const {messages,rounds,calls,results}=useTranscript(snapshot?.messages??app.history);
   const incomingDraft=record && composerReady!==record.id && pendingNew.current!==record.id ? draftBuffers.get(record.id)?.value??{text:record.draft||"",files:record.draftFiles} : undefined;
   const localMessages=app.submissions.filter(s=>s.workspaceId===workspace?.id && (s.sessionId===app.activeId || !app.activeId && s.sessionId===pendingNew.current));
   const outgoing=localMessages.at(-1);
@@ -955,15 +998,9 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
   },[outgoing?.id]);
   const loadingHistory=app.loading&&!app.history&&!snapshot&&!outgoing;
   const lastUserId=messages.findLast(m=>m.role==="user")?.entryId;
-  const {rounds,calls,results}=useMemo(()=>{
-  const rounds:DisplayMessage[][]=[];
-  for(const message of messages) { if(!rounds.length || message.role==="user" || message.role==="compactionSummary" || rounds.at(-1)![0].role==="compactionSummary") rounds.push([]); rounds.at(-1)!.push(message); }
-  const calls=new Map(messages.flatMap(m=>Array.isArray(m.content)?m.content.filter(p=>p.type==="toolCall"&&p.id).map(p=>[p.id!,p] as const):[]));
-  const results=new Map(messages.filter(m=>m.role==="toolResult"&&m.toolCallId).map(m=>[m.toolCallId!,m]));
-  return {rounds,calls,results};
-  },[messages]);
   const turns=useMemo(()=>rounds.map((round,index)=>{
         if(round[0].role==="compactionSummary")return <Message key={round[0].entryId||round[0].timestamp} message={round[0]} calls={calls} results={results}/>;
+        return <ConversationTurn key={round[0].timestamp??round[0].entryId??index} round={round} defer={rounds.length>40&&index<rounds.length-8}>{()=>{
         const last=round.findLast(m=>m.role==="assistant"),finished=index<rounds.length-1||!busy;
         const output=round.filter(m=>m.role!=="user").map(message=>{
           const parts=traceParts(message),activity=parts.some(p=>p.type!=="text"&&p.type!=="image");
@@ -978,12 +1015,13 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
         const duration=elapsed===undefined?"":elapsed<60000?t("{0} 秒", Math.max(1,Math.round(elapsed/1000))):t("{0} 分 {1} 秒", Math.floor(elapsed/60000), Math.floor(elapsed%60000/1000));
         const label=`${status}${finished&&duration?t("，用时 {0}", duration):""}`;
         const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} sessionId={record?.id} cwd={record?.cwd} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
-        return <div className={css["conversation-turn"]} data-message-role={round[0].role} data-message-time={round[0].timestamp} data-message-id={round[0].entryId||String(round[0].timestamp)} key={round[0].timestamp??round[0].entryId??index}>
+        return <>
           {round[0].role==="user"&&render(round[0],0)}
           {output.length>0&&<TurnOutput label={label} finished={finished} hasActivity={output.some(item=>item.activity)}>
             {output.map(({message,reply},i)=>render(message,i,!reply,finished&&reply?round:undefined))}
           </TurnOutput>}
-        </div>;
+        </>;
+        }}</ConversationTurn>;
       }),[rounds,messages,busy,record?.id,record?.cwd,record?.status,record?.outcome,snapshot?.metrics,snapshot?.execution,lastUserId,calls,results]);
   return <section id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench" className={classes("conversation")} hidden={app.page!=="workbench"}>
     <div className={css["message-stage"]}>
@@ -1017,7 +1055,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
         {localMessages.map(item=><div key={item.id} ref={item===outgoing?outgoingRow:undefined} className={css["conversation-turn"]} data-message-role="user" data-message-id={item.id}><Message message={item.message} readOnly calls={calls} results={results}/><small title={item.error} className={item.failed?css["inline-error"]:css.muted} role="status">{item.failed?t("发送失败"):item.waiting?t("等待发送"):t("发送中…")}</small>{item.failed&&<Button size="sm" variant="ghost" disabled={sending||conflict} onClick={()=>void send(item)}>{t("重试")}</Button>}</div>)}
       </div>}</RecentTranscript>
     </div>{(messages.length>0||outgoing)&&<Button className={css["jump-latest"]} data-visible={!atBottom||undefined} disabled={atBottom} variant="outline" size="sm" onClick={backToLatest}><ChevronDown size={14}/>{t("回到最新")}</Button>}</div>
-    {childRecords.length > 0 && <div className={classes("child-strip")}><GitFork size={14} /><span>{t("子任务")}</span>{childRecords.map(child => <SubagentEntry key={child.id} child={child} compact/>)}</div>}
+    {childRecords.length > 0 && <div className={classes("child-strip")}><GitFork size={14} /><span>{childBatch.length>1?t("{0}/{1} 已结束",childBatch.filter(c=>!!c.outcome).length,childBatch.length):t("子任务")}</span>{childRecords.map(child => <SubagentEntry key={child.id} child={child} compact/>)}</div>}
     <div ref={composerArea} className={classes("composer-area")} onCompositionStartCapture={()=>{draftEdits.current++;}}><QuestionCard key={question?.id} request={question} focusTarget={questionTarget?.id === question?.id ? questionTarget : undefined}/><div className={css["composer-context"]} role="group" aria-label={t("任务项目、运行模式与角色")}><Menu label={t("选择工作区")} buttonProps={{title:record?.cwd||workspace?.path}} trigger={<><FolderOpen size={14}/><span>{workspace?.name||t("选择工作区")}</span><ChevronDown size={12}/></>}>{record&&<MenuLabel>{t("切换项目以新建任务")}</MenuLabel>}<MenuItem onClick={onAddWorkspace}><Plus size={14}/>{t("添加工作区")}</MenuItem>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><MenuItem key={w.id} selected={w.id===workspace?.id} onClick={()=>{if(w.id!==workspace?.id)openWorkspace(w.id);}} title={w.path}><span className={css["workspace-option-name"]}>{w.name}</span></MenuItem>)}</Menu><AgentModeMenu mode={mode} onChange={onModeChange} disabled={busy||sending}/><Menu label={t("选择角色")} buttonProps={{disabled:busy||sending||changingRole,title:busy?t("等待当前运行结束后切换角色"):role?.name}} trigger={<><span>{role ? t("角色：{0}", role.id==="default"?defaultRoleName:role.name) : defaultRoleName}</span><ChevronDown size={12}/></>}>
       <MenuItem selected={!role} onClick={()=>void changeRole()}>{defaultRoleName}</MenuItem>
       {roles.map(item=><MenuItem key={item.id} title={item.name} selected={role?.id===item.id} onClick={()=>void changeRole(item.id)}><span className={css["workspace-option-name"]}>{item.name}</span></MenuItem>)}
@@ -1028,6 +1066,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
         {app.modelsError ? <Button size="sm" variant="outline" onClick={()=>void app.loadModels().catch(()=>{})}>{t("重新加载模型")}</Button>
           : <Button size="sm" variant="outline" onClick={onSettings}>{t("模型设置")}</Button>}
       </div>}
+    <ToolStatus snapshot={snapshot}/>
     {record&&<GoalCard key={`goal-${record.id}`} sessionId={record.id} archived={record.archived} lines={snapshot?.widgets["pi-desk-goal"] ?? []}/>}
     <TodoList key={`todo-${record?.id}`} lines={snapshot?.widgets["pi-desk-todo"] ?? []}/>
     {Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label={t("待发送队列")}><div className={css["queue-heading"]}><Workflow size={12}/><span>{t("待发送 ·")} {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
@@ -1037,7 +1076,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
       {images.length > 0 && <div className={classes("attachment-list")}>{images.map((image,i) => <div key={image.id}>{image.missing ? <span className={classes("inline-error")}>{t("图片丢失：")}{image.name}</span> : image.data ? <ImagePreview src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} /> : <span role="status">{image.name} · {t("加载中")}</span>}<IconButton icon={X} label={t("移除 {0}", image.name)} onClick={() => setImages(images.filter((_,j) => i !== j))} /></div>)}</div>}
       {conflict&&<div className={css["draft-conflict"]} role="alert"><span>{t("其他窗口已更改草稿，本窗口的编辑已保留。")}</span><div><Button size="sm" onClick={()=>void resolveDraft(true)}>{t("保存此窗口草稿")}</Button><Button size="sm" variant="outline" onClick={()=>void resolveDraft(false)}>{t("使用最新草稿")}</Button></div></div>}
       <Editor key={editorMount.current.key} workspaceId={workspace?.id} fileRequest={fileRequest} insertFiles={insertFiles} value={incomingDraft?incomingDraft.text:draft} files={incomingDraft?incomingDraft.files:draftFiles} disabled={sending||Boolean(record&&composerReady!==record.id&&pendingNew.current!==record.id)} commands={commands} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?t("补充说明或创建下一条任务，@ 引用文件…"):t("发消息或创建任务，@ 引用文件，/ 调用指令")}/>
-      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label={t("添加文件或调用指令")} trigger={<Plus size={18}/>}><MenuItem disabled={sending} onClick={()=>attach.current?.click()}><Paperclip size={16}/>{t("添加文件或图片")}</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>{t("引用项目文件")}</MenuItem><MenuSeparator/><MenuLabel>{t("调用指令")}</MenuLabel>{(prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{commands.some(command=>command.name==="goal")&&<MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>{t("设置目标 /goal")}</MenuItem>}{commands.some(command=>command.name==="todo")&&<MenuItem onClick={()=>setText("/todo")}><List size={16}/>{t("待办 /todo")}</MenuItem>}</Menu></div><div className={classes("composer-options")}><Menu label={t("选择模型")} buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||t("选择模型")}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">{t("保存中")}</small>}<ChevronDown size={12}/></>}><Menu label={t("模型")} buttonProps={{disabled:changing||sending}} trigger={<><span>{t("模型")}</span><span className={css["model-menu-value"]}>{selectedModel?.name||t("未选择")}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{unauthenticatedModels.map(m=><MenuItem key={`${m.provider}/${m.id}`} disabled>{m.name}<small>{m.provider} {t("· 未认证")}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>{app.modelsLoading?t("正在加载模型…"):app.modelsError?t("模型加载失败"):t("尚无可用模型")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>{t("模型设置")}</MenuItem></Menu><Menu label={t("推理等级")} buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length,"aria-busy":thinkingLoading||changing}} trigger={<><span>{t("推理等级")}</span><span className={css["model-menu-value"]}>{thinkingLoading?t("加载中"):thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?t("加载失败"):t("不可用")}</span>{changing&&<small role="status">{t("保存中")}</small>}<ChevronRight size={14}/></>}>{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==thinkingLevel){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden multiple onChange={e=>{insertFiles.current?.(Array.from(e.target.files||[]));e.target.value="";}}/>{(busy||childRecords.length>0)&&<button className={classes("send-button stop-button")} aria-label={t("停止运行及所有子任务")} onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?t("加入发送队列"):t("发送任务")} disabled={sending||changingRole||conflict||modelUnavailable||images.some(i=>!i.data&&i.cacheKey&&!i.missing)||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
+      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label={t("添加文件或调用指令")} trigger={<Plus size={18}/>}><MenuItem disabled={sending} onClick={()=>attach.current?.click()}><Paperclip size={16}/>{t("添加文件或图片")}</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>{t("引用项目文件")}</MenuItem><MenuSeparator/><MenuLabel>{t("调用指令")}</MenuLabel>{(prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{commands.some(command=>command.name==="goal")&&<MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>{t("设置目标 /goal")}</MenuItem>}{commands.some(command=>command.name==="todo")&&<MenuItem onClick={()=>setText("/todo")}><List size={16}/>{t("待办 /todo")}</MenuItem>}</Menu></div><div className={classes("composer-options")}><Menu label={t("选择模型")} buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||t("选择模型")}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">{t("保存中")}</small>}<ChevronDown size={12}/></>}><Menu label={t("模型")} buttonProps={{disabled:changing||sending}} trigger={<><span>{t("模型")}</span><span className={css["model-menu-value"]}>{selectedModel?.name||t("未选择")}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{unauthenticatedModels.map(m=><MenuItem key={`${m.provider}/${m.id}`} disabled>{m.name}<small>{m.provider} {t("· 未认证")}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>{app.modelsLoading?t("正在加载模型…"):app.modelsError?t("模型加载失败"):t("尚无可用模型")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>{t("模型设置")}</MenuItem></Menu><Menu label={t("推理等级")} buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length,"aria-busy":thinkingLoading||changing}} trigger={<><span>{t("推理等级")}</span><span className={css["model-menu-value"]}>{thinkingLoading?t("加载中"):thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?t("加载失败"):t("不可用")}</span>{changing&&<small role="status">{t("保存中")}</small>}<ChevronRight size={14}/></>}>{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==(record?savedThinking:thinkingLevel)){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden multiple onChange={e=>{insertFiles.current?.(Array.from(e.target.files||[]));e.target.value="";}}/>{(busy||childRecords.length>0)&&<button className={classes("send-button stop-button")} aria-label={t("停止运行及所有子任务")} onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?t("加入发送队列"):t("发送任务")} disabled={sending||changingRole||conflict||modelUnavailable||images.some(i=>!i.data&&i.cacheKey&&!i.missing)||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
     </div>
       {record && (snapshot||app.loading) && <Stats key={record.id} snapshot={snapshot} tasks={tasks} />}
     </div>
@@ -1083,14 +1122,21 @@ function FileChanges({messages,cwd}:{messages:ChatMessage[];cwd?:string}) {
   </section>;
 }
 function openSubagent(id:string) {if(useApp.getState().subagentId!==id)useApp.setState({subagentId:id,subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});}
+function childStatus(child:SessionRecord) {
+  return child.outcome==="cancelled"?t("已取消"):child.outcome==="truncated"?t("达到输出上限"):child.status==="idle"&&!child.outcome&&!child.sessionPath?t("等待执行"):{running:t("执行中"),idle:t("已完成"),paused:t("已暂停"),error:t("失败")}[child.status];
+}
+function ChildUsage({child,stats=child.lastStats}:{child:SessionRecord;stats?:SessionRecord["lastStats"]}){
+  const run=child.lastRun;
+  return <small>{child.status==="running"?<Elapsed start={Date.parse(run?.startedAt??child.createdAt)}/>:time(run?.durationMs)} · {(stats?.tokens.total??0).toLocaleString()} tok · {t("{0} 次工具调用",stats?.toolCalls??0)}</small>;
+}
 function SubagentEntry({ child, compact = false }: { child: SessionRecord; compact?: boolean }) {
-  const status = child.outcome==="truncated"?t("达到输出上限"):child.status==="idle"&&!child.outcome&&!child.sessionPath?t("等待执行"):{ running: t("执行中"), idle: t("已完成"), paused: t("已暂停"), error: t("失败") }[child.status];
+  const status = childStatus(child);
   const waiting = useApp(s => s.requests.some(request => questionSessions(request, s.state?.sessions).some(r => r.id === child.id)));
   const progress = useApp(s => s.subagentProgress[child.id]);
   const summary = waiting ? t("待回复") : child.status === "running" ? progress : undefined;
   return <button type="button" aria-label={t("查看子任务：{0}{1}", child.title, summary ? `，${summary}` : compact ? "" : `，${status}`)} onClick={() => openSubagent(child.id)}>
     <span className={classes(`tiny-dot ${child.status}`)} aria-hidden="true"/>
-    <span className={css["subagent-entry"]}><span>{child.title}</span>{summary && <small title={summary}>{summary}</small>}</span>
+    <span className={css["subagent-entry"]}><span>{child.title}</span>{summary && <small title={summary}>{summary}</small>}{!compact&&<ChildUsage child={child}/>}</span>
     {!compact && !waiting && <small>{status}</small>}<ChevronRight size={12} aria-hidden="true"/>
   </button>;
 }
@@ -1100,7 +1146,7 @@ function SubagentCall({call,result,parentId}:{call:Content;result?:ChatMessage;p
   try {const content=typeof result?.content==="string"?result.content:result?.content.filter(part=>part.type==="text").map(part=>part.text).join("\n");const value=JSON.parse(content||"[]");outcomes=(Array.isArray(value)?value:[value]).filter(item=>item && typeof item==="object");}catch{}
   const ids=outcomes.map(item=>item.id);
   const children=(app.state?.sessions||[]).filter(record=>record.parentId===parentId&&(record.parentToolCallId===call.id&&Boolean(call.id)||ids.includes(record.id)));
-  return <div className={classes("tool-call subagent-call")}><button type="button" disabled={!children.length} aria-label={t("查看 subagent 对话")} onClick={()=>openSubagent(children[0].id)}><GitFork size={14}/><code>subagent</code><span>{children.length?t("{0} 个子任务", children.length):result?.isError?t("委派失败"):result?t("委派已结束"):t("正在创建子任务…")}</span><ChevronRight size={14}/></button>{children.map(child=><SubagentEntry key={child.id} child={child}/>)}
+  return <div className={classes("tool-call subagent-call")}><button type="button" disabled={!children.length} aria-label={t("查看 subagent 对话")} onClick={()=>openSubagent(children[0].id)}><GitFork size={14}/><code>subagent</code><span>{children.length?children.length===1?t("{0} 个子任务",1):t("{0}/{1} 已结束",children.filter(c=>c.status==="paused"||c.status==="error"||!!c.outcome).length,children.length):result?.isError?t("委派失败"):result?t("委派已结束"):t("正在创建子任务…")}</span><ChevronRight size={14}/></button>{children.map(child=><SubagentEntry key={child.id} child={child}/>)}
     {outcomes.map((item,index)=>(item.status==="skipped"||item.started===false||item.reused)&&<p key={index}>{t("第")} {index+1} {t("项 ·")} {item.result}</p>)}
     {result?.isError&&<p role="alert" className={css["inline-error"]}>{typeof result.content==="string"?result.content:result.content.map(part=>part.text||"").join("\n")}</p>}</div>;
 }
@@ -1111,16 +1157,51 @@ function RunningIndicator({retry,children=t("正在处理任务…")}:{retry?:Tr
   const seconds=data?Math.max(0,Math.ceil((Date.parse(retry!.at)+data.delayMs-now)/1000)):0;
   return <div role="status" className={css["running-indicator"]}><LoaderCircle size={14} className={css.spin}/><span style={{minWidth:0,overflowWrap:"anywhere"}}>{data?<><span>{t("正在重试（")}{data.attempt}/{data.maxAttempts}） · {seconds>0?t("{0} 秒后重试", seconds):t("正在重新请求…")}</span><br/><span className={css["inline-error"]}>{data.errorMessage}</span></>:children}</span></div>;
 }
+function Elapsed({start}:{start:number}){
+  const [now,setNow]=useState(Date.now);
+  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[]);
+  return <>{time(Math.max(0,now-start))}</>;
+}
+function ToolStatus({snapshot}:{snapshot?:ReturnType<typeof useApp.getState>["snapshot"]}) {
+  const [retry,setRetry]=useState("");
+  const servers=snapshot?.mcp??[],pending=new Set(snapshot?.resources.pendingTools);
+  if(!snapshot||!servers.length&&!pending.size)return null;
+  const waiting=servers.filter(s=>s.waitingSince!==undefined);
+  const ready=servers.filter(s=>s.state==="connected").length;
+  const failed=servers.filter(s=>s.state!=="connected"&&s.state!=="connecting");
+  for(const server of servers)if(server.state==="connecting")pending.add("MCP · "+server.name);
+  const labels={connecting:t("连接中"),connected:t("已就绪"),failed:t("连接失败"),"needs-auth":t("需要登录"),disconnected:t("已断开")};
+  return <div className={css["tool-status"]}>
+    {servers.length>0&&<Menu role="dialog" label={t("MCP 连接状态")} className={css["stats-pill"]} panelClassName={css["stats-panel"]} trigger={<>
+      <Plugin size={14}/> MCP {ready}/{servers.length}{failed.length>0&&<span className={css["inline-error"]}>{failed[0].name} · {labels[failed[0].state]}{failed.length>1&&` +${failed.length-1}`}</span>}<ChevronDown size={12}/>
+    </>}>
+      <div className={css["stats-heading"]}>{t("MCP 连接状态")}<strong>{ready}/{servers.length} {t("已就绪")}</strong></div>
+      {servers.map(s=><div key={s.name} className={css["mcp-row"]}>
+        <strong>{s.name}</strong><span>{labels[s.state]} · {s.durationMs===undefined?<Elapsed start={s.startedAt}/>:time(s.durationMs)}</span>
+        {s.state==="connected"?<small>{t("{0} 个工具",s.tools)}</small>:s.state!=="connecting"&&<>
+          <small className={css["inline-error"]}>{s.error||labels[s.state]}</small>
+          <Button size="sm" variant="outline" disabled={!!retry} aria-label={t("重新连接 {0}",s.name)} onClick={async()=>{
+            setRetry(s.name);
+            try{await api("/sessions/"+snapshot.record.id+"/mcp-reconnect",{name:s.name});}catch(e){useApp.getState().fail(e);}finally{setRetry("");}
+          }}>{retry===s.name?<LoaderCircle className={css.spin} size={13}/>:<RotateCcw size={13}/>}{t("重连")}</Button>
+        </>}
+      </div>)}
+    </Menu>}
+    {waiting.length?<RunningIndicator>{waiting.map(s=><span key={s.name}>{t("正在等待 MCP · {0}",s.name)} · <Elapsed start={s.waitingSince!}/> </span>)}</RunningIndicator>
+      :pending.size>0&&<RunningIndicator>{t("正在连接工具 {0}，其他工具可正常使用",new Intl.ListFormat(document.documentElement.lang||"zh-CN").format(pending))}</RunningIndicator>}
+  </div>;
+}
 function SubagentPanel({onClose}:{onClose?:()=>void}) {
   const app=useApp(({snapshot,traces,...subagent})=>subagent),id=app.subagentId,snapshot=app.subagentSnapshot,record=app.state?.sessions.find(record=>record.id===id);
   const [error,setError]=useState("");const scroll=useRef<HTMLDivElement>(null),follow=useRef(true);
   useEffect(()=>{const controller=new AbortController();setError("");follow.current=true;let request=0;const load=()=>{const token=++request,before=useApp.getState().subagentSnapshot;return api<NonNullable<typeof snapshot>>(`/sessions/${id}`,undefined,"GET",controller.signal).then(value=>{const current=useApp.getState();if(!controller.signal.aborted&&request===token&&current.subagentId===id&&current.subagentSnapshot===before){setError("");useApp.setState({subagentSnapshot:value});}}).catch(error=>{if(!controller.signal.aborted&&request===token)setError(error.message);});};void load();const reconnect=()=>{if(document.visibilityState==="visible")void load();};window.addEventListener("focus",reconnect);return()=>{controller.abort();window.removeEventListener("focus",reconnect);};},[id,app.connected]);
   useEffect(()=>{if(follow.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;},[snapshot]);
   useEffect(()=>{if(record?.unread&&document.visibilityState==="visible")void api(`/sessions/${id}/read`,{}).catch(app.fail);},[id,record?.unread]);
-  const messages=mergeRepeatedErrors(snapshot?.messages||[]).filter(message=>message.role!=="system"),calls=new Map<string,Content>(),results=new Map<string,ChatMessage>();
-  for(const message of messages){if(message.role==="toolResult"&&message.toolCallId)results.set(message.toolCallId,message);if(Array.isArray(message.content))for(const part of message.content)if(part.type==="toolCall"&&part.id)calls.set(part.id,part);}
-  const status:Record<string,string>={running:t("执行中"),idle:t("已完成"),paused:t("已暂停"),error:t("失败")};
-  return <aside className={classes("inspector subagent-panel")} aria-label={t("子 Agent 对话")}><header><div><strong>{record?.title||t("子 Agent")}</strong><small>{record&&(record.outcome==="truncated"?t("达到输出上限"):status[record.status])}{snapshot?.model?` · ${snapshot.model}`:""}</small></div>{onClose&&<IconButton icon={X} label={t("关闭子 Agent 对话")} onClick={onClose}/>}</header>{record?.parentId!==app.activeId&&record?.parentId&&<Button variant="ghost" size="sm" onClick={()=>openSubagent(record.parentId!)}><ArrowLeft size={14}/>{t("返回上一级子任务")}</Button>}<div ref={scroll} className={css["subagent-messages"]} onScroll={event=>{const element=event.currentTarget;follow.current=element.scrollHeight-element.scrollTop-element.clientHeight<100;}}>{error&&!snapshot?<p role="alert" className={css["inline-error"]}>{error}</p>:!snapshot?<p role="status" className={css.muted}>{t("正在加载子任务…")}</p>:<>{messages.map((message,index)=><Message key={`${message.entryId||message.timestamp}/${index}`} message={message} sessionId={id} readOnly execution={snapshot.execution} busy={record?.status==="running"} calls={calls} results={results}/>)}{record?.status==="running"&&<RunningIndicator retry={snapshot.execution?.retry}>{t("正在执行子任务…")}</RunningIndicator>}{!messages.length&&<p className={css.muted}>{record?.status==="paused"&&!record.userTurns?t("任务已暂停，尚无执行记录。"):t("子任务尚无消息。")}</p>}</>}</div></aside>;
+  const {messages,calls,results}=useTranscript(snapshot?.messages);
+  const active=record&&(record.status==="running"||record.status==="idle"&&!record.outcome&&!record.sessionPath);
+  return <aside className={classes("inspector subagent-panel")} aria-label={t("子 Agent 对话")}><header><div><strong>{record?.title||t("子 Agent")}</strong><small>{record&&childStatus(record)}{snapshot?.model?` · ${snapshot.model}`:""}</small>{record&&<ChildUsage child={record} stats={snapshot?.stats}/>}</div>
+    {active&&<Button variant="outline" size="sm" aria-label={t("停止此子任务")} onClick={()=>void api("/sessions/"+id+"/stop",{}).catch(app.fail)}><Square size={12}/>{t("停止")}</Button>}
+    {onClose&&<IconButton icon={X} label={t("关闭子 Agent 对话")} onClick={onClose}/>}</header><ToolStatus snapshot={snapshot}/>{record?.parentId!==app.activeId&&record?.parentId&&<Button variant="ghost" size="sm" onClick={()=>openSubagent(record.parentId!)}><ArrowLeft size={14}/>{t("返回上一级子任务")}</Button>}<div ref={scroll} className={css["subagent-messages"]} onScroll={event=>{const element=event.currentTarget;follow.current=element.scrollHeight-element.scrollTop-element.clientHeight<100;}}>{error&&!snapshot?<p role="alert" className={css["inline-error"]}>{error}</p>:!snapshot?<p role="status" className={css.muted}>{t("正在加载子任务…")}</p>:<>{messages.map((message,index)=><Message key={`${message.entryId||message.timestamp}/${index}`} message={message} sessionId={id} readOnly execution={snapshot.execution} busy={record?.status==="running"} calls={calls} results={results}/>)}{record?.status==="running"&&<RunningIndicator retry={snapshot.execution?.retry}>{t("正在执行子任务…")}</RunningIndicator>}{!messages.length&&<p className={css.muted}>{record?.status==="paused"&&!record.userTurns?t("任务已暂停，尚无执行记录。"):t("子任务尚无消息。")}</p>}</>}</div></aside>;
 }
 function ToolCall({call,result,running}:{call?:Content;result?:ChatMessage;running?:boolean}) {
   const args=call?.arguments as Record<string,unknown>|undefined;
@@ -1177,16 +1258,27 @@ function Stats({snapshot,tasks}:{snapshot?:ReturnType<typeof useApp.getState>["s
   const context=stats.contextUsage, known=context?.tokens!=null&&context.contextWindow>0;
   const percent=known?Math.max(0,context.tokens!/context.contextWindow*100):0, reading=known?`${Math.round(percent)}%`:"—";
   const parts=context?.breakdown&&Object.entries(context.breakdown).map(([key,value])=>({key,value,label:({system:t("系统提示词"),tools:t("工具定义"),messages:t("对话消息")} as Record<string,string>)[key]}));
+  const compression=snapshot.messages.findLast(m=>m.role==="compactionSummary");
+  const phase:Record<string,string>={"runtime.load":t("会话初始化"),"history.open":t("历史读取"),"resources.reload":t("插件和资源加载"),"plugins.discover":t("插件发现"),"models.load":t("模型目录"),"sdk.create":t("SDK 初始化"),"plugins.bind":t("插件初始化")};
+  const timings=[...(snapshot.timings??[]),...(snapshot.mcp??[]).filter(s=>s.durationMs!==undefined).map(s=>({phase:"mcp",plugin:"MCP · "+s.name,ms:s.durationMs!}))];
   return <div className={classes("stats-bar")} aria-label={t("会话用量统计")}>
     <StatPill label={t("会话统计")} icon={<Activity size={14}/>} reading={<>{counts}{speed&&` · ${speed}`}</>} value={counts}>
-      <dl className={css["stats-details"]}><dt>{t("模型用时")}</dt><dd>{duration(perf?.modelMs)}</dd>{perf?.toolMs!==undefined&&<><dt>{t("工具用时")}</dt><dd>{duration(perf.toolMs)}</dd></>}<dt>{t("首 token 平均（TTFT）")}</dt><dd>{duration(perf?.firstTokenMs)}</dd><dt>{t("输出速度（TPS）")}</dt><dd>{speed||t("未记录")}</dd></dl>
+      <dl className={css["stats-details"]}><dt>{t("模型用时")}</dt><dd>{duration(perf?.modelMs)}</dd>{perf?.toolMs!==undefined&&<><dt>{t("工具用时")}</dt><dd>{duration(perf.toolMs)}</dd></>}<dt>{t("首 token 平均（TTFT）")}</dt><dd>{perf?.firstTokenMs===undefined?t("未记录"):time(perf.firstTokenMs)}</dd><dt>{t("输出速度（TPS）")}</dt><dd>{speed||t("未记录")}</dd></dl>
       <p className={css["stats-note"]}>{t("当前会话累计；一步为一次模型回复。耗时与速度仅统计有计时记录的响应。模型调用")} {stats.modelRequestsEstimated?t("约 "):""}{stats.modelRequests} {t("次，工具调用")} {stats.toolCalls} {t("次。")}</p>
+      <details className={css.diagnostics}><summary>{t("性能诊断")}</summary>
+        <dl className={css["stats-details"]}><dt>{t("最近一次首 Token")}</dt><dd>{time(perf?.lastFirstTokenMs??snapshot.metrics?.firstTokenMs)}</dd>
+          {timings.map(({phase:key,plugin,ms},i)=><div key={i} data-slow={ms>=1000||undefined}><dt>{plugin||phase[key]||key}{key.startsWith("plugin.")&&<small> · {key==="plugin.load"?t("加载"):key==="plugin.session_start"?t("初始化"):key.slice(7)}</small>}</dt><dd>{ms>=1000&&t("较慢 · ")}{time(ms)}</dd></div>)}
+        </dl><p className={css["stats-note"]}>{t("最近一次加载的耗时，包含并行和嵌套步骤。已标记耗时达到 1 秒的步骤。")}</p>
+      </details>
     </StatPill>
     <StatPill label={t("Token 用量")} icon={<Database size={14}/>} reading={t("{0} tok · 缓存命中 {1}", compact(tokens.total), cache)} value={exact(tokens.total)}>
+      {snapshot.aggregate?.sessions>1&&<p className={css["stats-note"]}>{t("含子任务共 {0} 个会话，合计 {1}，工具调用 {2} 次。",snapshot.aggregate.sessions,exact(snapshot.aggregate.tokens.total),snapshot.aggregate.toolCalls)}</p>}
       <dl className={css["stats-details"]}><dt>{t("缓存命中")}</dt><dd>{cache}</dd><dt>{t("未缓存输入")}</dt><dd>{exact(tokens.input)}</dd><dt>{t("缓存读取")}</dt><dd>{exact(tokens.cacheRead)}</dd>{tokens.cacheWrite>0&&<><dt>{t("缓存写入")}</dt><dd>{exact(tokens.cacheWrite)}</dd></>}<dt>{t("输出")}</dt><dd>{exact(tokens.output)}</dd></dl>
       <p className={css["stats-note"]}>{t("当前会话累计，不含子 agent。缓存命中率按缓存读取 / 全部输入计算，全部输入包含缓存写入。")}</p>
     </StatPill>
-    <StatPill label={t("上下文")} heading={<><span>{t("上下文已用")}</span><strong>{reading}</strong></>} icon={<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" opacity=".2" strokeWidth="2"/><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray={`${34.56*Math.min(100,percent)/100} 34.56`} transform="rotate(-90 7 7)"/></svg>} reading={reading} value={known?`~${compact(context.tokens!)} / ${compact(context.contextWindow)}`:context?.contextWindow?t("未知 / {0}", compact(context.contextWindow)):t("未知")}>
+    <StatPill label={t("上下文")} heading={<><span>{t("上下文已用")}</span><strong>{reading}</strong></>} icon={<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" opacity=".2" strokeWidth="2"/><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray={`${34.56*Math.min(100,percent)/100} 34.56`} transform="rotate(-90 7 7)"/></svg>} reading={percent>=85?<strong className={css["inline-error"]}>{t("上下文 {0}",reading)}</strong>:reading} value={known?`~${compact(context.tokens!)} / ${compact(context.contextWindow)}`:context?.contextWindow?t("未知 / {0}", compact(context.contextWindow)):t("未知")}>
+      {percent>=85&&<p role="status" className={css["inline-error"]}>{t("上下文即将用满，可以压缩对话或开启新会话。")}</p>}
+      {compression?.tokensBefore!=null&&<p>{t("最近一次压缩")} · {exact(compression.tokensBefore)}{compression.estimatedTokensAfter!=null&&<> → ~{exact(compression.estimatedTokensAfter)}</>}</p>}
       {known?<><div className={css["context-bar"]} role="meter" aria-label={t("上下文已用")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100,percent)} aria-valuetext={t("{0}，约 {1} / {2} token", reading, context.tokens!.toLocaleString(document.documentElement.lang), context.contextWindow.toLocaleString(document.documentElement.lang))}>{parts?parts.filter(p=>p.value>0).map(p=><span key={p.key} data-part={p.key} style={{width:`${p.value/context.contextWindow*100}%`}}/>):<span style={{width:`${Math.min(100,percent)}%`}}/>}</div>{parts&&<dl className={css["stats-details"]}>{parts.map(p=><div className={css["context-part"]} key={p.key}><dt><i data-part={p.key}/>{p.label}</dt><dd>~{compact(p.value)}</dd></div>)}</dl>}<p className={css["stats-note"]}>{t("总量沿用 Pi SDK 估算，")}{parts?t("各部分按当前提示词、工具定义与消息的估算比例分摊。"):t("当前服务未提供拆分估算。")}{t("上下文占用与累计 Token 用量不同。")}</p></>:<p className={css["stats-note"]}>{context?.contextWindow?t("当前占用未知；压缩后需等待下一次模型响应，由 Pi SDK 更新估算。"):t("选择模型并获取会话数据后显示上下文占用。")}</p>}
     </StatPill>
   </div>;
@@ -1678,7 +1770,7 @@ function ModelTestDialog({target,onClose}:{target?:{provider:string;model:string
 function ModelSettings() {
   const app=useApp();const [config,setConfig]=useState<ModelConfig>(),[query,setQuery]=useState(""),[pending,setPending]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
   const [access,setAccess]=useState<"api"|"api_key"|"oauth">("api"),[oauthProvider,setOauthProvider]=useState("");
-  const [keyAuth,setKeyAuth]=useState<{provider:string;key:string;saved?:string}>({provider:"",key:""});
+  const [keyAuth,setKeyAuth]=useState<{provider:string;key:string;saved?:string;baseUrl?:string}>({provider:"",key:""});
   const [editor,setEditor]=useState<{providerOnly:boolean;newProvider:boolean;originalProvider:string;originalModel:string;provider:ManagedProvider;model:ManagedModel;key:string;providerJSON:string;modelJSON:string;reserve:string;recent:string;discovered:ManagedModel[];picks:string[]}>();
   const [selecting,setSelecting]=useState<{provider:string;picks:string[]}>(),[removing,setRemoving]=useState<{provider:string;model?:string}>(),[test,setTest]=useState<Parameters<typeof ModelTestDialog>[0]["target"]>(),[settingsProvider,setSettingsProvider]=useState<Catalog["providers"][number]>();
   const errorRef=useRef<HTMLParagraphElement>(null);const endpoint="/model-config";
@@ -1687,24 +1779,33 @@ function ModelSettings() {
   useEffect(()=>{if(error)errorRef.current?.focus();},[error]);
   const run=async(operation:()=>Promise<void>)=>{setPending(true);setError("");setNotice("");try{await operation();if(!useApp.getState().connected)await app.loadModels();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   const begin=(provider?:ManagedProvider,model?:ManagedModel,providerOnly=false)=>{
-    const p=provider||{id:"",baseUrl:"",api:"openai-completions",models:[]},m=model||{id:"",contextWindow:128000,maxTokens:16384,reasoning:false,input:["text"]};
+    const p=provider||{id:"",baseUrl:"",api:"openai-completions",models:[]},m=model||{id:""} as ManagedModel;
     const {id:_id,baseUrl:_url,api:_api,apiKey:_key,hasApiKey:_has,models:_models,...pExtra}=p;
     const {id:_mid,name:_name,contextWindow:_context,maxTokens:_max,reasoning:_reason,input:_input,compaction,...mExtra}=m;
     setAccess("api");setOauthProvider("");setKeyAuth({provider:"",key:""});setError("");setNotice("");
     setEditor({providerOnly,newProvider:!provider,originalProvider:provider?.id||"",originalModel:model?.id||"",provider:{...p},model:{...m},key:p.apiKey||"",providerJSON:JSON.stringify(pExtra,null,2),modelJSON:JSON.stringify(mExtra,null,2),reserve:String(compaction?.reserveTokens??""),recent:String(compaction?.keepRecentTokens??""),discovered:p.models.map(m=>({...m})),picks:app.catalog?.selection?.[p.id]||p.models.map(m=>m.id)});
   };
   const updateProvider=(key:string,value:unknown)=>setEditor(e=>e&&({...e,provider:{...e.provider,[key]:value}}));
+  const [match,setMatch]=useState<{provider:string;contextWindow:number;maxTokens:number;reasoning:boolean;input:string[]}>();
+  const lookup=editor&&!editor.originalModel&&access==="api"&&editor.model.id.trim()&&editor.provider.api?
+    new URLSearchParams({api:editor.provider.api,id:editor.model.id.trim()}).toString():"";
+  useEffect(()=>{
+    setMatch(undefined);if(!lookup)return;
+    const controller=new AbortController();
+    const timer=setTimeout(()=>void api<typeof match>("/models/capabilities?"+lookup,undefined,"GET",controller.signal).then(value=>{if(!controller.signal.aborted)setMatch(value);}).catch(()=>{}),180);
+    return ()=>{clearTimeout(timer);controller.abort();};
+  },[lookup]);
   const updateModel=(key:string,value:unknown)=>setEditor(e=>e&&({...e,model:{...e.model,[key]:value}}));
   const draft=()=>{
     if(!editor)throw Error(t("请先打开模型配置"));
     const object=(text:string,label:string)=>{const value=JSON.parse(text||"{}");if(!value||typeof value!=="object"||Array.isArray(value))throw Error(t("{0}必须是 JSON 对象", label));return value;};
     const p=editor.provider,m=editor.model;
     const provider={...object(editor.providerJSON,t("提供商高级配置")),id:p.id.trim(),...(p.baseUrl?.trim()?{baseUrl:p.baseUrl.trim()}:{}),...(p.api?{api:p.api}:{}),...(editor.key.trim()?{apiKey:editor.key.trim()}:{}),models:[]} as ManagedProvider;
-    const model={...object(editor.modelJSON,t("模型高级配置")),id:m.id.trim()||"connection-test",...(m.name?{name:m.name}:{}),contextWindow:Number(m.contextWindow??128000),maxTokens:Number(m.maxTokens??16384),reasoning:Boolean(m.reasoning),input:m.input||["text"]} as ManagedModel;
+    const model={...object(editor.modelJSON,t("模型高级配置")),id:m.id.trim()||"connection-test",...(m.name?{name:m.name}:{}),...(m.contextWindow!==undefined&&{contextWindow:Number(m.contextWindow)}),...(m.maxTokens!==undefined&&{maxTokens:Number(m.maxTokens)}),...(m.reasoning!==undefined&&{reasoning:m.reasoning}),...(m.input&&{input:m.input})} as ManagedModel;
     return {provider,model,originalProvider:editor.originalProvider};
   };
   const mutate=async(data:Record<string,unknown>)=>{const result=await api<ModelConfig&{catalog:Catalog}>(endpoint,data);setConfig(result);setEditor(undefined);setRemoving(undefined);setNotice(data.operation==="delete_model"||data.operation==="delete_provider"?t("配置已删除，已有会话记录保留"):t("模型配置已保存"));};
-  const saveKey=()=>api<Catalog>("/models",{operation:"api_key",provider:keyAuth.provider,key:keyAuth.key.trim()});
+  const saveKey=()=>api<Catalog>("/models",{operation:"api_key",provider:keyAuth.provider,key:keyAuth.key.trim(),baseUrl:keyAuth.baseUrl?.trim()});
   const save=()=>void run(async()=>{
     if(!editor)return;
     if(access==="api_key") {
@@ -1712,7 +1813,7 @@ function ModelSettings() {
       const catalog=await saveKey();
       setKeyAuth({provider:"",key:""});setEditor(undefined);
       setSelecting({provider,picks:catalog.selection?.[provider]??catalog.models.filter(model=>model.provider===provider).map(model=>model.id)});
-      setNotice(t("API Key 已保存"));
+      setNotice(llama?t("连接成功"):t("API Key 已保存"));
       return;
     }
     if(access==="oauth") {if(!oauthProvider)throw Error(t("请选择 OAuth 供应商"));await api("/models/selection",{provider:oauthProvider,models:editor.picks});setEditor(undefined);return;}
@@ -1754,12 +1855,17 @@ function ModelSettings() {
     if(!keyProvider)return;
     const controller=new AbortController();
     setKeyAuth({provider:keyProvider,key:""});
-    void api<{key:string}>(`/models/api-key?provider=${encodeURIComponent(keyProvider)}`,undefined,"GET",controller.signal)
-      .then(({key})=>{if(!controller.signal.aborted)setKeyAuth({provider:keyProvider,key,saved:key});})
+    void api<{key:string;baseUrl?:string}>(`/models/api-key?provider=${encodeURIComponent(keyProvider)}`,undefined,"GET",controller.signal)
+      .then(({key,baseUrl})=>{if(!controller.signal.aborted)setKeyAuth({provider:keyProvider,key,saved:key,baseUrl});})
       .catch(e=>{if(!controller.signal.aborted){setError(e.message);setKeyAuth({provider:keyProvider,key:"",saved:""});}});
     return ()=>controller.abort();
   },[keyProvider]);
-  const keyField=<label className={css["model-test-prompt"]}>API Key<Input type="text" required maxLength={20000} autoComplete="off" spellCheck={false} disabled={!keyProvider||keyAuth.saved===undefined} placeholder={keyProvider&&keyAuth.saved===undefined?t("正在读取 API Key…"):undefined} value={keyAuth.key} onChange={event=>{setKeyAuth({...keyAuth,key:event.target.value});setError("");setNotice("");}}/></label>;
+  const llama=keyProvider==="llama.cpp";
+  const validKey=keyAuth.saved!==undefined&&(llama?keyAuth.baseUrl?.trim():keyAuth.key.trim());
+  const keyField=<>
+    {llama&&<label className={css["model-test-prompt"]}>{t("llama.cpp 服务地址")}<Input type="url" required maxLength={2048} disabled={keyAuth.saved===undefined} value={keyAuth.baseUrl??""} onChange={event=>setKeyAuth({...keyAuth,baseUrl:event.target.value,key:""})}/></label>}
+    <label className={css["model-test-prompt"]}>{llama?t("API Key（可选）"):"API Key"}<Input type={llama?"password":"text"} required={!llama} maxLength={20000} autoComplete="off" spellCheck={false} disabled={!keyProvider||keyAuth.saved===undefined} placeholder={keyProvider&&keyAuth.saved===undefined?t("正在读取 API Key…"):undefined} value={keyAuth.key} onChange={event=>{setKeyAuth({...keyAuth,key:event.target.value});setError("");setNotice("");}}/></label>
+  </>;
   const feedback=<>{error&&<p ref={errorRef} tabIndex={-1} className={css["inline-error"]} role="alert">{error}</p>}{notice&&<p className={css["model-help"]} role="status">{notice}</p>}</>;
   return <section className={css["model-settings"]} aria-label={t("模型管理")}>
     <div className={css["section-heading"]}><div><h3>{t("当前模型")}</h3><p className={css["model-help"]}>{t("已启用且已认证的模型可用于会话和定时任务。全局默认模型用于新任务，工作区可指定自己的默认模型。")}</p></div><Button variant="outline" disabled={pending} onClick={refresh}>{pending?<LoaderCircle size={14} className={css.spin}/>:<RotateCcw size={14}/>}{t("刷新")}</Button></div>
@@ -1768,13 +1874,13 @@ function ModelSettings() {
     <div className={css["model-provider-list"]}>{visibleProviders.map(({provider,models,filtered})=>{
       const configured=config?.providers.find(p=>p.id===provider.id);
       return <section key={provider.id} className={css["model-provider"]} aria-label={t("{0} 模型", provider.name)}><header><div><strong>{provider.name}</strong><small>{provider.id} · {models.length} {t("个模型")}</small></div><Badge>{provider.authType==="oauth"?"OAuth":provider.configured?"API":t("未认证")}</Badge><Menu label={t("管理供应商 {0}", provider.id)} className={css["model-provider-menu"]} panelClassName={css["model-menu"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:pending}}><MenuItem onClick={()=>configured&&!provider.builtinKeyStored?begin(configured,undefined,true):openProvider(provider)}>{t("供应商设置")}</MenuItem>{configured&&provider.builtinKeyStored&&<MenuItem onClick={()=>begin(configured,undefined,true)}>{t("编辑 API 连接")}</MenuItem>}<MenuItem onClick={()=>{setError("");setSelecting({provider:provider.id,picks:selectedIds(provider.id)});}}>{t("选择启用模型")}</MenuItem>{configured&&<MenuItem onClick={()=>begin(configured)}>{t("添加 / 导入模型")}</MenuItem>}{provider.oauth&&<MenuItem onClick={()=>{begin();setAccess("oauth");setOauthProvider(provider.id);setEditor(e=>e&&({...e,picks:selectedIds(provider.id)}));}}>{t("OAuth 登录 / 重新登录")}</MenuItem>}{provider.configured&&(provider.authType==="oauth"||provider.builtinKeyStored||!configured?.hasApiKey)&&<><MenuSeparator/><MenuItem onClick={()=>void run(async()=>{await api("/models",{operation:"logout",provider:provider.id});})}>{t("退出认证")}</MenuItem></>}{configured&&<><MenuSeparator/><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} onClick={()=>setRemoving({provider:provider.id})}>{t("删除供应商")}</MenuItem></>}</Menu></header>
-        <div className={css["provider-models"]}>{filtered.map(model=><div className={css["provider-model-row"]} key={model.id}><div><strong>{model.name||model.id}</strong><small>{model.id}{model.contextWindow?t(" · 上下文 {0}", format(model.contextWindow)):""}</small></div><div className={css["provider-model-actions"]}>{isDefault(provider.id,model.id)?<Badge>{t("默认模型")}</Badge>:<Button variant="outline" disabled={pending||!app.catalog?.models.some(m=>m.provider===provider.id&&m.id===model.id)} onClick={()=>setDefault(provider.id,model.id)}>{t("设为默认")}</Button>}<Button variant="outline" aria-label={t("测试 {0}/{1}", provider.id, model.id)} onClick={()=>setTest({provider:provider.id,model:model.id})}>{t("测试")}</Button>{configured?.models.some(m=>m.id===model.id)&&<Button variant="outline" disabled={pending} aria-label={t("编辑 {0}/{1}", provider.id, model.id)} onClick={()=>begin(configured,configured.models.find(m=>m.id===model.id))}>{t("编辑")}</Button>}</div></div>)}{!models.length&&<p className={css["model-help"]}>{t("尚未导入模型，请在供应商菜单中选择。")}</p>}</div>
+        <div className={css["provider-models"]}>{filtered.map(model=><div className={css["provider-model-row"]} key={model.id}><div><strong>{model.name||model.id}</strong><small>{model.id}{model.contextWindow?t(" · 上下文 {0}", format(model.contextWindow)):""} · {configured?.models.some(m=>m.id===model.id)?model.sdkMatch?t("用户配置 · 匹配 SDK {0}",model.sdkMatch):t("用户配置"):provider.id==="llama.cpp"?t("服务返回"):t("SDK 目录")}</small></div><div className={css["provider-model-actions"]}>{isDefault(provider.id,model.id)?<Badge>{t("默认模型")}</Badge>:<Button variant="outline" disabled={pending||!app.catalog?.models.some(m=>m.provider===provider.id&&m.id===model.id)} onClick={()=>setDefault(provider.id,model.id)}>{t("设为默认")}</Button>}<Button variant="outline" aria-label={t("测试 {0}/{1}", provider.id, model.id)} onClick={()=>setTest({provider:provider.id,model:model.id})}>{t("测试")}</Button>{configured?.models.some(m=>m.id===model.id)&&<Button variant="outline" disabled={pending} aria-label={t("编辑 {0}/{1}", provider.id, model.id)} onClick={()=>begin(configured,configured.models.find(m=>m.id===model.id))}>{t("编辑")}</Button>}</div></div>)}{!models.length&&<p className={css["model-help"]}>{t("尚未导入模型，请在供应商菜单中选择。")}</p>}</div>
       </section>;
     })}</div>
     {!visibleProviders.length&&<p className={css.muted} role="status">{app.modelsLoading?t("正在加载模型…"):app.modelsError||error?t("加载失败，请点击刷新。"):query.trim()?t("没有匹配的模型或供应商。"):t("还没有接入供应商，点击底部“接入供应商”开始。")}</p>}
     <details className={css["model-proxy-settings"]}><summary>{t("代理设置")}</summary><ProxySettings/></details>
     <Button className={css["model-add"]} variant="outline" disabled={pending} onClick={()=>begin()}><Plus size={16}/>{t("接入供应商")}</Button>
-    <Dialog open={Boolean(editor)} onOpenChange={open=>{if(!open&&!pending)setEditor(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>{editor?.providerOnly?t("供应商设置"):editor?.originalModel?t("编辑模型"):access==="api_key"?t("内置供应商认证"):t("添加 / 导入模型")}</DialogTitle><DialogDescription>{editor?.providerOnly?t("管理该供应商共用的 API 连接信息与代理。"):editor?.originalModel?t("修改当前模型参数；连接信息由供应商统一管理。"):access==="api_key"?t("保存 API Key 后，选择要在会话中启用的模型。"):t("手动填写模型，或拉取列表后勾选导入。")}</DialogDescription></DialogHeader>{editor&&<form aria-label={t("模型配置编辑")} onSubmit={event=>{event.preventDefault();save();}}>
+    <Dialog open={Boolean(editor)} onOpenChange={open=>{if(!open&&!pending)setEditor(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>{editor?.providerOnly?t("供应商设置"):editor?.originalModel?t("编辑模型"):access==="api_key"?t("内置供应商认证"):t("添加 / 导入模型")}</DialogTitle><DialogDescription>{editor?.providerOnly?t("管理该供应商共用的 API 连接信息与代理。"):editor?.originalModel?t("修改当前模型参数；连接信息由供应商统一管理。"):llama?t("请连接以路由模式运行的 llama.cpp 服务，然后选择要启用的对话模型。"):access==="api_key"?t("保存 API Key 后，选择要在会话中启用的模型。"):t("手动填写模型，或拉取列表后勾选导入。")}</DialogDescription></DialogHeader>{editor&&<form aria-label={t("模型配置编辑")} onSubmit={event=>{event.preventDefault();save();}}>
       {editor.newProvider&&<div className={css["model-methods"]} role="group" aria-label={t("模型接入方式")}>
         <button type="button" aria-pressed={access==="api"} disabled={pending} onClick={()=>setAccess("api")}><Database size={17}/><span>{t("API 供应商")}<small>{t("自定义地址与 API Key")}</small></span></button>
         <button type="button" aria-pressed={access==="api_key"} disabled={pending} onClick={()=>setAccess("api_key")}><ShieldCheck size={17} aria-hidden="true"/><span>{t("内置 API Key")}<small>{t("使用 Pi 内置模型")}</small></span></button>
@@ -1791,11 +1897,12 @@ function ModelSettings() {
         </div>:<p className={css["model-help"]}>{editor.provider.id} · {editor.provider.baseUrl||t("Pi 内置 API 地址")}</p>}
         {!editor.providerOnly&&<div className={css["model-form-grid"]}>
         <label>{t("模型 ID")}<Input aria-label={t("模型 ID")} required={Boolean(editor.originalModel)} maxLength={256} value={editor.model.id} onChange={e=>updateModel("id",e.target.value)} placeholder="model-id"/></label>
-        <label>{t("上下文窗口")}<Input aria-label={t("上下文窗口")} type="number" required min={1} max={10000000} step={1} value={editor.model.contextWindow??128000} onChange={e=>updateModel("contextWindow",e.target.value)}/></label>
-        <label>{t("最大输出 Token")}<Input aria-label={t("最大输出 Token")} type="number" required min={1} max={10000000} step={1} value={editor.model.maxTokens??16384} onChange={e=>updateModel("maxTokens",e.target.value)}/></label>
-        <label className={classes("trust-checkbox")}><input type="checkbox" checked={Boolean(editor.model.reasoning)} onChange={e=>updateModel("reasoning",e.target.checked)}/>{t("支持思考")}</label>
-        <label className={classes("trust-checkbox")}><input type="checkbox" checked={editor.model.input?.includes("image")||false} onChange={e=>updateModel("input",e.target.checked?["text","image"]:["text"])}/>{t("支持图片输入")}</label>
+        <label>{t("上下文窗口")}<Input aria-label={t("上下文窗口")} type="number" required min={1} max={10000000} step={1} value={editor.model.contextWindow??match?.contextWindow??128000} onChange={e=>updateModel("contextWindow",e.target.value)}/></label>
+        <label>{t("最大输出 Token")}<Input aria-label={t("最大输出 Token")} type="number" required min={1} max={10000000} step={1} value={editor.model.maxTokens??Math.min(Number(editor.model.contextWindow||match?.contextWindow||128000),match?.maxTokens??16384)} onChange={e=>updateModel("maxTokens",e.target.value)}/></label>
+        <label className={classes("trust-checkbox")}><input type="checkbox" checked={editor.model.reasoning??match?.reasoning??false} onChange={e=>updateModel("reasoning",e.target.checked)}/>{t("支持思考")}</label>
+        <label className={classes("trust-checkbox")}><input type="checkbox" checked={(editor.model.input??match?.input)?.includes("image")||false} onChange={e=>updateModel("input",e.target.checked?["text","image"]:["text"])}/>{t("支持图片输入")}</label>
       </div>}
+      {match&&<p className={css["model-help"]}>{t("匹配 SDK 模型 {0}，手动设置优先。",match.provider+"/"+editor.model.id.trim())}</p>}
       {editor.providerOnly&&<p className={css["model-help"]}>{t("修改提供商 ID 将重命名整个提供商及其模型配置；Auth 凭据保留在原提供商下。")}</p>}
       <details className={css["model-advanced"]}><summary>{t("高级配置")}</summary><p className={css["model-help"]}>{t("保留 Pi 原生配置字段。请求头中的 [已保存] 保留原值，填写新值可替换。")}</p>
         {(editor.newProvider||editor.providerOnly)&&<label>{t("提供商高级配置（JSON）")}<Textarea aria-label={t("提供商高级配置")} className={css["resource-editor"]} value={editor.providerJSON} onChange={e=>setEditor({...editor,providerJSON:e.target.value})}/></label>}
@@ -1816,13 +1923,13 @@ function ModelSettings() {
         {choices(oauthModels,editor.picks,oauthProvider,picks=>setEditor({...editor,picks}))}
       </>}
       {(editor.newProvider||editor.providerOnly)&&<details className={css["model-proxy-settings"]}><summary>{t("供应商代理")}</summary><ProxySettings provider={access==="oauth"?oauthProvider:access==="api_key"?keyAuth.provider:editor.originalProvider||editor.provider.id}/></details>}
-      </fieldset>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setEditor(undefined)}>{t("取消")}</Button>{editor.originalModel&&<Button variant="destructive" disabled={pending} onClick={()=>{setRemoving({provider:editor.originalProvider,model:editor.originalModel});setEditor(undefined);}}>{t("删除模型")}</Button>}<Button type="submit" disabled={pending||(access==="api_key"&&(!keyAuth.provider||!keyAuth.key.trim()))||(access==="oauth"&&(!oauthProvider||!app.catalog?.providers.find(p=>p.id===oauthProvider)?.configured))}>{pending&&<LoaderCircle size={14} className={css.spin}/>} {editor.providerOnly?t("保存供应商"):editor.originalModel?t("保存修改"):access==="api_key"?t("保存 API Key"):t("保存并导入")}</Button></DialogFooter>
+      </fieldset>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setEditor(undefined)}>{t("取消")}</Button>{editor.originalModel&&<Button variant="destructive" disabled={pending} onClick={()=>{setRemoving({provider:editor.originalProvider,model:editor.originalModel});setEditor(undefined);}}>{t("删除模型")}</Button>}<Button type="submit" disabled={pending||(access==="api_key"&&!validKey)||(access==="oauth"&&(!oauthProvider||!app.catalog?.providers.find(p=>p.id===oauthProvider)?.configured))}>{pending&&<LoaderCircle size={14} className={css.spin}/>} {editor.providerOnly?t("保存供应商"):editor.originalModel?t("保存修改"):llama?t("连接并获取模型"):access==="api_key"?t("保存 API Key"):t("保存并导入")}</Button></DialogFooter>
     </form>}</DialogContent></Dialog>
     <Dialog open={Boolean(selecting)} onOpenChange={open=>{if(!open&&!pending)setSelecting(undefined);}}><DialogContent className={css["model-access-dialog"]}><DialogHeader><DialogTitle>{t("选择启用模型")}</DialogTitle><DialogDescription>{selecting?.provider} {t("· 默认模型需先更换后才能移除；已有会话保留原选择。")}</DialogDescription></DialogHeader>{selecting&&<><div className={css["model-row-actions"]}><Button variant="ghost" disabled={pending} onClick={refresh}>{t("刷新可用模型")}</Button><Button variant="ghost" disabled={pending} onClick={()=>setSelecting({...selecting,picks:candidates(selecting.provider).map(m=>m.id)})}>{t("全选")}</Button></div>{choices(candidates(selecting.provider),selecting.picks,selecting.provider,picks=>setSelecting({...selecting,picks}))}{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setSelecting(undefined)}>{t("取消")}</Button><Button disabled={pending} onClick={()=>void run(async()=>{await api("/models/selection",{provider:selecting.provider,models:selecting.picks});setSelecting(undefined);})}>{t("保存选择")}</Button></DialogFooter></>}</DialogContent></Dialog>
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除")} {removing?.model?t("模型"):t("供应商")}</DialogTitle><DialogDescription>{t("确认删除")} {removing?.provider}{removing?.model?` / ${removing.model}`:t(" 及其全部 API 模型配置")}{t("？已有会话记录保留。")}</DialogDescription></DialogHeader>{feedback}<DialogFooter className={css["model-dialog-actions"]}><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={pending} onClick={()=>void run(()=>mutate({operation:removing?.model?"delete_model":"delete_provider",provider:removing?.provider,model:removing?.model}))}>{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(settingsProvider)} onOpenChange={open=>{if(!open&&!pending){setSettingsProvider(undefined);setKeyAuth({provider:"",key:""});setError("");setNotice("");}}}><DialogContent className={css["model-proxy-dialog"]}><DialogHeader><DialogTitle>{t("供应商设置")}</DialogTitle><DialogDescription>{settingsProvider?.name} {t("下的所有模型共用")}{canEditKey?t("此密钥和连接设置"):t("此连接设置")}。</DialogDescription></DialogHeader>
-      {canEditKey&&<form onSubmit={event=>{event.preventDefault();const key=keyAuth.key.trim();if(!pending&&key&&key!==keyAuth.saved)void run(async()=>{await saveKey();setKeyAuth({provider:keyAuth.provider,key,saved:key});setNotice(t("API Key 已更新，将用于下一次请求。"));});}}>
-        <fieldset className={css["model-access-fields"]} disabled={pending}>{keyField}<Button type="submit" disabled={!keyAuth.key.trim()||keyAuth.key.trim()===keyAuth.saved}>{t("更新 API Key")}</Button></fieldset>{feedback}
+      {canEditKey&&<form onSubmit={event=>{event.preventDefault();const key=keyAuth.key.trim();if(!pending&&validKey)void run(async()=>{await saveKey();setKeyAuth({...keyAuth,key,saved:key});setNotice(llama?t("连接成功"):t("API Key 已更新，将用于下一次请求。"));});}}>
+        <fieldset className={css["model-access-fields"]} disabled={pending}>{keyField}<Button type="submit" disabled={!validKey||!llama&&keyAuth.key.trim()===keyAuth.saved}>{llama?t("连接并获取模型"):t("更新 API Key")}</Button></fieldset>{feedback}
       </form>}
       {settingsProvider&&(canEditKey?<details className={css["model-proxy-settings"]}><summary>{t("供应商代理")}</summary><ProxySettings provider={settingsProvider.id}/></details>:<ProxySettings provider={settingsProvider.id}/>)}
     </DialogContent></Dialog>

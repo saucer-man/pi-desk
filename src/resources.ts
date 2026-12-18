@@ -5,7 +5,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { Compile } from "typebox/compile";
 import { DefaultPackageManager, SettingsManager, getPackageDir, loadSkills, createCodemodeExtension, createToolSearchExtension, createMcpExtension, type InlineExtension } from "@earendil-works/pi-coding-agent";
-import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import { getBuiltinModel, getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { agentDir, inside, safeError } from "./storage.ts";
 import type { McpServerConfig } from "@earendil-works/pi-coding-agent";
@@ -200,9 +200,36 @@ function validateModel(model:Record<string,any>) {
   if (model.maxTokens > model.contextWindow) throw new Error("最大输出不能超过上下文窗口");
   validateEndpoint(model.baseUrl);
 }
-// Custom Claude providers often list IDs without the thinking capabilities.
-export function withRequiredAdaptiveThinking<T extends {id:string; api?:string; compat?:object; thinkingLevelMap?:object}>(model:T, providerApi?:string):T {
-  if ((model.api ?? providerApi) !== "anthropic-messages") return model;
+// Only match exact protocol + ID. Prefer the native provider over a gateway's version.
+const builtinCapabilities=new Map<string,ReturnType<typeof getBuiltinModels>[number]|null>();
+export function modelCapabilities(api:string,id:string) {
+  if(!builtinCapabilities.size){
+    const native:Record<string,string>={"openai-responses":"openai","openai-codex-responses":"openai-codex","anthropic-messages":"anthropic","google-generative-ai":"google","azure-openai-responses":"azure","google-vertex":"google-vertex"};
+    for(const provider of getBuiltinProviders())for(const m of getBuiltinModels(provider)){
+      const key=m.api+"/"+m.id;
+      if(!builtinCapabilities.has(key)||provider===native[m.api])builtinCapabilities.set(key,m);
+      else if(builtinCapabilities.get(key)?.provider!==native[m.api])builtinCapabilities.set(key,null);
+    }
+  }
+  const match=builtinCapabilities.get(api+"/"+id);
+  if(!match)return;
+  const {provider,contextWindow,maxTokens,reasoning,input,thinkingLevelMap}=match;
+  return {provider,contextWindow,maxTokens,reasoning,input,thinkingLevelMap};
+}
+export function modelDefaults(definition:Record<string,any>,api:string):Record<string,any>&{id:string} {
+  const match=modelCapabilities(definition.api??api,definition.id);
+  const contextWindow=definition.contextWindow??match?.contextWindow??128000;
+  return {id:definition.id,contextWindow,maxTokens:Math.min(contextWindow,match?.maxTokens??16384),reasoning:match?.reasoning??false,input:match?.input??["text"],
+    ...(match?.thinkingLevelMap&&definition.reasoning!==false?{thinkingLevelMap:match.thinkingLevelMap}:{}),...definition};
+}
+// Some models require thinking even when a gateway omits the metadata.
+export function withRequiredThinking<T extends {id:string; api?:string; compat?:object; thinkingLevelMap?:object}>(model:T, providerApi?:string):T {
+  const api = model.api ?? providerApi;
+  if (model.id === "gpt-6.3-astra" && !model.thinkingLevelMap && (api === "openai-responses" || api === "openai-codex-responses")) {
+    const builtin = getBuiltinModel(api === "openai-responses" ? "openai" : "openai-codex", model.id);
+    return {...model, reasoning:true, thinkingLevelMap:builtin.thinkingLevelMap};
+  }
+  if (api !== "anthropic-messages") return model;
   const builtin = getBuiltinModels("anthropic").find(candidate=>candidate.id===model.id);
   if (builtin?.thinkingLevelMap?.off !== null || builtin.compat?.forceAdaptiveThinking !== true) return model;
   return {...model, reasoning:true, compat:{...model.compat, forceAdaptiveThinking:true},
@@ -214,9 +241,9 @@ export function modelDraft(data:Record<string,any>,document=modelDocument()) {
   const provider=protect(fields,original,false,false);if(!Object.hasOwn(provider,"apiKey"))provider.apiKey=original?.apiKey;
   validateEndpoint(provider.baseUrl);
   const definition=configObject(data.model||{id:"connection-test"},"模型");
-  const model={name:definition.id,reasoning:false,input:["text"],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:128000,maxTokens:16384,...definition};validateModel(model);
+  const model={name:definition.id,cost:{input:0,output:0,cacheRead:0,cacheWrite:0},...modelDefaults(definition,provider.api)};validateModel(model);
   if(!modelSchema.Check({providers:{[id]:{...provider,models:[model]}}}))throw new Error("模型或提供商配置无效");
-  return {id,provider,model:withRequiredAdaptiveThinking(model,provider.api ?? (id==="anthropic"?"anthropic-messages":undefined))};
+  return {id,provider,model:withRequiredThinking(model,provider.api ?? (id==="anthropic"?"anthropic-messages":undefined))};
 }
 // Synchronous read/validate/rename keeps concurrent HTTP edits from losing each other's changes.
 // Restore both documents if the second rename fails; never overwrite a malformed source file.
@@ -235,7 +262,7 @@ export function mutateModelConfig(data: Record<string, any>, knownProviders: rea
     if(data.createProvider&&(Object.hasOwn(root.providers,id)||knownProviders.includes(id)))throw new Error("提供商 ID 已存在，请使用其他 ID");
     if(!knownProviders.includes(id)&&(!first.provider.baseUrl||!first.provider.api))throw new Error("自定义提供商必须填写 API 地址与协议");
     const models=[...(root.providers[id]?.models||[])],seen=new Set<string>();
-    for(const input of data.models){const {model}=modelDraft({provider:data.provider,model:input},root);if(seen.has(model.id))throw new Error("模型 ID 重复");seen.add(model.id);const index=models.findIndex(m=>m.id===model.id);if(index<0)models.push(model);else models[index]={...models[index],...model};}
+    for(const input of data.models){const {model}=modelDraft({provider:data.provider,model:input},root);if(seen.has(model.id))throw new Error("模型 ID 重复");seen.add(model.id);const index=models.findIndex(m=>m.id===model.id);if(index<0)models.push(model);else models[index]={...model,...models[index]};}
     root.providers[id]={...first.provider,models};
   } else if (data.operation === "save" || data.operation === "save_provider") {
     const providerOnly = data.operation === "save_provider";
@@ -254,7 +281,7 @@ export function mutateModelConfig(data: Record<string, any>, knownProviders: rea
     validateEndpoint(provider.baseUrl);
     if (!providerOnly) {
       const { compaction: _compaction, ...modelFields } = modelInput;
-      const model = withRequiredAdaptiveThinking({...protect(modelFields, models[index], false, false),id:modelId},provider.api ?? (id==="anthropic"?"anthropic-messages":undefined));
+      const model = withRequiredThinking(modelDefaults({...protect(modelFields,models[index],false,false),id:modelId},provider.api),provider.api ?? (id==="anthropic"?"anthropic-messages":undefined));
       if (model.cost === undefined && models[index]?.cost !== undefined) model.cost = models[index].cost;
       validateModel(model);
       if (!knownProviders.includes(id) || oldProvider && oldProvider !== id) {

@@ -118,6 +118,76 @@ test("SSE: only subscribed conversations send bodies; background status and noti
   });
 });
 
+test("delta SSE: restore snapshots and streamed blocks, reset on edits and reconnect",async t=>{
+  const {api,json}=await import("./api.ts");
+  const sources:any[]=[];
+  const saved=Object.fromEntries(["localStorage","EventSource"].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{getItem:()=>null,setItem(){},removeItem(){}}});
+  Object.defineProperty(globalThis,"EventSource",{configurable:true,value:class {constructor(publicURL:string){sources.push(this);this.url=publicURL;}url:string;close(){}}});
+  const {useApp,connect}=await import("../frontend/src/web/store.ts"),original=useApp.getState();
+  useApp.setState({state:undefined,activeId:"main",subagentId:"child",snapshot:undefined,subagentSnapshot:undefined,loadModels:async()=>{}});
+  const disconnect=connect(),source=sources[0];
+  t.after(()=>{
+    disconnect();
+    useApp.setState({...original,snapshot:original.snapshot,subagentSnapshot:original.subagentSnapshot});
+    for(const key of Object.keys(saved)){if(saved[key])Object.defineProperty(globalThis,key,saved[key]!);else Reflect.deleteProperty(globalThis,key);}
+  });
+  const req=new IncomingMessage(new Socket());req.method="GET";
+  const runtime={store:{state:{sessions:[]}},requests:new Map(),listeners:new Set()} as unknown as import("./runtime.ts").Runtime;
+  const open=async()=>{
+    const res=new ServerResponse(req),writes=t.mock.method(res,"write",()=>true);
+    t.after(()=>res.emit("close"));
+    await api(runtime,req,res,new URL(source.url,"http://localhost"));
+    const send=[...runtime.listeners].at(-1)!;
+    return (data:unknown,sessionId="main",type="snapshot")=>{
+      send({type,sessionId,data});
+      const wire=String(writes.mock.calls.at(-1)!.arguments[0]).slice(6);
+      assert.ok(!wire.includes('"cost"'));
+      source.onmessage({data:wire});
+      return JSON.parse(wire);
+    };
+  };
+  const send=await open();
+  const row={role:"user",content:"past",entryId:"one",timestamp:1,usage:{cost:{total:1}}};
+  const full={record:{id:"main"},transcript:{version:"v1",length:1},messages:[row],stats:{cost:1}};
+  let body="";
+  for(let i=0;i<2;i++)json({writeHead(){},end(s:string){body=s;}} as ServerResponse,full);
+  assert.deepEqual(JSON.parse(body).messages[0].usage,{});
+  assert.equal(send(full).offset,undefined);
+  const first=useApp.getState().snapshot!.messages;
+  assert.equal(send(full,"child").offset,undefined);
+  const update=(kind:"text"|"thinking",value:string,delta:string,id="main")=>{
+    const message={role:"assistant",timestamp:2,content:[{type:kind,[kind]:value}],usage:{cost:2}};
+    return send({type:"message_update",message,assistantMessageEvent:{type:kind+"_delta",contentIndex:0,delta,partial:message}},id,"event").data;
+  };
+  for(const kind of ["thinking","text"] as const){
+    assert.ok(update(kind,"a","a").message);
+    assert.ok(update(kind,"x","x","child").message);
+    assert.equal(update(kind,"ab","b").message,undefined);
+    assert.equal(update(kind,"xy","y","child").message,undefined);
+    assert.equal((useApp.getState().snapshot!.messages.at(-1)!.content[0] as any)[kind],"ab");
+    assert.equal((useApp.getState().subagentSnapshot!.messages.at(-1)!.content[0] as any)[kind],"xy");
+    assert.equal(update(kind,"abcd","c").assistantMessageEvent.delta,"cd","Pi may already include a later chunk");
+    assert.equal(update(kind,"abcd","d").assistantMessageEvent.delta,"");
+    assert.equal((useApp.getState().snapshot!.messages.at(-1)!.content[0] as any)[kind],"abcd");
+    assert.ok(update(kind,"replacement","t").message,"a rewritten block must be sent in full");
+  }
+  const tail={role:"assistant",timestamp:2,content:"partial"};
+  assert.deepEqual(send({...full,messages:[row,tail]}).data.messages,[tail]);
+  const done={...full,transcript:{version:"v1",length:2},messages:[row,{...tail,entryId:"two",content:"done"}]};
+  assert.equal(send(done).offset,1);
+  const next=useApp.getState().snapshot!.messages;
+  assert.equal(next[0],first[0]);assert.equal(next.length,2);assert.equal(next[1].content,"done");
+  assert.deepEqual(send(done).data.messages,[]);
+  assert.equal(useApp.getState().snapshot!.messages,next,"a stats-only snapshot keeps the entire transcript");
+  const edit={...full,transcript:{version:"v2",length:1},messages:[{...row,content:"edit"}]};
+  assert.equal(send(edit).offset,undefined);
+  assert.equal(useApp.getState().snapshot!.messages[0].content,"edit");
+  source.onerror();source.onopen();
+  assert.equal((await open())(edit).offset,undefined,"each connection starts with a full snapshot");
+  assert.equal(useApp.getState().error,"");
+});
+
 test("web subscriptions: switching sessions, opening children, reconnecting and cleanup",async()=>{
   const saved=Object.fromEntries(["localStorage","EventSource"].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
   const sources:any[]=[];
@@ -189,6 +259,33 @@ test("web native synchronization: late HTTP snapshots cannot replace newer pushe
   }finally{useApp.setState(original);if(saved)Object.defineProperty(globalThis,"localStorage",saved);else Reflect.deleteProperty(globalThis,"localStorage");}
 });
 
+test("web history: reuse the preview, keep recent turns and evict older long conversations",async t=>{
+  const saved=Object.getOwnPropertyDescriptor(globalThis,"localStorage");
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{getItem:()=>null,setItem(){}}});
+  const {useApp}=await import("../frontend/src/web/store.ts"),original=useApp.getState();
+  t.after(()=>{
+    useApp.setState({...original,snapshot:original.snapshot,history:original.history});
+    if(saved)Object.defineProperty(globalThis,"localStorage",saved);else Reflect.deleteProperty(globalThis,"localStorage");
+  });
+  const sessions=["one","two","three","four"].map(id=>({id,workspaceId:"project"}));
+  const messages=Array(2000).fill({role:"user",content:"saved"});
+  useApp.setState({state:{sessions,workspaces:[]} as any,loadModels:async()=>{},activeId:"",snapshot:undefined});
+  for(const record of sessions)useApp.setState({activeId:record.id,snapshot:{record,messages,transcript:{version:record.id,length:2000}} as any});
+  const previews:string[]=[];
+  t.mock.method(globalThis,"fetch",async(url:unknown,options:RequestInit)=>{
+    const id=useApp.getState().activeId,transcript={version:id,length:2000};
+    if(String(url).endsWith("?history=preview")){previews.push(id);return Response.json({messages,transcript});}
+    assert.equal(new Headers(options.headers).get("X-Pi-Desk-Transcript"),id+":2000");
+    return Response.json({record:{id},messages:[],offset:2000,transcript});
+  });
+  await useApp.getState().select("two");
+  assert.equal(useApp.getState().snapshot?.messages,messages);
+  await useApp.getState().select("one");
+  assert.deepEqual(previews,["one"]);
+  assert.equal(useApp.getState().snapshot?.messages.length,2000);
+  assert.equal(useApp.getState().error,"");
+});
+
 test("rapid web session switches cancel stale loads and isolate the current timeout",{timeout:5000},async t=>{
   const saved=Object.getOwnPropertyDescriptor(globalThis,"localStorage");Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{getItem:()=>null,setItem(){},removeItem(){}}});
   const {useApp}=await import("../frontend/src/web/store.ts"),original=useApp.getState();
@@ -199,12 +296,12 @@ test("rapid web session switches cancel stale loads and isolate the current time
   const timeout=()=>new DOMException("signal timed out","TimeoutError");
   t.mock.method(globalThis,"fetch",async(url:unknown,options:RequestInit)=>{
     const path=String(url);
-    if(path.endsWith("?history=1"))return response(history);
+    if(path.endsWith("?history=preview"))return response({messages:history});
     return new Promise<Response>((resolve,reject)=>requests.push({path,signal:options.signal!,resolve,reject}));
   });
   const waitForRequests=async(count:number)=>{while(requests.length<count)await new Promise(resolve=>setImmediate(resolve));};
   try{
-    useApp.setState({state:state as any,activeId:a.id,workspaceId:"project",loading:false});
+    useApp.setState({state:state as any,activeId:a.id,workspaceId:"project",snapshot:undefined,history:undefined,loading:false});
     const first=useApp.getState().select(a.id);await waitForRequests(2);
     const skipped=useApp.getState().select(b.id),current=useApp.getState().select(a.id);
     assert.ok(requests.every(request=>request.signal.aborted),"superseded snapshot and catalog are cancelled");
@@ -215,7 +312,9 @@ test("rapid web session switches cancel stale loads and isolate the current time
     requests[2].resolve(response({models:[]}));requests[3].reject(timeout());await current;
     assert.equal(useApp.getState().loading,false);assert.match(useApp.getState().error,/会话加载超时/);assert.deepEqual(useApp.getState().history,history);
     useApp.getState().receive({type:"state",data:state});assert.equal(useApp.getState().loading,false,"state broadcasts must not restart a failed selection");
-    const retry=useApp.getState().select(a.id);await waitForRequests(6);
+    t.mock.timers.enable({apis:["setTimeout"]});
+    const retry=useApp.getState().select(a.id);t.mock.timers.tick(1);await Promise.resolve();
+    assert.equal(requests.length,6,"cached history bypasses the delay for cold SDK loads");
     requests[4].resolve(response({models:[]}));requests[5].resolve(response({record:a,messages:history}));await retry;
     assert.equal(useApp.getState().error,"");assert.equal(useApp.getState().loading,false);assert.deepEqual(useApp.getState().snapshot?.messages,history);
   }finally{useApp.setState(original);if(saved)Object.defineProperty(globalThis,"localStorage",saved);else Reflect.deleteProperty(globalThis,"localStorage");}
@@ -232,7 +331,8 @@ test("web configuration: parallel catalog, cached capabilities and stale HTTP re
     useApp.setState({state:state as any,activeId:"cold",workspaceId:"project",snapshot:undefined,configuration:undefined,loading:false});
     const selection=useApp.getState().select("cold");while(!finish||useApp.getState().modelsLoading)await new Promise(resolve=>setImmediate(resolve));
     assert.equal(catalogCalls,1);assert.deepEqual(useApp.getState().catalog,catalog,"capabilities load while the SDK snapshot is blocked");assert.equal(useApp.getState().snapshot,undefined);
-    const config={model:"mock/new",thinking:"high",thinkingLevels:["off","high"]};useApp.getState().receive({type:"configuration",sessionId:"cold",data:config});finish(new Response(JSON.stringify(old)));await selection;
+    const config={model:"mock/new",thinking:"high",thinkingLevels:["off","high"],systemPrompt:"new prompt",stats:{contextUsage:{contextWindow:65536}}};useApp.getState().receive({type:"configuration",sessionId:"cold",data:config});finish(new Response(JSON.stringify(old)));await selection;
+    assert.equal(useApp.getState().snapshot?.systemPrompt,"new prompt");assert.equal(useApp.getState().snapshot?.stats.contextUsage?.contextWindow,65536);
     assert.equal(useApp.getState().configuration?.thinking,"high","cold configuration survives an older first snapshot");assert.deepEqual(useApp.getState().snapshot?.messages,old.messages);
     finish=undefined!;const refresh=useApp.getState().refresh();while(!finish)await new Promise(resolve=>setImmediate(resolve));useApp.getState().receive({type:"configuration",sessionId:"cold",data:config});finish(new Response(JSON.stringify(old)));await refresh;
     assert.equal(useApp.getState().snapshot?.model,"mock/new");assert.equal(useApp.getState().snapshot?.thinking,"high");assert.deepEqual(useApp.getState().snapshot?.messages,old.messages);
@@ -393,6 +493,12 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
   const fableRequests:any[]=[];
   const proxyHits:string[][]=[[],[]],proxyAuth:string[]=[],proxyPorts=new Map<number,number>();
   const mock = createServer(async (req, res) => { if(req.method==="GET"&&req.url==="/redirect"){res.writeHead(302,{Location:"/sidebar"}).end();return;}if(req.method==="GET"&&req.url==="/sidebar"){res.writeHead(200,{"Content-Type":"text/html"});res.end("<title>Sidebar fixture</title><h1>Embedded link fixture</h1><button id='pick-target' style='position:fixed;left:50%;top:50%;transform:translate(-50%,-50%)' onclick=\"document.title='Unexpected click'\">Pick me</button>");return;}if(req.method==="GET"&&req.url==="/fable/v1/models"){res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({data:[{id:"claude-fable-5-2"}]}));return;}if(req.method==="GET"&&req.url==="/v1/models"){const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url);res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({data:[{id:"discovered-one"},{id:"discovered-two",contextWindow:64000,maxTokens:1000}]}));return;} let body="";for await (const chunk of req)body+=chunk;
+    if(req.url==="/astra/responses") {
+      const effort=JSON.parse(body).reasoning?.effort;
+      if(effort!=="low"){res.writeHead(400).end("Expected low effort, got "+effort);return;}
+      res.writeHead(200,{"Content-Type":"text/event-stream"}).end('data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n');
+      return;
+    }
     if(req.url?.split("?")[0]==="/fable/v1/messages") {
       const payload = JSON.parse(body);
       fableRequests.push(payload);
@@ -759,6 +865,37 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   const renamedPreferences=(await request("/state")).data.preferences;assert.deepEqual(renamedPreferences.modelSelection["import-renamed"],["discovered-one"]);assert.equal(renamedPreferences.modelSelection["import-fixture"],undefined);assert.equal(renamedPreferences.proxy.providers["import-renamed"],null);assert.equal(renamedPreferences.proxy.providers["import-fixture"],undefined);
   const beforeInvalidProvider=await readFile(join(agent,"models.json"),"utf8");assert.equal((await request("/model-config",{operation:"save_provider",provider:{...importProvider,id:"import-renamed",baseUrl:"file:///invalid"}})).status,400);assert.equal(await readFile(join(agent,"models.json"),"utf8"),beforeInvalidProvider);
   assert.equal((await request("/model-config",{operation:"delete_provider",provider:"import-renamed"})).status,200);
+  await t.test("custom imports use exact SDK matches without overwriting explicit capabilities", async () => {
+    const provider={...draftProvider,id:"capability-fixture",api:"openai-responses"};
+    const match=(await request("/models/capabilities?api=openai-responses&id=gpt-5.4")).data;
+    assert.equal(match.provider,"openai");assert.ok(match.input.includes("image")&&match.reasoning);
+    assert.equal((await request("/models/capabilities?api=anthropic-messages&id=gpt-5.4")).data,null);
+    const models=[{id:"gpt-5.4"},{id:"gpt-5.2",reasoning:false,contextWindow:32000,maxTokens:4000,input:["text"]},{id:"pilot-gpt-5.4"}];
+    const imported=await request("/model-config",{operation:"import",createProvider:true,provider,models});
+    assert.equal(imported.status,200,imported.data.error);
+    const saved=imported.data.providers.find((p:any)=>p.id===provider.id).models;
+    for(const key of ["input","reasoning","thinkingLevelMap","contextWindow","maxTokens"])assert.deepEqual(saved[0][key],match[key]);
+    for(const key of ["input","reasoning","contextWindow","maxTokens"])assert.deepEqual(saved[1][key],models[1][key]);
+    assert.equal(saved[1].thinkingLevelMap,undefined);assert.deepEqual(saved[2].input,["text"]);assert.equal(saved[2].reasoning,false);
+    const again=await request("/model-config",{operation:"import",provider,models:models.map(({id})=>({id}))});
+    assert.equal(again.data.providers.find((p:any)=>p.id===provider.id).models[1].contextWindow,32000);
+    assert.equal((await request("/model-config",{operation:"delete_provider",provider:provider.id})).status,200);
+  });
+  await t.test("Astra imports without capability metadata use the SDK's supported thinking levels", async () => {
+    const provider={...draftProvider,id:"astra-fixture",api:"openai-responses",baseUrl:`http://127.0.0.1:${modelPort}/astra`};
+    const model={id:"gpt-6.3-astra",reasoning:false};
+    const probe=await request("/models/test",{provider:provider.id,model:model.id,draft:{provider,model}});
+    assert.equal(probe.status,200,JSON.stringify(probe.data));
+    const imported=await request("/model-config",{operation:"import",createProvider:true,provider,models:[model]});
+    assert.equal(imported.status,200,JSON.stringify(imported.data));
+    const astra=imported.data.catalog.models.find((m:any)=>m.provider===provider.id);
+    assert.deepEqual(astra.thinkingLevels,["low","medium","high","xhigh","max"]);
+    const options={workspaceId:w.id,mode:"minimal",model:`${provider.id}/${model.id}`};
+    assert.equal((await request("/sessions",{...options,thinking:"off"})).status,400);
+    const session=await request("/sessions",{...options,thinking:"xhigh"});
+    assert.equal((await request(`/sessions/${session.data.id}`)).data.thinking,"xhigh");
+    assert.equal((await request("/model-config",{operation:"delete_provider",provider:provider.id})).status,200);
+  });
   await t.test("Fable 5.2 import uses adaptive thinking for draft probes and sessions", async () => {
     const provider={id:"fable-fixture",api:"anthropic-messages",baseUrl:`http://127.0.0.1:${modelPort}/fable`,apiKey:"fable-fixture-key"};
     const loaded=await request("/models/discover",{provider});
@@ -1281,6 +1418,13 @@ test("native sessions: startup discovery, watched changes, shared names and dele
   assert.deepEqual(await search("not-present-in-any-conversation"),[]);
   // Rename a cold record: its native name must be written even before opening it in Desk.
   await request(`/sessions/${flat[0].id}`,{title:"Desk renamed native"},"PATCH");assert.match(await readFile(flatPath,"utf8"),/Desk renamed native/);
+  const path=`/sessions/${first[0].id}`;
+  const legacy=await request(path+"?history=1"),preview=await request(path+"?history=preview");
+  assert.deepEqual(preview.messages,legacy);
+  const load=async(version:string)=> (await authenticatedFetch(origin+"/api"+path,{headers:{"X-Pi-Desk-Transcript":version+":"+legacy.length}})).json();
+  const partial=await load(preview.transcript.version);
+  assert.equal(partial.offset,legacy.length);assert.deepEqual(partial.messages,[]);
+  assert.deepEqual((await load("stale")).messages,legacy);
   await request(`/sessions/${first[0].id}`,{mode:"minimal"},"PATCH");
   const fork = await request(`/sessions/${first[0].id}/fork`, {});
   assert.equal(dirname(fork.sessionPath), dirname(firstPath), "a fork stays beside its imported session");
@@ -1295,6 +1439,12 @@ test("native sessions: startup discovery, watched changes, shared names and dele
   await Promise.all([write(addedPath,added),write(join(root,"second.jsonl"),second),write(join(root,"--ssh-fixture--","new.jsonl"),ignored)]);
   await wait(()=>events.some(e=>e.type==="state"&&[added,second].every(entries=>e.data.sessions.some((r:any)=>r.id===entries[0].id))));
   assert.ok(!(await request("/state")).sessions.some((record:any)=>record.id===ignored[0].id));
+  const coldPath=`/sessions/${second[0].id}`,cold=await request(coldPath+"?history=preview");
+  second[1].message!.content[0].text="Updated between preview and SDK startup";
+  await write(join(root,"second.jsonl"),second);
+  const changed=await request(coldPath);
+  assert.notEqual(changed.transcript.version,cold.transcript.version);
+  assert.equal(changed.messages[0].content[0].text,second[1].message!.content[0].text);
   const timestamp=new Date().toISOString(),messageId=randomUUID();await appendFile(firstPath,[{type:"message",id:messageId,parentId:first[2].id,timestamp,message:{role:"user",content:[{type:"text",text:"external continuation"}],timestamp:Date.now()}},{type:"session_info",id:randomUUID(),parentId:messageId,timestamp,name:"native renamed while open"}].map(e=>JSON.stringify(e)).join("\n")+"\n");
   await wait(()=>events.some(e=>e.type==="snapshot"&&JSON.stringify(e.data.messages).includes("external continuation")));
   assert.equal((await request(`/sessions/${first[0].id}`)).record.title,"native renamed while open");

@@ -9,18 +9,38 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { delimiter, isAbsolute, dirname } from "node:path";
 import { statSync } from "node:fs";
-import { Runtime, defaultPreamble } from "./runtime.ts";
+import { Runtime, defaultPreamble, LLAMA_PROVIDER_ID, DEFAULT_LLAMA_SERVER_URL } from "./runtime.ts";
 import { openExternal } from "./browser.ts";
 import { versions, sdkVersion, latestRelease } from "./maintenance.ts";
 import { agentDir, deskDir, directory, inside, safeError, binaryPreview } from "./storage.ts";
 import { git, delegate } from "./subagents.ts";
-import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
-import { agentModes, maxRequestBytes, type ChatMessage, type Workspace } from "./types.ts";
+import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, modelCapabilities, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
+import { agentModes, maxRequestBytes, type ChatMessage, type ServerEvent, type SessionSnapshot, type Workspace } from "./types.ts";
 import { sshIdentity } from "./remote.ts";
 import { readStoredCredential, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
 
-export function json(res: ServerResponse, data: unknown, status = 200) { res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(measureSessionLoad("response.serialize", () => JSON.stringify(data, (key, value) => key === "cost" ? undefined : value))); }
+const encode = (data: unknown) => JSON.stringify(data, (key, value) => key === "cost" ? undefined : value);
+const encodedRows = new WeakMap<ChatMessage,string>();
+function snapshotJSON(snapshot: SessionSnapshot & {offset?:number}, offset = snapshot.offset ?? 0) {
+  const {messages,...fields} = snapshot;
+  const rows: string[] = [];
+  for (let i=offset; i<messages.length; i++) {
+    const message = messages[i];
+    let row = encodedRows.get(message);
+    if (row === undefined) {
+      row = encode(message);
+      // Do not retain a second copy of large attachments or mutable streaming output.
+      if (i < (snapshot.transcript?.length ?? 0) && row.length <= 65536) encodedRows.set(message,row);
+    }
+    rows.push(row);
+  }
+  return encode(fields).slice(0,-1) + ',"messages":[' + rows.join(",") + ']}';
+}
+export function json(res: ServerResponse, data: unknown, status = 200) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(measureSessionLoad("response.serialize", () => data && typeof data==="object" && "record" in data && "transcript" in data && "messages" in data && Array.isArray(data.messages) ? snapshotJSON(data as SessionSnapshot) : encode(data)));
+}
 async function body(req: IncomingMessage): Promise<Record<string, any>> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("请求必须使用 application/json");
   const chunks: Buffer[] = []; let size = 0;
@@ -132,9 +152,43 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       res.write(data);
     };
     const sessions=url.searchParams.has("sessionId")?new Set(url.searchParams.getAll("sessionId")):undefined;
-    const send=Object.assign((event:import("./types.ts").ServerEvent)=>{
+    const delta = sessions && url.searchParams.get("delta")==="1";
+    const histories = new Map<string,NonNullable<SessionSnapshot["transcript"]>>();
+    const partials = new Map<string,{timestamp:number; index:number; field:string; value:string}>();
+    const send=Object.assign((event:ServerEvent)=>{
       if(sessions&&event.sessionId&&["event","snapshot","widget","status"].includes(event.type)&&!sessions.has(event.sessionId))return;
-      write(`data: ${JSON.stringify(event,(key,value)=>key==="cost"?undefined:value)}\n\n`);
+      const id = event.sessionId;
+      if(id&&sessions&&!sessions.has(id)&&event.type==="configuration"){
+        const {model,thinking,thinkingLevels}=event.data as SessionSnapshot;
+        event={...event,data:{model,thinking,thinkingLevels}};
+      }
+      if (id && event.type==="snapshot" && (event.data as SessionSnapshot)?.transcript) {
+        const snapshot = event.data as SessionSnapshot, next = snapshot.transcript!, previous = histories.get(id);
+        const offset = previous?.version === next.version && previous.length <= next.length ? previous.length : 0;
+        const header = encode({type:event.type,sessionId:id,offset:offset || undefined});
+        write(`data: ${header.slice(0,-1)},"data":${snapshotJSON(snapshot,offset)}}\n\n`);
+        if (delta) histories.set(id,next);
+        return;
+      }
+      if (delta && id && event.type==="event") {
+        const data = event.data as import("@earendil-works/pi-coding-agent").AgentSessionEvent;
+        if (data.type==="message_update" && data.message.role==="assistant") {
+          const {message,assistantMessageEvent:part} = data;
+          const index = "contentIndex" in part ? part.contentIndex : -1;
+          const block = message.content[index], previous = partials.get(id);
+          const value = part.type==="text_delta" && block?.type==="text" ? block.text :
+            part.type==="thinking_delta" && block?.type==="thinking" ? block.thinking : undefined;
+          // Pi can merge several chunks into the live block before delivering a delta.
+          const suffix = value !== undefined && previous?.timestamp===message.timestamp && previous.index===index &&
+            previous.field===part.type && value.startsWith(previous.value) ? value.slice(previous.value.length) : undefined;
+          if (value !== undefined) partials.set(id,{timestamp:message.timestamp,index,field:part.type,value});
+          else partials.delete(id);
+          event = {...event,data:{type:data.type,message:suffix===undefined ? message : undefined,
+            assistantMessageEvent:{type:part.type,contentIndex:index,delta:suffix}}};
+        } else if (data.type==="message_end" || data.type==="agent_settled") partials.delete(id);
+        else if (data.type==="agent_end" || data.type==="turn_end") event={...event,data:{type:data.type}};
+      }
+      write(`data: ${encode(event)}\n\n`);
     },{sessions});
     const heartbeat=setInterval(()=>write(": heartbeat\n\n"),15000);
     res.on("close",cleanup);res.on("finish",cleanup);res.on("error",()=>{cleanup();res.destroy();});
@@ -218,7 +272,10 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       const previous=data.originalProvider||data.provider.id,ids=selection[previous].map(id=>data.operation==="save"&&id===data.originalModel?data.model.id:id);
       if(previous!==data.provider.id)delete selection[previous];selection[data.provider.id]=ids;runtime.changed();
     }
-    if(data.operation==="import")await runtime.selectModels(data.provider.id,data.models.map((m:any)=>m.id));
+    if(data.operation==="import"){
+      const catalog=await runtime.selectModels(data.provider.id,data.models.map((m:any)=>m.id));
+      json(res,{...modelConfig(),catalog});return;
+    }
     if(data.operation==="delete_provider"&&selection){delete selection[data.provider];runtime.changed();}
     if(data.operation==="delete_model"&&selection?.[data.provider]){selection[data.provider]=selection[data.provider].filter(id=>id!==data.model);runtime.changed();}
     const providerProxies=runtime.store.state.preferences.proxy?.providers;
@@ -227,9 +284,14 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const catalog = await runtime.models(); runtime.emit({ type: "models", data: catalog }); json(res, { ...modelConfig(), catalog }); return;
   }
   if (path === "/api/models" && method === "GET") { json(res, await runtime.models(url.searchParams.get("sessionId") || undefined, url.searchParams.get("refresh")==="1", url.searchParams.get("workspaceId") || undefined)); return; }
+  if (path === "/api/models/capabilities" && method === "GET") { json(res,modelCapabilities(text(url.searchParams.get("api"),150),text(url.searchParams.get("id"),256))??null);return; }
   if (path === "/api/models/api-key" && method === "GET") {
     const provider=text(url.searchParams.get("provider"),150),stored=readStoredCredential(provider,join(agentDir,"auth.json"));
     let key=stored?.type==="api_key"?stored.key:"";
+    if(provider===LLAMA_PROVIDER_ID&&(await runtime.modelRuntime()).getRegisteredNativeProvider(provider)){
+      const address=stored?.type==="api_key"&&stored.env?.LLAMA_BASE_URL;
+      json(res,{key:key??"",baseUrl:address||process.env.LLAMA_BASE_URL||DEFAULT_LLAMA_SERVER_URL});return;
+    }
     if(!stored){
       const models=await runtime.modelRuntime();
       if(models.getProviderAuthStatus(provider).source==="environment"&&(await models.checkAuth(provider))?.type==="api_key")key=(await models.getAuth(provider))?.auth.apiKey||"";
@@ -252,13 +314,26 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (data.operation === "logout") await models.logout(provider);
     else if (data.operation === "api_key") {
       const key = text(data.key, 20000).trim();
-      if (!key) throw new Error("API Key 不能为空");
-      let provided = false;
-      await models.login(provider, "api_key", { prompt: async prompt => {
-        if (prompt.type !== "secret" || provided) throw new Error("该供应商需要额外的认证信息");
-        provided = true;
-        return key;
-      }, notify() {} });
+      if (provider===LLAMA_PROVIDER_ID&&models.getRegisteredNativeProvider(provider)) {
+        const address=text(data.baseUrl,2048).trim(),url=URL.parse(address);
+        if(!url||!["http:","https:"].includes(url.protocol)||url.username||url.password||url.hash||url.search)throw new Error("请填写不含凭据、查询参数和片段的 HTTP 或 HTTPS 服务地址");
+        if(!key&&process.env.LLAMA_API_KEY&&url.origin!==URL.parse(process.env.LLAMA_BASE_URL||DEFAULT_LLAMA_SERVER_URL)?.origin)throw new Error("服务地址已变更，请显式填写 API Key，避免转发环境变量中的密钥");
+        await runtime.withProxy(provider,async()=>{
+          const signal=AbortSignal.timeout(15000);
+          await models.login(provider,"api_key",{signal,prompt:async prompt=>prompt.type==="text"?address:key,notify(){}});
+          const result=await models.refresh({providers:[provider],allowNetwork:true,force:true,signal});
+          if(result.aborted)throw new Error("模型刷新超时，请重试");
+          if(result.errors.has(provider))throw result.errors.get(provider);
+        });
+      } else {
+        if (!key) throw new Error("API Key 不能为空");
+        let provided = false;
+        await models.login(provider, "api_key", { prompt: async prompt => {
+          if (prompt.type !== "secret" || provided) throw new Error("该供应商需要额外的认证信息");
+          provided = true;
+          return key;
+        }, notify() {} });
+      }
     }
     else if (data.operation === "oauth") {
       const settings=SettingsManager.create(agentDir,agentDir),deviceId=settings.getOrCreateDeviceId();await settings.flush();
@@ -464,9 +539,16 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (action === "read" && method === "POST") { record.unread=false;runtime.changed(record);json(res,{ok:true});return; }
     if (action === "composer" && method === "GET") { json(res, { text: record.draft, files: record.draftFiles, version:record.draftVersion ?? 0, images: runtime.store.images(record.draftImages), pending: (record.pending || []).map(p => ({ ...p, images: runtime.store.images(p.images) })) }); return; }
     if (!action && method === "GET") {
-      const history = url.searchParams.get("history") === "1";
-      return traceSessionLoad(id, () => measureSessionLoad(history ? "request.history" : "request.snapshot", async () => {
-        json(res, history ? runtime.history(id) : await runtime.snapshot(id));
+      const history = url.searchParams.get("history");
+      const preview = history === "preview" || history === "1";
+      return traceSessionLoad(id, () => measureSessionLoad(preview ? "request.history" : "request.snapshot", async () => {
+        if (preview) {
+          const data = runtime.history(id);
+          return json(res, history === "1" ? data?.messages ?? null : data);
+        }
+        const snapshot = await runtime.snapshot(id), prefix = snapshot.transcript;
+        const offset = prefix && req.headers["x-pi-desk-transcript"] === prefix.version + ":" + prefix.length ? prefix.length : 0;
+        json(res, offset ? {...snapshot,offset} : snapshot);
       }));
     }
     if (!action && method === "PATCH") {
@@ -524,6 +606,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       const queuedItem = running && clientId ? record.pending?.find(item => item.id === clientId) : undefined;
       json(res, { accepted: true, queued: running, message, queuedItem }, 202); return;
     }
+    if (action === "mcp-reconnect" && method === "POST") { await runtime.reconnectMcp(id,text((await body(req)).name,256));json(res,{ok:true});return; }
     if (action === "stop" && method === "POST") { await runtime.stop(id); json(res, { ok: true }); return; }
     if (action === "traces" && method === "GET") { json(res, runtime.traces(id)); return; }
     if (action === "reload" && method === "POST") { json(res, await runtime.reload(id)); return; }
