@@ -2,8 +2,8 @@ name: verify
 
 on:
   push:
-    branches: [main, "release/v*"]
-    tags: ["v*"]
+    branches: [main]
+    tags: ["**"]
   pull_request:
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ env:
 
 jobs:
   node-web:
-    if: "!startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/heads/release/v')"
+    if: github.event.deleted != true
     strategy:
       fail-fast: false
       matrix:
@@ -147,63 +147,48 @@ jobs:
           done
           exit 1
 
+  # 同步根目录和 frontend 的版本、锁文件、CHANGELOG.md 和主页启动命令。
+  # 例如 git tag 2.5.7 && git push origin 2.5.7。标签构建通过后自动发布。
+  # 发布失败时只重跑失败的作业，沿用本次验证过的包和校验值。
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/v')
+    needs: node-web
+    if: github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: read
     outputs:
-      tag: ${{ steps.source.outputs.tag }}
+      stable: ${{ steps.source.outputs.stable }}
       previous: ${{ steps.source.outputs.previous }}
     steps:
       - uses: actions/checkout@v4
-      - name: Find the successful main build for the exact tagged commit
-        id: source
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${GITHUB_REF_NAME#release/}"
-          git fetch origin "refs/tags/$tag"
-          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
-          test "$sha" = "$(git rev-parse 'HEAD^{commit}')"
-          run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/verify.yml/runs" -f event=push -f head_sha="$sha" --jq 'first(.workflow_runs[] | select(.head_branch == "main" and .conclusion == "success") | .id) // empty')
-          if [[ -z "$run" ]]; then echo "::error::A successful main build for $tag ($sha) is required"; exit 1; fi
-          echo "Using verified artifacts from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" | jq -r --arg tag "$tag" 'first(.[] | select(.draft == false and .prerelease == false and .tag_name != $tag and any(.assets[]; .name == "latest-linux.yml")) | .tag_name) // empty')
-          echo "previous=$previous" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
       - uses: actions/download-artifact@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.source.outputs.run }}
           name: pi-desk-package
           path: package
       - uses: actions/download-artifact@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.source.outputs.run }}
           pattern: pi-desk-desktop-*
           merge-multiple: true
           path: desktop
-      - name: Check release tag matches package version
-        id: version
-        env:
-          TAG: ${{ steps.source.outputs.tag }}
-        run: |
-          version=$(tar -xOf package/*.tgz package/package.json | node --input-type=module -e 'let text="";for await(const chunk of process.stdin)text+=chunk;console.log(JSON.parse(text).version)')
-          test "$TAG" = "v$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Publish the verified packages
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.source.outputs.tag }}
-          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ github.ref_name }}
         run: |
+          git fetch origin "refs/tags/$TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
+          version=$(tar -xOf package/*.tgz package/package.json | node --input-type=module -e 'let text="";for await(const chunk of process.stdin)text+=chunk;console.log(JSON.parse(text).version)')
+          flags=(--prerelease --latest=false)
+          if [[ "$TAG" == "$version" && "$version" != *-* ]]; then
+            flags=(--latest)
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" | jq -r --arg tag "$TAG" 'first(.[] | select(.draft == false and .prerelease == false and .tag_name != $tag and any(.assets[]; .name == "latest-linux.yml")) | .tag_name) // empty')
+            echo "previous=$previous" >> "$GITHUB_OUTPUT"
+          fi
           mv package/*.tgz desktop/pi-desk.tgz
           cd desktop
           assets=(pi-desk.tgz Pi-Desk-windows-x64-portable.zip Pi-Desk-macos-arm64.dmg Pi-Desk-linux-x86_64.AppImage portable-zip.yml latest-arm64-mac.yml latest-linux.yml)
@@ -216,8 +201,6 @@ jobs:
             cmp SHA256SUMS ../published-SHA256SUMS
             exit 0
           fi
-          flags=(--latest)
-          if [[ "$PACKAGE_VERSION" == *-* ]]; then flags=(--prerelease --latest=false); fi
           notes="$RUNNER_TEMP/release-notes.md"
           awk -v heading="## $TAG" '/^## / { if (found) exit; found = ($0 == heading); next } found' ../CHANGELOG.md > "$notes"
           printf '\n### 安装\n\nWindows x64 解压 ZIP 后运行 `Pi Desk.exe`。Apple 芯片 Mac 使用 ARM64 DMG，Linux x64 使用 AppImage。\n\nWeb 版（Node.js 26.x）\n\n```sh\nnpx https://github.com/%s/releases/download/%s/pi-desk.tgz web\n```\n' "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
@@ -230,7 +213,7 @@ jobs:
 
   published-update:
     needs: release
-    if: "!contains(needs.release.outputs.tag, '-')"
+    if: needs.release.outputs.stable == 'true'
     strategy:
       fail-fast: false
       matrix:

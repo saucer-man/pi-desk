@@ -1672,7 +1672,7 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
         if (updateAction==="install") return;
         setDiskImage(!!result.diskImage);
         const tag=result.version ? `v${result.version}` : "";
-        setRelease(tag ? {tag,url:`https://github.com/saucer-man/pi-desk/releases/tag/${tag}`} : undefined);
+        setRelease(tag ? {tag,url:`https://github.com/saucer-man/pi-desk/releases/tag/${result.version}`} : undefined);
         setUpdateAction(result.downloaded ? "install" : tag ? "download" : "check");
         setUpdateStatus(result.downloaded ? "" : tag ? t("发现新版本 {0}", tag) : t("当前版本已是最新。"));
         if(result.downloaded)setConfirmInstall(true);

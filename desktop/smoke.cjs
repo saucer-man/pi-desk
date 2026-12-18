@@ -27,7 +27,7 @@ async function downloadFromHomepage(output, name) {
     await mkdir(output, { recursive: true });
     const path = join(output, name);
     await download.saveAs(path);
-    const sums = await page.request.get(`${releases}/download/v${version}/SHA256SUMS`);
+    const sums = await page.request.get(`${releases}/download/${version}/SHA256SUMS`);
     assert.ok(sums.ok());
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(path)) hash.update(chunk);
@@ -226,7 +226,7 @@ async function smoke() {
     origin = new URL(page.url()).origin;
     await page.getByRole("button", { name: "关于软件", exact: true }).click();
     await page.getByText("桌面版", { exact: true }).waitFor();
-    const initialVersion = previous ? previous.slice(1) : version;
+    const initialVersion = previous ? previous.replace(/^v/, "") : version;
     assert.equal(await page.getByLabel("软件版本", { exact: true }).textContent(), "v" + initialVersion);
     assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), initialVersion);
     assert.equal((await fetch(origin + "/api/version")).status, 401);
@@ -246,6 +246,7 @@ async function smoke() {
     });
     await page.getByRole("button", { name: "检查更新", exact: true }).click();
     await page.getByText("发现新版本 v" + version, { exact: true }).waitFor();
+    if (!previous) assert.equal(await page.getByRole("link", {name:"查看发布与升级说明"}).getAttribute("href"), `https://github.com/saucer-man/pi-desk/releases/tag/${version}`);
     await page.getByRole("button", { name: "下载更新", exact: true }).click();
     const action = { name: mac ? "打开安装包" : "重启并安装", exact: true };
     const install = page.getByRole("dialog", { name:"设置", exact:true }).getByRole("button", action);
@@ -317,7 +318,7 @@ async function smoke() {
         assert.notEqual((await stat(env.APPIMAGE)).ino, oldImage.ino);
         assert.equal((await stat(env.APPIMAGE)).size, bytes);
       }
-      console.log("Verified installer handoff and Host shutdown.", previous ? `${previous} -> v${version}` : "");
+      console.log("Verified installer handoff and Host shutdown.", previous ? `${previous} -> ${version}` : "");
     }
   } finally {
     feed.closeAllConnections();
