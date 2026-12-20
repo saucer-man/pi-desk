@@ -1351,7 +1351,18 @@ test("Windows open-with: installed apps, visible launch, PowerShell cwd and star
 });
 
 test("message file links: native paths, Markdown bases, safe protocols and code blocks",async()=>{
-  const {resolveLink,renderMarkdown,markdownText,stableMarkdownPrefix}=await import("../frontend/src/web/lib/links.ts"),base="D:/project 中文";
+  const {resolveLink,renderMarkdown,markdownText,tableMarkdown,stableMarkdownPrefix}=await import("../frontend/src/web/lib/links.ts"),base="D:/project 中文";
+  const table="| Name | Count | Code |\n| --- | --- | :--- |\n| **a** | 12 | 20 |\n| b | 2 | 21 |";
+  assert.equal(tableMarkdown(table+"\r\n\r\n"+table.replace("**a**","[x](README.md)")+"\r\n\r\nNext",1),table.replace("**a**","[x](README.md)"));
+  const htmlTable=renderMarkdown(table,base);
+  assert.match(htmlTable,/<th style="text-align:right">Count/);
+  assert.match(htmlTable,/<td style="text-align:left">20/);
+  assert.doesNotMatch(renderMarkdown(table.replace("12","value"),base),/text-align:right/);
+  assert.doesNotMatch(renderMarkdown("```js\n<img src=x onerror=alert(1)>\n```",base),/<img/);
+  assert.equal(renderMarkdown("`#fff` `#014F99` `#11223388`",base).match(/data-color-swatch/g)?.length,3);
+  assert.doesNotMatch(renderMarkdown("`#fff;url(x)` `#12345` [`#fff`](README.md)\n\n```css\n#014F99\n```",base),/data-color-swatch/);
+  assert.match(renderMarkdown("![示例](./preview.png)",base),/data-md-image>示例/);
+  assert.doesNotMatch(renderMarkdown("[示例](./preview.png) ![外部](https://example.com/test.png) ![其他](./note.txt)",base),/data-md-image|<img/);
   assert.equal(markdownText("---\n## 检查完成\n\n已读取 **文件**，查看 [结果](README.md)。\n\n| 检查项 | 状态 |\n| --- | --- |\n| 文件 | 完成 |"),"检查完成 已读取 文件，查看 结果。 检查项 状态 文件 完成");
   assert.equal(markdownText("```bash\ngit status --short\n```\n\n第一行\n第二行 ![图片](image.png)"),"git status --short 第一行 第二行 图片");
   assert.deepEqual(resolveLink("file:///C:/A%20B/report.md#L12",base),{kind:"file",path:"C:/A B/report.md"});

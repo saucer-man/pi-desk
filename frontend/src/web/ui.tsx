@@ -46,7 +46,7 @@ export function DialogDescription(props:HTMLAttributes<HTMLParagraphElement>){co
 export function DialogFooter(props:HTMLAttributes<HTMLDivElement>){return <div {...props} className={clsx(css.footer,props.className)}/>;}
 
 const MenuContext=createContext({close:(_restore=true)=>{},path:"",anchor:null as HTMLElement|null});
-export function Menu({label,trigger,children,className,panelClassName,role="menu",buttonProps,contextMenu=false,contextTarget}:{label:string;trigger?:ReactNode;children:ReactNode;className?:string;panelClassName?:string;role?:"menu"|"listbox"|"dialog";buttonProps?:ButtonHTMLAttributes<HTMLButtonElement>;contextMenu?:boolean|((event:MouseEvent)=>boolean);contextTarget?:{current:HTMLElement|null}}) {
+export function Menu({label,trigger,children,className,panelClassName,role="menu",align="start",buttonProps,contextMenu=false,contextTarget}:{label:string;trigger?:ReactNode;children:ReactNode;className?:string;panelClassName?:string;role?:"menu"|"listbox"|"dialog";align?:"start"|"end";buttonProps?:ButtonHTMLAttributes<HTMLButtonElement>;contextMenu?:boolean|((event:MouseEvent)=>boolean);contextTarget?:{current:HTMLElement|null}}) {
   const parent=useContext(MenuContext);const nested=Boolean(parent.path);
   const [open,setOpen]=useState(false);const [point,setPoint]=useState<{left:number;top:number;label:string}>();const triggerRef=useRef<HTMLButtonElement>(null);const menu=useRef<HTMLDivElement>(null);const id=useId();const typed=useRef({text:"",at:0});const select=role==="listbox";
   const [contextPoint,setContextPoint]=useState<{left:number;top:number}>();
@@ -64,13 +64,22 @@ export function Menu({label,trigger,children,className,panelClassName,role="menu
     if(!open)return;const anchor=triggerRef.current!,popup=menu.current!,positionAnchor=nested?parent.anchor!:anchor,rect=positionAnchor.getBoundingClientRect();
     if(select){popup.style.minWidth=Math.min(rect.width,innerWidth-16)+"px";popup.style.maxHeight=Math.min(320,Math.max(80,rect.top-14,innerHeight-rect.bottom-14))+"px";}
     if(nested)popup.style.minWidth=Math.min(anchor.closest('[data-menu-path]')!.getBoundingClientRect().width,innerWidth-16)+"px";
-    const box=popup.getBoundingClientRect(),left=Math.max(8,Math.min(contextPoint?.left??rect.left,innerWidth-box.width-8)),top=contextPoint?Math.max(8,Math.min(contextPoint.top,innerHeight-box.height-8)):rect.bottom+box.height+8<innerHeight?rect.bottom+6:Math.max(8,rect.top-box.height-6);
-    popup.style.setProperty("--menu-offset",top<rect.top?"4px":"-4px");
-    setPoint({left,top,label:select?buttonProps?.["aria-label"]||[...anchor.labels||[]].map(l=>l.textContent).join(" ")||label:label});
-    const observer=new ResizeObserver(()=>{const box=popup.getBoundingClientRect();setPoint(point=>{if(!point)return point;const left=Math.max(8,Math.min(point.left,innerWidth-box.width-8)),top=Math.max(8,Math.min(point.top,innerHeight-box.height-8));return left===point.left&&top===point.top?point:{...point,left,top};});});observer.observe(popup);
+    const box=popup.getBoundingClientRect(),above=!contextPoint&&rect.bottom+box.height+8>=innerHeight;
+    const position=({width,height}:DOMRect)=>{
+      const x=contextPoint?.left??(align==="end"?rect.right-width:rect.left);
+      const y=contextPoint?.top??(above?rect.top-height-6:rect.bottom+6);
+      return {left:Math.max(8,Math.min(x,innerWidth-width-8)),top:Math.max(8,Math.min(y,innerHeight-height-8))};
+    };
+    const initial=position(box);
+    popup.style.setProperty("--menu-offset",initial.top<rect.top?"4px":"-4px");
+    setPoint({...initial,label:select?buttonProps?.["aria-label"]||[...anchor.labels||[]].map(l=>l.textContent).join(" ")||label:label});
+    const observer=new ResizeObserver(()=>{
+      const next=position(popup.getBoundingClientRect());
+      setPoint(point=>!point||point.left===next.left&&point.top===next.top?point:{...point,...next});
+    });observer.observe(popup);
     const close=(e:PointerEvent)=>{const path=(e.target as Element).closest?.('[data-menu-path]')?.getAttribute('data-menu-path')?.split(' ');if(!popup.contains(e.target as Node)&&!anchor.contains(e.target as Node)&&!path?.includes(id))setOpen(false);};const resize=()=>setOpen(false);const scroll=(e:Event)=>{if(popup.contains(e.target as Node))return;const current=positionAnchor.getBoundingClientRect();if(Math.abs(current.top-rect.top)>1||Math.abs(current.left-rect.left)>1)setOpen(false);};
     document.addEventListener("pointerdown",close);document.addEventListener("scroll",scroll,true);window.addEventListener("resize",resize);return()=>{observer.disconnect();document.removeEventListener("pointerdown",close);document.removeEventListener("scroll",scroll,true);window.removeEventListener("resize",resize);};
-  },[open,contextPoint]);
+  },[open,contextPoint,align]);
   useLayoutEffect(()=>{if(open&&point&&!menu.current?.contains(document.activeElement)){const preferred=select||nested?menu.current?.querySelector<HTMLButtonElement>(select?'[aria-selected="true"]:not(:disabled)':'[aria-checked="true"]:not(:disabled)'):undefined;const target=preferred||items()[0];target?.focus({preventScroll:true});target?.scrollIntoView({block:"nearest"});}},[open,point]);
   return <><button {...buttonProps} ref={triggerRef} type="button" role={select?"combobox":nested?"menuitem":undefined} aria-label={select?buttonProps?.["aria-label"]:label} title={buttonProps?.title||(select?undefined:label)} aria-haspopup={role} aria-controls={open?id:undefined} aria-expanded={open} className={clsx(css.menuTrigger,nested&&css.submenuTrigger,className)} onKeyDown={e=>{buttonProps?.onKeyDown?.(e);if(!e.defaultPrevented&&((!nested||select)&&["ArrowDown","ArrowUp"].includes(e.key)||nested&&e.key==="ArrowRight")){e.preventDefault();if(open)return;contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}} onClick={()=>{if(open){if(!nested)closeAll();return;}contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}>{trigger||<><span>{label}</span><ChevronDown size={12}/></>}</button>{present&&createPortal(<MenuContext.Provider value={{close:closeAll,path:(parent.path+" "+id).trim(),anchor:parent.anchor||contextAnchor.current||triggerRef.current}}><div ref={menu} id={id} role={open?role:undefined} data-closing={!open||undefined} aria-hidden={!open||undefined} tabIndex={-1} data-menu-path={(parent.path+" "+id).trim()} aria-label={point?.label||label} className={clsx(css.menu,select&&css.selectMenu,nested&&css.submenu,panelClassName)} style={{left:point?.left,top:point?.top,visibility:point?"visible":"hidden"}} onKeyDown={e=>{
     if(e.defaultPrevented)return;if(nested)e.stopPropagation();

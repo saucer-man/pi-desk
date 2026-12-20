@@ -84,7 +84,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
       if(!retry){
         streamText("Streaming paragraph.\n\n".repeat(60));await forkUpdate.promise;
         streamText("Reading position fixture.\n\n");await forkReturn.promise;
-        streamText("More output.\n\n".repeat(12));
+        streamText("More output.\n\n".repeat(12)+"| Stream | Count |\n| --- | --- |\n| first | 1 |\n\n```ts\nconst streamingCode = true;\n```\n\n");
       }
       res.write(`data: ${JSON.stringify({id:"fixture",object:"chat.completion.chunk",created:1,model:"mock",choices:[{index:0,delta:{role:"assistant",content:retry?"retry-streaming-fixture":"fork-streaming-fixture"},finish_reason:null}]})}\n\n`);
       await (retry?retryGate:forkGate);
@@ -506,6 +506,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const positions=await viewport.evaluateHandle(el=>{const samples:number[]=[];el.addEventListener("scroll",()=>samples.push(el.scrollTop),{signal:AbortSignal.timeout(1500)});return samples;});
   await jump.click();forkReturn.resolve();
   const streamingReply=page.locator("article").filter({hasText:"fork-streaming-fixture"});await streamingReply.waitFor();
+  assert.equal(await streamingReply.locator("table").evaluate(el=>getComputedStyle(el).tableLayout),"fixed");
+  assert.equal(await streamingReply.locator("pre code").textContent(),"const streamingCode = true;\n");
   await page.waitForFunction(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=1,viewport);
   assert.ok(await positions.evaluate(values=>new Set(values).size>2),"return to latest goes through intermediate scroll positions");
   await page.emulateMedia({reducedMotion:"reduce"});await viewport.asElement()!.hover();await page.mouse.wheel(0,-800);await jump.click();
@@ -844,23 +846,39 @@ test("composer: project file search, references, file paste, reasoning sync and 
     const tab=await context.newPage(),history=SessionManager.create(project,join(agent,"sessions"));
     try{
       const file="src/app.tsx",reply={...baseReply,errorMessage:undefined};
+      await tab.addInitScript(()=>{Object.assign(window,{piDeskChooseDirectory:()=>{}});});
       history.appendMessage({role:"user",content:"Change a file",timestamp:++retryTime});
       history.appendMessage({...reply,stopReason:"toolUse",timestamp:++retryTime,content:[
         {type:"toolCall",name:"write",id:"write",arguments:{path:join(project,file),content:"written version\n".repeat(100)}},
         {type:"toolCall",name:"edit",id:"edit",arguments:{path:file}},
         {type:"toolCall",name:"write",id:"write-doc",arguments:{path:"docs/app.tsx",content:"first\r\nsecond\r\n"}},
+        {type:"toolCall",name:"write",id:"third",arguments:{path:"third.txt",content:"three"}},
+        {type:"toolCall",name:"write",id:"fourth",arguments:{path:"folded-file.txt",content:"four"}},
         {type:"toolCall",name:"edit",id:"failed",arguments:{path:"failed.tsx"}}
       ]});
-      for(const id of ["write","edit","write-doc","failed"])history.appendMessage({role:"toolResult",toolCallId:id,toolName:id.startsWith("write")?"write":"edit",isError:id==="failed",details:id==="edit"?{diff:"-1 before\n+1 after"}:undefined,content:[],timestamp:++retryTime});
+      for(const id of ["write","edit","write-doc","third","fourth","failed"])history.appendMessage({role:"toolResult",toolCallId:id,toolName:id==="edit"||id==="failed"?"edit":"write",isError:id==="failed",details:id==="edit"?{diff:"-1 before\n+1 after"}:undefined,content:[],timestamp:++retryTime});
       history.appendMessage({...reply,stopReason:"stop",content:[{type:"text",text:"Updated."}],timestamp:++retryTime});
       await request("/discover",{});
       await tab.goto(url+"/?sessionId="+history.getSessionId());
-      const card=tab.getByRole("region",{name:"本轮修改文件"}),row=card.getByRole("button").first(),pane=tab.getByRole("complementary",{name:"右侧文件与浏览器面板"});
+      const card=tab.getByRole("region",{name:"本轮修改文件"}),row=card.getByRole("button",{name:/预览文件：.*src\/app\.tsx/}),pane=tab.getByRole("complementary",{name:"右侧文件与浏览器面板"});
+      await card.getByText("已编辑 4 个文件").waitFor();
+      assert.deepEqual(await card.locator("header ins,header del").allTextContents(),["+105","−1"]);
+      assert.equal(await card.getByRole("button",{name:/预览文件/}).count(),3);
+      await tab.keyboard.press("Control+f");
+      await tab.getByRole("textbox",{name:"搜索正文"}).fill("folded-file.txt");
+      await card.getByRole("button",{name:/folded-file/}).waitFor();
+      await tab.keyboard.press("Escape");
+      await card.locator("summary").click();
+      await card.getByRole("button",{name:"查看变更"}).click();
+      const review=tab.getByRole("dialog",{name:"已编辑 4 个文件"});
+      await review.getByRole("button",{name:"folded-file.txt"}).waitFor();
+      await tab.keyboard.press("Escape");
+      await review.waitFor({state:"hidden"});
       await row.click();
-      assert.deepEqual(await card.locator("ins,del").allTextContents(),["+101","−1","+2","−0"]);
+      assert.deepEqual(await card.locator("button ins,button del").allTextContents(),["+101","−1","+2","−0","+1","−0","+1","−0"]);
       const diff=pane.getByLabel("差异内容");await diff.waitFor();
       assert.match(await diff.innerText(),/written version[\s\S]+after/);
-      assert.equal(await card.locator("details,pre").count(),0);
+      assert.equal(await card.locator("pre").count(),0);
       assert.deepEqual(await card.evaluate(el=>[getComputedStyle(el).borderLeftWidth,getComputedStyle(el).borderRightWidth]),["1px","1px"]);
       const full=pane.getByRole("button",{name:"完整文件"}),content=pane.getByText("fixture content",{exact:true});
       await full.click();await content.waitFor();
@@ -1069,6 +1087,68 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await providerDialog.getByRole("button",{name:"关闭",exact:true}).click();await page.locator("summary").filter({hasText:/^代理设置$/}).click();await page.getByRole("textbox",{name:"全局代理",exact:true}).waitFor();assert.equal(await page.getByLabel("模型代理",{exact:true}).count(),0);
   await page.mouse.click(2,2);await page.keyboard.press("Escape");
   assert.ok(await page.getByRole("heading",{name:"模型管理",exact:true}).isVisible());
+  await t.test("chat Markdown preserves code and table text through highlighting, wrapping, copying and find",async()=>{
+    const tab=await context.newPage(),history=SessionManager.create(project,join(agent,"sessions"));
+    try{
+      await tab.addInitScript(()=>{
+        Object.assign(window,{piDeskChooseDirectory:()=>{}});
+        Object.defineProperty(navigator,"clipboard",{value:{writeText:async(text:string)=>{document.body.dataset.copied=text;}}});
+      });
+      const table='| 项目 | 耗时 | 首帧 | 搜索 | 结果 |\n| --- | --- | --- | --- | --- |\n| **A, "B"** | 12 ms | 1 | 250 | 通过 |';
+      const source='const fullText = "long string '+ "x".repeat(200)+'";\n'+"// line\n".repeat(100);
+      for(let i=1;i<250;i++){
+        history.appendMessage({role:"user",content:"History "+i,timestamp:++retryTime});
+        history.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,timestamp:++retryTime,content:[{type:"text",text:"```ts\nconst fullText = "+i+";\n```"}]});
+      }
+      history.appendMessage({role:"user",content:"Markdown checks",timestamp:++retryTime});
+      await tab.screenshot({path:join(project,"md-preview.png"),clip:{x:0,y:0,width:24,height:24}});
+      const sample="![预览示例](md-preview.png) ![丢失图片](missing.png) [普通链接](md-preview.png) `#014F99`";
+      history.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,timestamp:++retryTime,content:[{type:"text",text:sample+"\n\n"+table+"\n\n```ts\n"+source+"```"}]});
+      await request("/discover",{});
+      await tab.goto(url+"/?sessionId="+history.getSessionId());
+      const view=tab.locator("[data-transcript]"),block=view.locator("figure[data-code-block]").last(),code=block.locator("code");
+      await tab.waitForFunction(()=>CSS.highlights.get("hljs-keyword")?.size);
+      await view.locator("a[data-file-path] img").waitFor();
+      assert.equal(await view.locator("a[data-file-path] img").count(),1);
+      assert.equal(await view.locator("[data-color-swatch]").evaluate(el=>getComputedStyle(el).backgroundColor),"rgb(1, 79, 153)");
+      await view.getByText("丢失图片",{exact:true}).waitFor();
+      await view.getByRole("button",{name:"普通链接"}).waitFor();
+      assert.equal(await code.textContent(),source);
+      await view.evaluate(el=>el.scrollTop=el.scrollHeight-el.clientHeight-300);
+      assert.ok(await block.evaluate(el=>Math.abs(el.querySelector("figcaption")!.getBoundingClientRect().top-el.closest("[data-transcript]")!.getBoundingClientRect().top)<2));
+      const wrap=block.getByRole("button",{name:"长行自动换行"});
+      await wrap.click();assert.equal(await code.evaluate(el=>getComputedStyle(el).whiteSpace),"pre");
+      await wrap.click();assert.equal(await code.evaluate(el=>getComputedStyle(el).whiteSpace),"pre-wrap");
+      await tab.keyboard.press("Control+f");
+      await tab.getByRole("textbox",{name:"搜索正文"}).fill("const fullText");
+      const status=tab.getByRole("search").getByRole("status");
+      assert.equal(await status.innerText(),"250 / 250");
+      await tab.keyboard.press("Enter");
+      assert.equal(await status.innerText(),"1 / 250");
+      await view.getByText("const fullText = 1;",{exact:true}).waitFor();
+      assert.equal(await tab.evaluate(()=>String(CSS.highlights.get("find-current")?.values().next().value)),"const fullText");
+      await tab.keyboard.press("Escape");
+      const copy=async(name:string,expected:string)=>{
+        await view.getByRole("button",{name,exact:true}).last().click();
+        assert.equal(await tab.evaluate(()=>document.body.dataset.copied),expected);
+      };
+      await copy("复制代码",source);
+      await copy("复制表格为 Markdown",table);
+      await copy("复制表格为 CSV",'"项目","耗时","首帧","搜索","结果"\r\n"A, ""B""","12 ms","1","250","通过"');
+      assert.ok(await view.locator("th").first().evaluate(el=>{
+        const header=getComputedStyle(el),body=getComputedStyle(el.closest("table")!.querySelector("td")!);
+        return !el.querySelector("button")&&header.color===body.color&&header.fontSize===body.fontSize&&Number(header.fontWeight)>=600;
+      }));
+      await view.getByRole("button",{name:"展开表格"}).click();
+      const preview=tab.getByRole("dialog",{name:"表格预览"});
+      assert.equal(await preview.locator("table").innerText(),await view.locator("table").innerText());
+      await tab.keyboard.press("Escape");
+      await preview.waitFor({state:"hidden"});
+      await tab.setViewportSize({width:375,height:812});
+      assert.ok(await view.locator("[data-md-table]").evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).overflowX==="auto"));
+      assert.ok(await view.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    }finally{await tab.close();}
+  });
   await t.test("restore the first frame of long conversations and reconcile new output",async()=>{
     const project=join(temp,"reading");await mkdir(project);await request("/workspaces",{path:project});
     const sessions=["Reading history","Following output","Rapid switch"].map(title=>{
@@ -1138,6 +1218,16 @@ test("composer: project file search, references, file paste, reasoning sync and 
       liveReading.resolve();
       await viewport.getByText("More output after returning.",{exact:true}).first().waitFor({state:"attached"});
       await tab.waitForFunction(()=>{const el=document.querySelector("[data-transcript]")!;return el.scrollHeight-el.clientHeight-el.scrollTop<=1;});
+      // Grow a skipped turn before ResizeObserver can correct the scroll position.
+      const growth=await turn(229).evaluate(row=>{
+        const view=row.closest("[data-transcript]")!;
+        const before=view.scrollHeight;
+        row.style.height=(row.getBoundingClientRect().height+199)+"px";
+        const delta=view.scrollHeight-before,gap=view.scrollHeight-view.clientHeight-view.scrollTop;
+        row.style.removeProperty("height");
+        return {delta,gap};
+      });
+      assert.ok(growth.delta===199&&Math.abs(growth.gap)<=1,JSON.stringify(growth));
       await viewport.evaluate(el=>el.scrollTop=el.scrollHeight/4);await jump.waitFor();
       const arrival=await jump.evaluateHandle(button=>({gap:new Promise<number>(resolve=>button.addEventListener("click",()=>requestAnimationFrame(()=>{
         const el=document.querySelector("[data-transcript]")!;resolve(el.scrollHeight-el.clientHeight-el.scrollTop);
@@ -1253,19 +1343,37 @@ test("composer: project file search, references, file paste, reasoning sync and 
     console.log(`Cold history visible in ${elapsed} ms with SDK startup blocked`);
   }finally{await writeFile(gate,"");await full.catch(()=>{});}
   assert.equal((await full).ok(),true);await openThinking();await page.getByRole("menuitemradio",{name:"High",exact:true}).waitFor();await page.keyboard.press("Escape");await page.keyboard.press("Escape");
-  const connecting=page.getByRole("status").filter({hasText:/正在连接工具.*MCP · slow-fixture/});
-  try{
-    await connecting.waitFor();assert.ok(await editor.isEditable());
-    await request("/sessions/"+coldId+"/prompt",{text:"wait-for-mcp-fixture"});
-    await page.getByRole("status").filter({hasText:/正在等待 MCP · slow-fixture/}).waitFor();
-  }finally{mcpReady.resolve();}
-  await connecting.waitFor({state:"detached"});
+  const mcpButton=page.getByLabel("会话用量统计").getByRole("button",{name:"MCP 连接状态"});
   const mcpPanel=page.getByRole("dialog",{name:"MCP 连接状态"});
-  await page.getByRole("button",{name:"MCP 连接状态"}).click();
+  try{
+    await mcpButton.waitFor();assert.ok(await editor.isEditable());
+    assert.equal(await mcpButton.innerText(),"");assert.equal(await mcpButton.locator("svg").count(),1);
+    assert.equal(await page.getByRole("status").filter({hasText:/MCP · slow-fixture/}).count(),0);
+    await mcpButton.click();
+    await mcpPanel.getByText("连接中",{exact:true}).first().waitFor();
+    await request("/sessions/"+coldId+"/prompt",{text:"wait-for-mcp-fixture"});
+    await mcpPanel.getByRole("status").filter({hasText:/正在等待 MCP · slow-fixture/}).waitFor();
+  }finally{mcpReady.resolve();}
+  await mcpPanel.getByText("1/2 已就绪").waitFor();
   await mcpPanel.getByText(/fixture connection refused/).waitFor();
   denyMcp=false;await mcpPanel.getByRole("button",{name:"重新连接 retry-fixture"}).click();
   await mcpPanel.getByText("2/2 已就绪").waitFor();
   await page.keyboard.press("Escape");
+  await mcpPanel.waitFor({state:"hidden"});
+  await page.screenshot({path:join(reviewDir,"mcp-closed.png"),animations:"disabled"});
+  for(const width of [1280,375]){
+    await page.setViewportSize({width,height:900});await mcpButton.click();
+    await mcpPanel.getByText("1 个工具",{exact:false}).waitFor();
+    const trigger=await mcpButton.boundingBox(),panel=await mcpPanel.boundingBox();
+    const usage=await page.getByRole("button",{name:"上下文",exact:true}).boundingBox();
+    assert.ok(trigger&&usage&&Math.abs(trigger.y-usage.y)<1&&trigger.x>=usage.x+usage.width&&trigger.x-usage.x-usage.width<=8);
+    assert.ok(trigger&&panel&&Math.abs(panel.x-Math.max(8,trigger.x+trigger.width-panel.width))<1);
+    assert.ok(await mcpPanel.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    assert.deepEqual(await mcpPanel.getByText("已就绪",{exact:true}).evaluateAll(rows=>rows.map(row=>row.clientHeight<=parseFloat(getComputedStyle(row).lineHeight))),[true,true]);
+    await page.screenshot({path:join(reviewDir,"mcp-panel-"+width+".png"),animations:"disabled"});
+    await page.keyboard.press("Escape");
+  }
+  await page.setViewportSize({width:1280,height:900});
   await page.getByRole("button",{name:"会话统计",exact:true}).click();
   await page.getByText("性能诊断",{exact:true}).click();
   const diagnostics=page.getByRole("dialog",{name:"会话统计"});

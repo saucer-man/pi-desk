@@ -9,7 +9,7 @@ import css from "./App.module.css";
 import brandLogo from "./pi-desk.svg";
 import { version } from "../../../package.json";
 import { version as piVersion } from "../../../node_modules/@earendil-works/pi-coding-agent/package.json";
-import { renderMarkdown, stableMarkdownPrefix, resolveLink, markdownText, type LinkTarget } from "./lib/links";
+import { renderMarkdown, stableMarkdownPrefix, resolveLink, markdownText, tableMarkdown, type LinkTarget } from "./lib/links";
 import type { SheetPreview } from "./excel.worker";
 import { api, connect, useApp, CODE_THEMES, type Catalog, type LocalSubmission } from "./store";
 import { agentModes, modeIncludes, maxRequestBytes } from "../../../src/types";
@@ -110,33 +110,82 @@ function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};
   </Menu>;
 }
 const Markdown=memo(function Markdown({text,base,sessionId,streaming}:{text:string;base?:string;sessionId?:string;streaming?:boolean}) {
-  const {workspace,folder}=useApp(state=>{const record=state.state?.sessions.find(r=>r.id===(sessionId||state.activeId)),workspace=state.state?.workspaces.find(w=>w.id===(record?.workspaceId||state.workspaceId));return {workspace,folder:base||record?.cwd||workspace?.path||"/"};}),host=useRef<HTMLDivElement>(null);
-  const prefix=useRef<{folder:string;text:string;blocks:ReactNode[];checked:number}>();
+  const {workspace,folder,wrap}=useApp(state=>{const record=state.state?.sessions.find(r=>r.id===(sessionId||state.activeId)),workspace=state.state?.workspaces.find(w=>w.id===(record?.workspaceId||state.workspaceId));return {workspace,wrap:state.code.wrap,folder:base||record?.cwd||workspace?.path||"/"};}),host=useRef<HTMLDivElement>(null);
+  const prefix=useRef<{folder:string;wrap:boolean;text:string;blocks:ReactNode[];checked:number}>();
+  const [tablePreview,setTablePreview]=useState<string>();
   const content=useMemo(()=>{
-    if(!streaming||text.length<4096||text.includes("]:")||/\r(?!\n)/.test(text)){
+    if(!streaming||text.length<512||text.includes("]:")||/\r(?!\n)/.test(text)){
       prefix.current=undefined;
-      return {dangerouslySetInnerHTML:{__html:renderMarkdown(text,folder)}};
+      return {dangerouslySetInnerHTML:{__html:renderMarkdown(text,folder,wrap)}};
     }
     let cached=prefix.current;
-    if(!cached||cached.folder!==folder||!text.startsWith(cached.text))cached={folder,text:"",blocks:[],checked:0};
-    if(text.length>=cached.checked+4096){
+    if(!cached||cached.folder!==folder||cached.wrap!==wrap||!text.startsWith(cached.text))cached={folder,wrap,text:"",blocks:[],checked:0};
+    if(text.length>=cached.checked+512&&text.includes("\n\n",cached.checked-1)){
       const tail=text.slice(cached.text.length);
       const end=stableMarkdownPrefix(tail,folder),stable=tail.slice(0,end);
-      const blocks=end?[...cached.blocks,<div key={cached.text.length} style={{display:"contents"}} dangerouslySetInnerHTML={{__html:renderMarkdown(stable,folder)}}/>]:cached.blocks;
-      cached={folder,text:cached.text+stable,blocks,checked:text.length};
+      const blocks=end?[...cached.blocks,<div key={cached.text.length} data-stable dangerouslySetInnerHTML={{__html:renderMarkdown(stable,folder,wrap)}}/>]:cached.blocks;
+      cached={folder,wrap,text:cached.text+stable,blocks,checked:text.length};
     }
     prefix.current=cached;
-    const tail=renderMarkdown(text.slice(cached.text.length),folder);
+    const tail=renderMarkdown(text.slice(cached.text.length),folder,wrap);
     return {children:<>{cached.blocks}<div style={{display:"contents"}} dangerouslySetInnerHTML={{__html:tail}}/></>};
-  },[text,folder,streaming]);
+  },[text,folder,streaming,wrap]);
+  useEffect(()=>{
+    const root=host.current;
+    if(!root||streaming||!CSS.highlights||!content.dangerouslySetInnerHTML?.__html.includes('class="language-'))return;
+    let cancelled=false,clear:(()=>void)|undefined;
+    void import("./Code").then(({highlightMarkdown})=>{if(!cancelled)clear=highlightMarkdown(root);}).catch(()=>{});
+    return ()=>{cancelled=true;clear?.();};
+  },[content,streaming]);
+  useEffect(()=>{
+    const root=host.current;
+    if(!root||!workspace||streaming||!content.dangerouslySetInnerHTML?.__html.includes("data-md-image"))return;
+    const controller=new AbortController(),base=workspace.path.replaceAll("\\","/").replace(/\/?$/,"/");
+    const previews:HTMLImageElement[]=[];
+    for(const label of root.querySelectorAll("a > [data-md-image]")){
+      const path=label.parentElement!.dataset.filePath!;
+      if(!path.startsWith(base))continue;
+      // The workspace GET enforces file boundaries. Keep the link if previewing fails.
+      void api<FileData>(`/files/${workspace.id}?path=${encodeURIComponent(path.slice(base.length))}`,undefined,"GET",controller.signal).then(({image})=>{
+        if(!image||controller.signal.aborted)return;
+        const img=new Image();
+        img.alt="";img.decoding="async";
+        img.onload=()=>{if(!controller.signal.aborted){previews.push(img);label.before(img);}};
+        img.src=image;
+      }).catch(()=>{});
+    }
+    return ()=>{controller.abort();for(const img of previews)img.remove();};
+  },[content,streaming,workspace?.id,workspace?.path]);
   const target=(element:Element):LinkTarget|undefined=>{const anchor=element.closest<HTMLAnchorElement>("a");if(!anchor||!host.current?.contains(anchor))return;return anchor.dataset.filePath?{kind:"file",path:anchor.dataset.filePath}:resolveLink(anchor.getAttribute("href")||"",folder);};
   const click=(e:React.MouseEvent<HTMLDivElement>)=>{if(e.button>1)return;
-    const button=(e.target as Element).closest<HTMLButtonElement>("button[data-copy-code]");
-    if(button){const code=button.closest("figure")?.querySelector("pre code");if(code)void copyText(code.textContent||"").then(()=>{button.textContent=t("已复制");}).catch(useApp.getState().fail);return;}
+    const button=(e.target as Element).closest<HTMLButtonElement>("button");
+    if(button){
+      if(button.hasAttribute("data-wrap-code")){
+        button.setAttribute("aria-pressed",String(button.getAttribute("aria-pressed")!=="true"));return;
+      }
+      const table=button.closest("[data-table]")?.querySelector("table");
+      let value=button.closest("figure")?.querySelector("pre code")?.textContent;
+      if(table){
+        value=button.dataset.copyTable==="CSV"
+          ?[...table.rows].map(row=>[...row.cells].map(cell=>'"'+cell.innerText.replaceAll('"','""')+'"').join(",")).join("\r\n")
+          :tableMarkdown(text,[...host.current!.querySelectorAll("table")].indexOf(table));
+        if(button.hasAttribute("data-expand-table")){setTablePreview(value);return;}
+      }
+      if(value!=null)void copyText(value).then(()=>{
+        button.dataset.copied=t("已复制");
+        setTimeout(()=>delete button.dataset.copied,1500);
+      }).catch(useApp.getState().fail);
+      return;
+    }
     const resource=target(e.target as Element);if(!resource)return;e.preventDefault();if(textSelected())return;
     if(resource.kind==="web"&&(e.ctrlKey||e.metaKey||e.button===1))openExternal(resource.url);
     else openResource(resource,workspace);};
-  return <><div ref={host} className={classes("markdown")} onClick={click} onAuxClick={click} onKeyDown={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]"))e.preventDefault();}} onKeyUp={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]")){e.preventDefault();(e.target as HTMLElement).click();}}} {...content}/>{(!content.dangerouslySetInnerHTML||content.dangerouslySetInnerHTML.__html.includes("<a "))&&<ResourceMenu host={host} resolve={event=>target(event.target as Element)} workspace={workspace}/>}</>;
+  return <><div ref={host} className={classes("markdown")} data-streaming={streaming||undefined} onClick={click} onAuxClick={click} onKeyDown={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]"))e.preventDefault();}} onKeyUp={e=>{if(e.key===" "&&(e.target as Element).closest("[data-file-path]")){e.preventDefault();(e.target as HTMLElement).click();}}} {...content}/>{(!content.dangerouslySetInnerHTML||content.dangerouslySetInnerHTML.__html.includes("<a "))&&<ResourceMenu host={host} resolve={event=>target(event.target as Element)} workspace={workspace}/>}
+    {tablePreview&&<Dialog open onOpenChange={()=>setTablePreview(undefined)}><DialogContent className={css["table-preview"]}>
+      <DialogTitle className={css["sr-only"]}>{t("表格预览")}</DialogTitle>
+      <Markdown text={tablePreview} base={folder} sessionId={sessionId}/>
+    </DialogContent></Dialog>}
+  </>;
 });
 
 function classes(value: string) { return value.split(/\s+/).map(name=>css[name] || name).join(" "); }
@@ -196,13 +245,15 @@ function questionSessions(request: UiRequest, sessions: readonly SessionRecord[]
 
 function FindBar() {
   const input=useRef<HTMLInputElement>(null),previous=useRef<HTMLElement|null>(null);
+  const pending=useRef<MutationObserver>();
   const [open,setOpen]=useState(false),[position,setPosition]=useState<number[]>();
-  function search(step=0){
+  function search(step=0,restore?:number){
+    pending.current?.disconnect();
     const query=input.current?.value;
     CSS.highlights.delete("find-match");CSS.highlights.delete("find-current");
     if(!query){setPosition(undefined);return;}
     const [current,total]=position??[0,0];
-    const target=step&&total?(current+step+total)%total:Infinity;
+    const target=restore??(step&&total?(current+step+total)%total:Infinity);
     const pattern=new RegExp(RegExp.escape(query),"giu"),hits=new Highlight();
     const range=(node:Node,start:number)=>{
       const r=new Range();
@@ -211,9 +262,12 @@ function FindBar() {
     };
     let count=0,selected:Node|undefined,offset=0;
     for(const root of document.querySelectorAll(`.${css.messages},.${css["file-content"]}`)){
+      if(!root.getClientRects().length)continue;
       const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
       for(let node=walker.nextNode();node;node=walker.nextNode()){
-        if(!node.parentElement?.getClientRects().length)continue;
+        // Reading a skipped turn's geometry would force the browser to lay it out.
+        const parent=node.parentElement!;
+        if(!parent.classList.contains(css["turn-placeholder"])&&!parent.getClientRects().length&&!parent.closest("details[data-more-files] button"))continue;
         for(const m of node.nodeValue!.matchAll(pattern)){
           if(count<=target){selected=node;offset=m.index;}
           // Keep counting dense matches without allocating a DOM range for each one.
@@ -223,9 +277,16 @@ function FindBar() {
     }
     setPosition([count?Math.min(target,count-1):0,count]);
     if(!selected)return;
+    const more=selected.parentElement?.closest("button")?.closest<HTMLDetailsElement>("details[data-more-files]");
+    if(more)more.open=true;
     const hit=range(selected,offset);
     CSS.highlights.set("find-match",hits);
     CSS.highlights.set("find-current",new Highlight(hit));
+    // Scrolling a skipped turn into view replaces its text node with rendered Markdown.
+    if(restore===undefined&&selected.parentElement?.classList.contains(css["turn-placeholder"])){
+      pending.current=new MutationObserver(()=>search(0,Math.min(target,count-1)));
+      pending.current.observe(selected.parentElement.parentElement!,{childList:true});
+    }
     for(let el=hit.startContainer.parentElement;el;el=el.parentElement){
       if(el.scrollHeight<=el.clientHeight&&el.scrollWidth<=el.clientWidth)continue;
       const r=hit.getBoundingClientRect(),box=el.getBoundingClientRect();
@@ -248,7 +309,7 @@ function FindBar() {
     window.addEventListener("keydown",key,true);
     return ()=>window.removeEventListener("keydown",key,true);
   },[]);
-  useEffect(()=>()=>{CSS.highlights.delete("find-match");CSS.highlights.delete("find-current");},[open]);
+  useEffect(()=>()=>{pending.current?.disconnect();CSS.highlights.delete("find-match");CSS.highlights.delete("find-current");},[open]);
   if(!open)return null;
   return <div role="search" aria-label={t("搜索正文")} className={css.findBar} onKeyDown={e=>{
     if(e.key==="Enter"&&!e.nativeEvent.isComposing&&e.target===input.current){e.preventDefault();search(e.shiftKey?-1:1);}
@@ -1030,7 +1091,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
   return <section id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench" className={classes("conversation")} hidden={app.page!=="workbench"}>
     <div className={css["message-stage"]}>
     {!loadingHistory&&<ConversationOutline key={record?.id} messages={messages} scroll={scroll} onNavigate={pauseFollow}/>}
-    <div className={classes("messages")} data-transcript={messages.length>0||undefined} ref={scroll} data-at-bottom={atBottom||undefined} onWheelCapture={e=>{if(!e.ctrlKey&&(returnFrame.current||follow.current&&e.deltaY<0))pauseFollow();}} onPointerDown={interruptReturn} onTouchMove={interruptReturn} onKeyDown={interruptReturn} onScroll={e=>{
+    <div className={classes("messages")} data-transcript={messages.length>0||undefined} ref={scroll} onWheelCapture={e=>{if(!e.ctrlKey&&(returnFrame.current||follow.current&&e.deltaY<0))pauseFollow();}} onPointerDown={interruptReturn} onTouchMove={interruptReturn} onKeyDown={interruptReturn} onScroll={e=>{
       const el=e.currentTarget;
       if(!el.clientHeight||!el.hasAttribute("data-transcript")||el.scrollTop===lastTop.current)return;
       const gap=el.scrollHeight-el.scrollTop-el.clientHeight;
@@ -1070,7 +1131,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
         {app.modelsError ? <Button size="sm" variant="outline" onClick={()=>void app.loadModels().catch(()=>{})}>{t("重新加载模型")}</Button>
           : <Button size="sm" variant="outline" onClick={onSettings}>{t("模型设置")}</Button>}
       </div>}
-    <ToolStatus snapshot={snapshot}/>
+    <PendingTools names={snapshot?.resources.pendingTools}/>
     {record&&<GoalCard key={`goal-${record.id}`} sessionId={record.id} archived={record.archived} lines={snapshot?.widgets["pi-desk-goal"] ?? []}/>}
     <TodoList key={`todo-${record?.id}`} lines={snapshot?.widgets["pi-desk-todo"] ?? []}/>
     {Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label={t("待发送队列")}><div className={css["queue-heading"]}><Workflow size={12}/><span>{t("待发送 ·")} {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
@@ -1089,6 +1150,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
 }
 
 function FileChanges({messages,cwd}:{messages:ChatMessage[];cwd?:string}) {
+  const [review,setReview]=useState(false);
   const root=cwd?.replaceAll("\\","/").replace(/\/?$/,"/")||"";
   const results=new Map(messages.filter(m=>m.role==="toolResult"&&!m.isError).map(m=>[m.toolCallId,m]));
   const files=new Map<string,{edit:number;write:number;added:number;removed:number;diffs:string[]}>();
@@ -1112,17 +1174,36 @@ function FileChanges({messages,cwd}:{messages:ChatMessage[];cwd?:string}) {
     files.set(key,file);
   }
   if(!files.size)return null;
+  const title=files.size===1?t("已编辑 1 个文件"):t("已编辑 {0} 个文件",files.size);
+  let added=0,removed=0;
+  const rows=[...files].map(([path,file])=>{
+    added+=file.added;removed+=file.removed;
+    const relative=path.startsWith(root)?path.slice(root.length):path,slash=relative.lastIndexOf("/")+1;
+    const actions=[file.edit?t("编辑 {0} 次",file.edit):"",file.write?t("写入 {0} 次",file.write):""].filter(Boolean).join(" · ");
+    const open=()=>{if(review)setReview(false);previewFile(path,file.diffs.join("\n\n"));};
+    const row=<button type="button" key={path} title={path+"\n"+actions} aria-label={t("预览文件：{0}",path)} onClick={open}>
+      <span><small>{relative.slice(0,slash)}</small>{relative.slice(slash)}</span>
+      <ins>+{file.added}</ins><del>−{file.removed}</del>
+    </button>;
+    return {path,relative,file,open,row};
+  });
   return <section className={css["changed-files"]} aria-label={t("本轮修改文件")}>
-    <header>{files.size===1?t("已修改 1 个文件"):t("已修改 {0} 个文件",files.size)}</header>
-    {[...files].map(([path,file])=>{
-      const parts=(path.startsWith(root)?path.slice(root.length):path).split("/"),name=parts.pop();
-      const actions=[file.edit?t("编辑 {0} 次",file.edit):"",file.write?t("写入 {0} 次",file.write):""].filter(Boolean).join(" · ");
-      return <button type="button" key={path} title={path+"\n"+actions} aria-label={t("预览文件：{0}",path)} onClick={()=>previewFile(path,file.diffs.join("\n\n"))}>
-        <span>{name}</span><small>{parts.join("/")}</small>
-        <ins>+{file.added}</ins><del>−{file.removed}</del>
-        <ChevronRight size={14}/>
-      </button>;
-    })}
+    <header>
+      <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+        <rect x="2" y="2" width="16" height="16" rx="3"/><path d="M7.5 8h5M10 5.5v5M7.5 14h5"/>
+      </svg>
+      <div><strong>{title}</strong><div><ins>+{added}</ins> <del>−{removed}</del></div></div>
+      <Button variant="outline" size="sm" onClick={()=>setReview(true)}>{t("查看变更")}</Button>
+    </header>
+    {rows.slice(0,3).map(item=>item.row)}
+    {rows.length>3&&<details data-more-files><summary><span>{t("再显示 {0} 个文件",rows.length-3)}</span><span>{t("收起")}</span><ChevronDown size={14}/></summary>{rows.slice(3).map(item=>item.row)}</details>}
+    {review&&<Dialog open onOpenChange={()=>setReview(false)}><DialogContent className={css["changes-preview"]}>
+      <DialogTitle>{title}</DialogTitle>
+      {rows.map(({path,relative,open,file})=><div key={path}>
+        <Button variant="ghost" onClick={open}>{relative}<ChevronRight size={14}/></Button>
+        {file.diffs.length>0&&<Code text={file.diffs.join("\n\n")} path={path} diff/>}
+      </div>)}
+    </DialogContent></Dialog>}
   </section>;
 }
 function openSubagent(id:string) {if(useApp.getState().subagentId!==id)useApp.setState({subagentId:id,subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});}
@@ -1166,34 +1247,30 @@ function Elapsed({start}:{start:number}){
   useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[]);
   return <>{time(Math.max(0,now-start))}</>;
 }
-function ToolStatus({snapshot}:{snapshot?:ReturnType<typeof useApp.getState>["snapshot"]}) {
+function PendingTools({names}:{names?:string[]}) {
+  const pending=names?.filter(name=>!name.startsWith("MCP · "));
+  return pending?.length?<div className={css["tool-status"]}><RunningIndicator>{t("正在连接工具 {0}，其他工具可正常使用",new Intl.ListFormat(document.documentElement.lang||"zh-CN").format(pending))}</RunningIndicator></div>:null;
+}
+function McpStatus({snapshot}:{snapshot?:ReturnType<typeof useApp.getState>["snapshot"]}) {
   const [retry,setRetry]=useState("");
-  const servers=snapshot?.mcp??[],pending=new Set(snapshot?.resources.pendingTools);
-  if(!snapshot||!servers.length&&!pending.size)return null;
-  const waiting=servers.filter(s=>s.waitingSince!==undefined);
+  const servers=snapshot?.mcp;
+  if(!snapshot||!servers?.length)return null;
   const ready=servers.filter(s=>s.state==="connected").length;
-  const failed=servers.filter(s=>s.state!=="connected"&&s.state!=="connecting");
-  for(const server of servers)if(server.state==="connecting")pending.add("MCP · "+server.name);
   const labels={connecting:t("连接中"),connected:t("已就绪"),failed:t("连接失败"),"needs-auth":t("需要登录"),disconnected:t("已断开")};
-  return <div className={css["tool-status"]}>
-    {servers.length>0&&<Menu role="dialog" label={t("MCP 连接状态")} className={css["stats-pill"]} panelClassName={css["stats-panel"]} trigger={<>
-      <Plugin size={14}/> MCP {ready}/{servers.length}{failed.length>0&&<span className={css["inline-error"]}>{failed[0].name} · {labels[failed[0].state]}{failed.length>1&&` +${failed.length-1}`}</span>}<ChevronDown size={12}/>
-    </>}>
-      <div className={css["stats-heading"]}>{t("MCP 连接状态")}<strong>{ready}/{servers.length} {t("已就绪")}</strong></div>
-      {servers.map(s=><div key={s.name} className={css["mcp-row"]}>
-        <strong>{s.name}</strong><span>{labels[s.state]} · {s.durationMs===undefined?<Elapsed start={s.startedAt}/>:time(s.durationMs)}</span>
-        {s.state==="connected"?<small>{t("{0} 个工具",s.tools)}</small>:s.state!=="connecting"&&<>
-          <small className={css["inline-error"]}>{s.error||labels[s.state]}</small>
-          <Button size="sm" variant="outline" disabled={!!retry} aria-label={t("重新连接 {0}",s.name)} onClick={async()=>{
-            setRetry(s.name);
-            try{await api("/sessions/"+snapshot.record.id+"/mcp-reconnect",{name:s.name});}catch(e){useApp.getState().fail(e);}finally{setRetry("");}
-          }}>{retry===s.name?<LoaderCircle className={css.spin} size={13}/>:<RotateCcw size={13}/>}{t("重连")}</Button>
-        </>}
-      </div>)}
-    </Menu>}
-    {waiting.length?<RunningIndicator>{waiting.map(s=><span key={s.name}>{t("正在等待 MCP · {0}",s.name)} · <Elapsed start={s.waitingSince!}/> </span>)}</RunningIndicator>
-      :pending.size>0&&<RunningIndicator>{t("正在连接工具 {0}，其他工具可正常使用",new Intl.ListFormat(document.documentElement.lang||"zh-CN").format(pending))}</RunningIndicator>}
-  </div>;
+  return <Menu role="dialog" align="end" label={t("MCP 连接状态")} className={classes("stats-pill mcp-trigger")} panelClassName={css["stats-panel"]} trigger={<Plugin size={16}/>}>
+    <div className={css["stats-heading"]}>{t("MCP 连接状态")}<strong>{ready}/{servers.length} {t("已就绪")}</strong></div>
+    {servers.map(s=><div key={s.name} className={css["mcp-server"]}>
+      <strong>{s.name}</strong><span data-state={s.state}>{labels[s.state]}</span>
+      <div>{s.state==="connected"&&<>{t("{0} 个工具",s.tools)} · </>}{s.durationMs===undefined?<Elapsed start={s.startedAt}/>:time(s.durationMs)}
+        {s.error&&<div className={css["inline-error"]}>{s.error}</div>}
+      </div>
+      {s.state!=="connected"&&s.state!=="connecting"&&<Button size="sm" variant="outline" disabled={!!retry} aria-label={t("重新连接 {0}",s.name)} onClick={async()=>{
+        setRetry(s.name);
+        try{await api("/sessions/"+snapshot.record.id+"/mcp-reconnect",{name:s.name});}catch(e){useApp.getState().fail(e);}finally{setRetry("");}
+      }}>{retry===s.name?<LoaderCircle className={css.spin} size={13}/>:<RotateCcw size={13}/>}{t("重连")}</Button>}
+      {s.waitingSince!==undefined&&<RunningIndicator>{t("正在等待 MCP · {0}",s.name)} · <Elapsed start={s.waitingSince}/></RunningIndicator>}
+    </div>)}
+  </Menu>;
 }
 function SubagentPanel({onClose}:{onClose?:()=>void}) {
   const app=useApp(({snapshot,traces,...subagent})=>subagent),id=app.subagentId,snapshot=app.subagentSnapshot,record=app.state?.sessions.find(record=>record.id===id);
@@ -1205,7 +1282,8 @@ function SubagentPanel({onClose}:{onClose?:()=>void}) {
   const active=record&&(record.status==="running"||record.status==="idle"&&!record.outcome&&!record.sessionPath);
   return <aside className={classes("inspector subagent-panel")} aria-label={t("子 Agent 对话")}><header><div><strong>{record?.title||t("子 Agent")}</strong><small>{record&&childStatus(record)}{snapshot?.model?` · ${snapshot.model}`:""}</small>{record&&<ChildUsage child={record} stats={snapshot?.stats}/>}</div>
     {active&&<Button variant="outline" size="sm" aria-label={t("停止此子任务")} onClick={()=>void api("/sessions/"+id+"/stop",{}).catch(app.fail)}><Square size={12}/>{t("停止")}</Button>}
-    {onClose&&<IconButton icon={X} label={t("关闭子 Agent 对话")} onClick={onClose}/>}</header><ToolStatus snapshot={snapshot}/>{record?.parentId!==app.activeId&&record?.parentId&&<Button variant="ghost" size="sm" onClick={()=>openSubagent(record.parentId!)}><ArrowLeft size={14}/>{t("返回上一级子任务")}</Button>}<div ref={scroll} className={css["subagent-messages"]} onScroll={event=>{const element=event.currentTarget;follow.current=element.scrollHeight-element.scrollTop-element.clientHeight<100;}}>{error&&!snapshot?<p role="alert" className={css["inline-error"]}>{error}</p>:!snapshot?<p role="status" className={css.muted}>{t("正在加载子任务…")}</p>:<>{messages.map((message,index)=><Message key={`${message.entryId||message.timestamp}/${index}`} message={message} sessionId={id} readOnly execution={snapshot.execution} busy={record?.status==="running"} calls={calls} results={results}/>)}{record?.status==="running"&&<RunningIndicator retry={snapshot.execution?.retry}>{t("正在执行子任务…")}</RunningIndicator>}{!messages.length&&<p className={css.muted}>{record?.status==="paused"&&!record.userTurns?t("任务已暂停，尚无执行记录。"):t("子任务尚无消息。")}</p>}</>}</div></aside>;
+    <McpStatus snapshot={snapshot}/>
+    {onClose&&<IconButton icon={X} label={t("关闭子 Agent 对话")} onClick={onClose}/>}</header><PendingTools names={snapshot?.resources.pendingTools}/>{record?.parentId!==app.activeId&&record?.parentId&&<Button variant="ghost" size="sm" onClick={()=>openSubagent(record.parentId!)}><ArrowLeft size={14}/>{t("返回上一级子任务")}</Button>}<div ref={scroll} className={css["subagent-messages"]} onScroll={event=>{const element=event.currentTarget;follow.current=element.scrollHeight-element.scrollTop-element.clientHeight<100;}}>{error&&!snapshot?<p role="alert" className={css["inline-error"]}>{error}</p>:!snapshot?<p role="status" className={css.muted}>{t("正在加载子任务…")}</p>:<>{messages.map((message,index)=><Message key={`${message.entryId||message.timestamp}/${index}`} message={message} sessionId={id} readOnly execution={snapshot.execution} busy={record?.status==="running"} calls={calls} results={results}/>)}{record?.status==="running"&&<RunningIndicator retry={snapshot.execution?.retry}>{t("正在执行子任务…")}</RunningIndicator>}{!messages.length&&<p className={css.muted}>{record?.status==="paused"&&!record.userTurns?t("任务已暂停，尚无执行记录。"):t("子任务尚无消息。")}</p>}</>}</div></aside>;
 }
 function ToolCall({call,result,running}:{call?:Content;result?:ChatMessage;running?:boolean}) {
   const args=call?.arguments as Record<string,unknown>|undefined;
@@ -1280,11 +1358,14 @@ function Stats({snapshot,tasks}:{snapshot?:ReturnType<typeof useApp.getState>["s
       <dl className={css["stats-details"]}><dt>{t("缓存命中")}</dt><dd>{cache}</dd><dt>{t("未缓存输入")}</dt><dd>{exact(tokens.input)}</dd><dt>{t("缓存读取")}</dt><dd>{exact(tokens.cacheRead)}</dd>{tokens.cacheWrite>0&&<><dt>{t("缓存写入")}</dt><dd>{exact(tokens.cacheWrite)}</dd></>}<dt>{t("输出")}</dt><dd>{exact(tokens.output)}</dd></dl>
       <p className={css["stats-note"]}>{t("当前会话累计，不含子 agent。缓存命中率按缓存读取 / 全部输入计算，全部输入包含缓存写入。")}</p>
     </StatPill>
+    <div className={css["stats-tail"]}>
     <StatPill label={t("上下文")} heading={<><span>{t("上下文已用")}</span><strong>{reading}</strong></>} icon={<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" opacity=".2" strokeWidth="2"/><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray={`${34.56*Math.min(100,percent)/100} 34.56`} transform="rotate(-90 7 7)"/></svg>} reading={percent>=85?<strong className={css["inline-error"]}>{t("上下文 {0}",reading)}</strong>:reading} value={known?`~${compact(context.tokens!)} / ${compact(context.contextWindow)}`:context?.contextWindow?t("未知 / {0}", compact(context.contextWindow)):t("未知")}>
       {percent>=85&&<p role="status" className={css["inline-error"]}>{t("上下文即将用满，可以压缩对话或开启新会话。")}</p>}
       {compression?.tokensBefore!=null&&<p>{t("最近一次压缩")} · {exact(compression.tokensBefore)}{compression.estimatedTokensAfter!=null&&<> → ~{exact(compression.estimatedTokensAfter)}</>}</p>}
       {known?<><div className={css["context-bar"]} role="meter" aria-label={t("上下文已用")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100,percent)} aria-valuetext={t("{0}，约 {1} / {2} token", reading, context.tokens!.toLocaleString(document.documentElement.lang), context.contextWindow.toLocaleString(document.documentElement.lang))}>{parts?parts.filter(p=>p.value>0).map(p=><span key={p.key} data-part={p.key} style={{width:`${p.value/context.contextWindow*100}%`}}/>):<span style={{width:`${Math.min(100,percent)}%`}}/>}</div>{parts&&<dl className={css["stats-details"]}>{parts.map(p=><div className={css["context-part"]} key={p.key}><dt><i data-part={p.key}/>{p.label}</dt><dd>~{compact(p.value)}</dd></div>)}</dl>}<p className={css["stats-note"]}>{t("总量沿用 Pi SDK 估算，")}{parts?t("各部分按当前提示词、工具定义与消息的估算比例分摊。"):t("当前服务未提供拆分估算。")}{t("上下文占用与累计 Token 用量不同。")}</p></>:<p className={css["stats-note"]}>{context?.contextWindow?t("当前占用未知；压缩后需等待下一次模型响应，由 Pi SDK 更新估算。"):t("选择模型并获取会话数据后显示上下文占用。")}</p>}
     </StatPill>
+    <McpStatus snapshot={snapshot}/>
+    </div>
   </div>;
 }
 type TrajectoryRow={id:string;kind:string;label:string;data:unknown;sessionId:string;round?:number;step?:number;duration?:number;at?:number;message?:ChatMessage;call?:Content;result?:ChatMessage;trace?:TraceEntry};

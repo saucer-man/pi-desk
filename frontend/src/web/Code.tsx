@@ -20,6 +20,37 @@ import css from "./App.module.css";
 for (const [name, grammar] of Object.entries({javascript,typescript,json,xml,css:cssLanguage,python,bash,diff:diffLanguage,yaml,sql,go,rust,ini})) hljs.registerLanguage(name,grammar);
 const languages: Record<string,string> = {js:"javascript",jsx:"javascript",ts:"typescript",tsx:"typescript",html:"xml",vue:"xml",svg:"xml",py:"python",sh:"bash",yml:"yaml",rs:"rust",toml:"ini"};
 
+function highlight(source:string,extension:string){
+  const language=Object.hasOwn(languages,extension)?languages[extension]:extension;
+  if(!hljs.getLanguage(language))return;
+  try{return hljs.highlight(source,{language,ignoreIllegals:true}).value;}catch{return;}
+}
+
+// Paint the original text node so finding and copying code works across token boundaries.
+export function highlightMarkdown(root:HTMLElement){
+  const marks:[Highlight,StaticRange][]=[];
+  const template=document.createElement("template");
+  for(const code of root.querySelectorAll("pre code[class^=language-]")){
+    const node=code.firstChild;
+    if(!(node instanceof Text)||node.length>32000)continue;
+    const html=highlight(node.data,code.classList[0].slice(9).toLowerCase());
+    if(!html)continue;
+    template.innerHTML=html;
+    const walker=document.createTreeWalker(template.content,NodeFilter.SHOW_TEXT);
+    let end=0;
+    for(let part=walker.nextNode();part;part=walker.nextNode()){
+      const start=end;end+=part.nodeValue!.length;
+      const name=part.parentElement?.classList[0];
+      if(!name||end>node.length)continue;
+      let paint=CSS.highlights.get(name);
+      if(!paint){paint=new Highlight();paint.priority=-1;CSS.highlights.set(name,paint);}
+      const range=new StaticRange({startContainer:node,startOffset:start,endContainer:node,endOffset:end});
+      paint.add(range);marks.push([paint,range]);
+    }
+  }
+  return ()=>{for(const [paint,range] of marks)paint.delete(range);};
+}
+
 export default function Code({text,path="",diff=false}:{text:string;path?:string;diff?:boolean}) {
   const source=text.replace(/\r\n?/g,"\n");
   const {lines,numbers,large}=useMemo(()=>{
@@ -41,12 +72,12 @@ export default function Code({text,path="",diff=false}:{text:string;path?:string
     return {lines,numbers,large};
   },[source,diff]);
   const highlighted = useMemo(()=>{
-    const extension=path.split(".").at(-1)?.toLowerCase() || ""; const language=diff?"diff":languages[extension]||extension;
-    if(large || !hljs.getLanguage(language)) return;
+    const html=!large&&highlight(source,diff?"diff":path.split(".").at(-1)?.toLowerCase()||"");
+    if(!html)return;
     try {
       const open:string[]=[];
       // Keep multiline tokens balanced when each source line is rendered separately.
-      return hljs.highlight(source,{language,ignoreIllegals:true}).value.replace(/<span\b[^>]*>|<\/span>|\n/g,tag=>{
+      return html.replace(/<span\b[^>]*>|<\/span>|\n/g,tag=>{
         if(tag==="\n") return "</span>".repeat(open.length)+"\n"+open.join("");
         if(tag==="</span>")open.pop();else open.push(tag);return tag;
       }).split("\n");
