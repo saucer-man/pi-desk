@@ -53,6 +53,11 @@ function validateDraftFiles(files:unknown,draft:string) {
 }
 export function workspace(runtime: Runtime, id: string) { const w = runtime.store.state.workspaces.find(w => w.id === id); if (!w) throw new Error("工作区不存在"); return w; }
 async function fileIn(root: string, path: string) { const canonical = await realpath(resolve(root, path)); if (!inside(root, canonical)) throw new Error("路径超出工作区"); return canonical; }
+function localRequest(req: IncomingMessage) {
+  const peer = req.socket.remoteAddress;
+  return !!peer && (peer === req.socket.localAddress || ["127.0.0.1","::1","::ffff:127.0.0.1"].includes(peer));
+}
+function localPath(root: string, path: string) { return resolve(root, path.replace(/^~(?=[/\\]|$)/, homedir())); }
 async function findFiles(root: string, query: string) {
   const matches: string[] = []; let scanned = 0; const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const match = (path: string) => words.every(word => { let i = 0; for (const c of path.toLowerCase()) if (c === word[i]) i++; return i === word.length; });
@@ -203,7 +208,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   if(resource==="workspaces" && id && action==="open" && method==="POST") {
     const w=workspace(runtime,id);if(w.remote)throw new Error("SSH 工作区请使用右侧文件面板；本地打开方式不适用于远端目录"); const data=await body(req);
     const win=process.platform==="win32";
-    const requested=data.path===undefined?undefined:resolve(w.path,text(data.path).replace(/^~(?=[/\\]|$)/,homedir()));
+    const requested=data.path===undefined?undefined:localPath(w.path,text(data.path));
     let file=requested!==undefined;
     if(requested && data.directoryOnly && !(await stat(requested).catch(()=>null))?.isDirectory()){json(res,{opened:false});return;}
     const app=file&&data.applicationId==="default"
@@ -373,8 +378,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const preferred = text(data.path ?? "") || runtime.store.state.preferences.lastWorkspaceDirectory;
     const start = preferred ? await directory(preferred).catch(() => exeDir) : exeDir;
     if (data.desktop === true) { json(res,{start}); return; }
-    const peer = req.socket.remoteAddress;
-    if (!peer || (peer !== req.socket.localAddress && !["127.0.0.1","::1","::ffff:127.0.0.1"].includes(peer))) {
+    if (!localRequest(req)) {
       throw new Error("请在运行 Pi Desk 的电脑上浏览目录，或直接输入项目路径。");
     }
     const controller = new AbortController();
@@ -630,6 +634,26 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       throw new Error("未知队列操作");
     }
   }
+  if(resource==="files"&&id&&action==="copy"&&method==="POST"){
+    const w=workspace(runtime,id);
+    if(w.remote||!localRequest(req))throw new Error("只能在运行 Pi Desk 的电脑上复制本机文件");
+    const path=localPath(w.path,text((await body(req)).path));
+    if(!(await stat(path)).isFile())throw new Error("仅支持复制普通文件");
+    const exec=promisify(execFile),options={windowsHide:true,timeout:5000,env:{...process.env,PI_DESK_COPY_PATH:path}};
+    if(process.platform==="win32"){
+      await exec("powershell.exe",["-NoProfile","-NonInteractive","-STA","-Command","Set-Clipboard -LiteralPath $env:PI_DESK_COPY_PATH -ErrorAction Stop"],options);
+    }else if(process.platform==="darwin"){
+      await exec("osascript",["-e",'set the clipboard to (POSIX file (system attribute "PI_DESK_COPY_PATH") as alias)'],options);
+    }else{
+      const wayland=!!process.env.WAYLAND_DISPLAY,command=wayland?"wl-copy":"xclip";
+      await new Promise<void>((resolve,reject)=>{
+        const child=spawn(command,wayland?["--type","text/uri-list"]:["-selection","clipboard","-t","text/uri-list"],{stdio:["pipe","ignore","ignore"],timeout:5000});
+        child.on("error",reject).on("exit",code=>code===0?resolve():reject(new Error(command+" 复制文件失败")));
+        child.stdin.on("error",reject).end(pathToFileURL(path).href+"\r\n");
+      });
+    }
+    json(res,{copied:true});return;
+  }
   if(resource==="files"&&id&&action==="attach"&&method==="POST"){
     const w=workspace(runtime,id),data=await body(req);
     if(data.clipboard===true){
@@ -654,11 +678,11 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const w = workspace(runtime, id); if(w.remote){json(res,await runtime.remote.files(w,method==="POST"?text((await body(req)).path):url.searchParams.get("path")||".",url.searchParams.get("search")));return;} if (url.searchParams.has("search")) { json(res, await findFiles(w.path, text(url.searchParams.get("search"), 200))); return; }
     const data=method==="POST"?await body(req):undefined;
     const requested=data?text(data.path):url.searchParams.get("path")||".";
-    const path=method==="POST"?await realpath(resolve(w.path,requested.replace(/^~(?=[/\\]|$)/,homedir()))):await fileIn(w.path,requested);const info=await stat(path);
+    const path=method==="POST"?await realpath(localPath(w.path,requested)):await fileIn(w.path,requested);const info=await stat(path);
     if(info.isDirectory()&&data?.contextMenu){json(res,{path,entries:[]});return;}
     if (info.isDirectory()) {if(!inside(w.path,path))throw new Error("工作区外仅支持文件预览，不支持目录浏览");const entries = await readdir(path, { withFileTypes: true }); json(res, { path: relative(w.path, path), entries: entries.filter(e => !e.isSymbolicLink()).map(e => ({ name: e.name, directory: e.isDirectory(), path: relative(w.path, join(path, e.name)) })).sort((a,b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)) }); return; }
     if(!info.isFile())throw new Error("仅支持普通文件预览");
-    const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size};
+    const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size,canCopy:data?.contextMenu&&localRequest(req)};
     const content=await readFile(path),binary=binaryPreview(path,content);
     if(binary){json(res,{...metadata,...binary});return;}
     try{const text=new TextDecoder("utf-8",{fatal:true}).decode(content);if(text.includes("\0"))throw new Error();let html:string|undefined;if(/\.html?$/i.test(path)){const token=[...runtime.htmlPreviews].find(([,file])=>file===path)?.[0]||randomUUID();runtime.htmlPreviews.set(token,path);if(runtime.htmlPreviews.size>128)runtime.htmlPreviews.delete(runtime.htmlPreviews.keys().next().value!);html=`/preview/${token}/${encodeURIComponent(basename(path))}`;}json(res,{...metadata,text,html});}catch{json(res,{...metadata,unsupported:"此文件格式暂不支持预览"});}return;

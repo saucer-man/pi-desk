@@ -644,6 +644,8 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   const traversal = await request(`/files/${w.id}?path=../outside.txt`); assert.equal(traversal.status, 400); assert.ok(!JSON.stringify(traversal.data).includes("outside-workspace"));
   const externalPreview=await request(`/files/${w.id}/preview`,{path:join(temp,"outside.txt")});assert.equal(externalPreview.status,200);assert.equal(externalPreview.data.text,"outside-workspace");
   assert.equal((await request(`/files/${w.id}/preview`,{path:temp})).status,400);
+  assert.equal((await request(`/files/${w.id}/copy`,{path:"."})).status,400);
+  assert.match((await request("/files/ssh-menu/copy",{path:"hello.txt"})).data.error,/本机文件/);
   await writeFile(join(cwd,"unsupported.bin"),Buffer.from([0xff,0,1]));assert.match((await request(`/files/${w.id}/preview`,{path:"unsupported.bin"})).data.unsupported,/暂不支持/);
   await writeFile(join(cwd,"sample.pdf"),"%PDF-1.4\npreview fixture");assert.equal(Buffer.from((await request(`/files/${w.id}/preview`,{path:"sample.pdf"})).data.pdf,"base64").toString(),"%PDF-1.4\npreview fixture");
   for(const ext of ["DOC","docs","docx","ppt","PPTX"]){
@@ -811,6 +813,12 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await page.route("**/api/applications",route=>route.fulfill({json:[{id:"file-manager",name:"文件资源管理器"},{id:"vscode",name:"VS Code"},{id:"cursor",name:"Cursor"}]}));
       await page.evaluate(()=>localStorage.setItem("pi-desk.open-file-with","cursor"));
       const filePath=join(cwd,"hello.txt").replaceAll("\\","/");
+      const copyRoute=`**/api/files/${w.id}/copy`;
+      await page.route(copyRoute,route=>route.fulfill({json:{copied:true}}),{times:1});
+      await fileLink.click({button:"right"});await menu.getByRole("menuitem",{name:"复制",exact:true}).waitFor();
+      assert.deepEqual((await menu.getByRole("menuitem").allTextContents()).slice(0,3),["在右侧预览","复制","用默认应用打开"]);
+      const [copy]=await Promise.all([page.waitForRequest(copyRoute),menu.getByRole("menuitem",{name:"复制",exact:true}).click()]);
+      assert.deepEqual(copy.postDataJSON(),{path:filePath});
       await fileLink.click({button:"right"});
       await Promise.all([page.waitForResponse(`**/api/workspaces/${w.id}/open`),menu.getByRole("menuitem",{name:"用默认应用打开",exact:true}).click()]);
       assert.deepEqual(launches.at(-1),{applicationId:"default",path:filePath});
@@ -1327,7 +1335,11 @@ test("Windows open-with: installed apps, visible launch, PowerShell cwd and star
     cp.execFile=Object.assign(()=>{throw Error("not registered");},{[promisify.custom]:async(command:any,args:any,options:any)=>{if(command==="reg.exe")throw Error("not registered");launches.push({command,args,options});if(outcome!=="ok")throw Object.assign(Error("shell launch failed"),{code:outcome==="explorer"?1:23});return {stdout:"",stderr:""};}}) as any;
     cp.spawn=((command:any,args:any,options:any)=>{launches.push({command,args,options});const child=new EventEmitter() as any;child.unref=()=>{};setImmediate(()=>outcome==="error"?child.emit("error",Error("ENOENT")):child.emit("exit",outcome==="fail"?23:outcome==="explorer"?1:0));return child;}) as any;syncBuiltinESMExports();
     const runtime={store:{state:{workspaces:[{id:"fixture",path:cwd,trusted:true}]}},remote:{workspaceFor:()=>undefined}} as any;
-    const request=async(path:string,data?:unknown)=>{let value:any;const req=Readable.from(data?[Buffer.from(JSON.stringify(data))]:[]) as any;req.method=data?"POST":"GET";req.headers={"content-type":"application/json"};await api(runtime,req,{writeHead(){},end(raw:string){value=JSON.parse(raw);}} as any,new URL("http://localhost/api"+path));return value;};
+    const request=async(path:string,data?:unknown,remoteAddress="127.0.0.1")=>{let value:any;const req=Readable.from(data?[Buffer.from(JSON.stringify(data))]:[]) as any;req.method=data?"POST":"GET";req.headers={"content-type":"application/json"};req.socket={remoteAddress};await api(runtime,req,{writeHead(){},end(raw:string){value=JSON.parse(raw);}} as any,new URL("http://localhost/api"+path));return value;};
+    await assert.rejects(request("/files/fixture/copy",{path:file},"192.0.2.1"),/本机文件/);
+    assert.equal((await request("/files/fixture/copy",{path:file})).copied,true);
+    assert.equal(launches.at(-1).options.env.PI_DESK_COPY_PATH,file);
+    assert.match(launches.at(-1).args.at(-1),/Set-Clipboard -LiteralPath \$env:PI_DESK_COPY_PATH/);
     const apps=await request("/applications");assert.deepEqual(apps.map((app:any)=>app.id),["file-manager","cursor","gitbash","powershell"]);assert.ok(apps.every((app:any)=>!("command" in app)));
     for(const id of ["cursor","gitbash","powershell"]){assert.equal((await request("/workspaces/fixture/open",{applicationId:id})).opened,true);const last=launches.at(-1);assert.equal(last.options.cwd,cwd);assert.equal(last.options.windowsHide,false);assert.equal(last.options.env.ELECTRON_RUN_AS_NODE,undefined);assert.equal(last.options.env.NODE_OPTIONS,undefined);assert.equal(last.options.env.VSCODE_IPC_HOOK_CLI,undefined);assert.deepEqual(last.args,id==="powershell"?["-NoLogo","-NoExit","-WindowStyle","Normal"]:[id==="gitbash"?"--cd="+cwd:cwd]);}
     assert.equal((await request("/workspaces/fixture/open",{applicationId:"cursor",path:"file & 'quoted',=100%.txt"})).opened,true);assert.deepEqual(launches.at(-1).args,[file]);assert.equal(launches.at(-1).options.cwd,cwd);

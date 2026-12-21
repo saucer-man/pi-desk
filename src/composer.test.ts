@@ -270,7 +270,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const manageRoles=async()=>{
     await page.getByRole("button",{name:"设置",exact:true}).click();
     const settings=page.getByRole("dialog",{name:"设置",exact:true});
-    await settings.getByRole("navigation",{name:"设置",exact:true}).getByRole("button",{name:"角色",exact:true}).click();
+    await settings.getByRole("navigation",{name:"设置",exact:true}).getByRole("button",{name:"角色管理",exact:true}).click();
     return settings;
   };
   const roleName="代码审查",initialRolePrompt="Conversation role fixture",updatedRolePrompt="Updated conversation role fixture";
@@ -316,7 +316,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.equal(await roleSettings.getByRole("heading",{name:"Agent 模式",exact:true}).count(),0);
   assert.equal(await roleSettings.getByRole("heading",{name:/子 Agent/}).count(),0);
   assert.equal(await roleSettings.getByRole("button",{name:"新建角色",exact:true}).count(),0);
-  await settingsNav.getByRole("button",{name:"角色",exact:true}).click();
+  await settingsNav.getByRole("button",{name:"角色管理",exact:true}).click();
   await settingsNav.getByRole("button",{name:"模式管理",exact:true}).click();
   await roleSettings.getByRole("button",{name:/^默认模式/}).click();
   const skillPolicy = roleSettings.getByRole("combobox",{name:"Skills加载范围"});
@@ -347,7 +347,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.getByRole("menuitemradio",{name:"默认模式",exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('button[aria-label="运行模式"]')?.textContent?.includes("默认模式"));
   await page.getByRole("button",{name:"设置",exact:true}).click();
-  await settingsNav.getByRole("button",{name:"角色",exact:true}).click();
+  await settingsNav.getByRole("button",{name:"角色管理",exact:true}).click();
   const defaultRoleDetails=roleSettings.getByLabel("默认角色",{exact:true});
   await defaultRoleDetails.click();
   const defaultPrompt=roleSettings.getByRole("textbox",{name:"角色提示词",exact:true});

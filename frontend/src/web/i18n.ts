@@ -653,7 +653,7 @@ const english: Record<string, string> = {
   "外观": "Appearance",
   "Agent 设置": "Agent settings",
   "模式管理": "Run modes",
-  "角色": "Roles",
+  "角色管理": "Roles",
   "模型管理": "Models",
   "提示词管理": "Prompts",
   "技能管理": "Skills",
