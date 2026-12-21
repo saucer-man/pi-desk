@@ -146,6 +146,17 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if(path==="/api/open-url"&&method==="POST"){const data=await body(req);await openExternal(text(data.url,10000));json(res,{opened:true});return;}
   if(path==="/api/version"&&method==="GET"){json(res,{...versions(),...(url.searchParams.get("check")==="1"?{latest:await latestRelease()}:{})});return;}
+  if(path==="/api/version/download"&&method==="GET"){
+    const {tag}=await latestRelease();
+    if(!/^v?\d+\.\d+\.\d+$/.test(tag)||tag!==url.searchParams.get("tag"))throw new Error("请重新检查更新");
+    const file=await fetch(`https://github.com/saucer-man/pi-desk/releases/download/${tag}/pi-desk.tgz`,{signal:AbortSignal.timeout(120000)});
+    if(!file.ok||!file.body)throw new Error("下载更新失败，请重试。");
+    const size=file.headers.get("content-length");
+    if(size)res.setHeader("Content-Length",size);
+    res.setHeader("Content-Type","application/octet-stream");
+    res.setHeader("Content-Disposition",'attachment; filename="pi-desk.tgz"');
+    await pipeline(file.body,res);return;
+  }
   if (path === "/api/health") { json(res, { name: "Pi Desk", runtime: "Node.js", sdk: sdkVersion, agentDir, deskDir }); return; }
   if (path === "/api/events" && method === "GET") {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });

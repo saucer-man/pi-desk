@@ -108,6 +108,11 @@ async function smoke() {
     const page = await desktop.firstWindow({ timeout: 60000 });
     page.setDefaultTimeout(15000);
     await page.getByRole("button", { name: "设置", exact: true }).waitFor();
+    await desktop.evaluate((_electron, { url, channel, live }) => {
+      const updater = process.mainModule.require("electron-updater").autoUpdater;
+      updater.disableDifferentialDownload = true;
+      if (!live) updater.setFeedURL({ provider: "generic", url, channel });
+    }, { url: `http://127.0.0.1:${feed.address().port}`, channel: win ? "portable-zip" : mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
     if (win) console.log("Portable ZIP launch to usable workspace:", Math.round(performance.now() - started), "ms");
     if (!previous) {
       const heading = page.getByRole("heading", { name:/从想法，到实现/ });
@@ -215,32 +220,47 @@ async function smoke() {
     assert.equal(await page.getByLabel("软件版本", { exact: true }).textContent(), "v" + initialVersion);
     assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), initialVersion);
     assert.equal((await fetch(origin + "/api/version")).status, 401);
-    await desktop.evaluate((_electron, { url, channel, live }) => {
-      const updater = process.mainModule.require("electron-updater").autoUpdater;
-      updater.disableDifferentialDownload = true;
-      if (!live) updater.setFeedURL({ provider: "generic", url, channel });
-    }, { url: `http://127.0.0.1:${feed.address().port}`, channel: win ? "portable-zip" : mac ? "latest-" + process.arch : "latest", live: process.argv.includes("--release") });
+    const check=page.getByRole("button",{name:"检查更新",exact:true});
+    const available=page.getByRole("dialog",{name:"软件有更新",exact:true});
     if (!previous) {
-      await page.getByRole("button", { name: "检查更新", exact: true }).click();
-      await page.getByText("当前版本已是最新。", { exact: true }).waitFor();
+      await check.click();
+      const current=page.getByRole("dialog",{name:"当前已是最新版本"});
+      await current.getByText("当前版本号：v"+version).waitFor();
+      await current.getByRole("button",{name:"确定"}).click();
+      await desktop.evaluate(() => {
+        const updater = process.mainModule.require("electron-updater").autoUpdater;
+        updater.currentVersion = new updater.currentVersion.constructor("0.0.1");
+      });
+      await page.reload();
+      const badge=page.getByRole("button",{name:/有更新/});
+      await badge.waitFor();
+      assert.equal(await available.count(),0);
+      await badge.click();
+      await available.getByRole("button",{name:"取消"}).click();
+      await page.getByRole("button",{name:"设置",exact:true}).click();
+      await page.getByRole("button",{name:"关于软件",exact:true}).click();
     }
-
-    if (!previous) await desktop.evaluate(() => {
-      const updater = process.mainModule.require("electron-updater").autoUpdater;
-      updater.currentVersion = new updater.currentVersion.constructor("0.0.1");
-    });
-    await page.getByRole("button", { name: "检查更新", exact: true }).click();
-    await page.getByText("发现新版本 v" + version, { exact: true }).waitFor();
-    if (!previous) assert.equal(await page.getByRole("link", {name:"查看发布与升级说明"}).getAttribute("href"), `https://github.com/saucer-man/pi-desk/releases/tag/${version}`);
-    await page.getByRole("button", { name: "下载更新", exact: true }).click();
-    const action = { name: mac ? "打开安装包" : "重启并安装", exact: true };
-    const install = page.getByRole("dialog", { name:"设置", exact:true }).getByRole("button", action);
-    await install.waitFor({ timeout: 240000 });
-    const prompt = page.getByRole("dialog", { name: mac ? "现在打开安装包吗？" : "现在重启并安装更新吗？" });
-    // Published update checks may start from a version without the prompt.
-    const confirm = !previous || await prompt.isVisible();
+    await check.click();
+    // A public update can start from a release with the old inline update controls.
+    const legacyButton=page.getByRole("button",{name:"下载更新",exact:true});
+    await available.or(legacyButton).waitFor();
+    const legacy=previous && await legacyButton.isVisible();
+    if (legacy) {
+      await page.getByText("发现新版本 v"+version,{exact:true}).waitFor();
+      await legacyButton.click();
+    } else {
+      await available.getByText("最新版本号：v"+version).waitFor();
+      assert.equal(await available.getByRole("link",{name:/查看发布与升级说明/}).getAttribute("href"),`https://github.com/saucer-man/pi-desk/releases/tag/${version}`);
+      await available.getByRole("button",{name:"更新",exact:true}).click();
+      await page.getByRole("progressbar",{name:"下载进度"}).waitFor();
+    }
+    const action = { name: mac ? "打开安装包" : legacy ? "重启并安装" : "确定", exact: true };
+    const install = legacy ? page.getByRole("dialog", { name:"设置", exact:true }).getByRole("button", action) : check;
+    const prompt = page.getByRole("dialog", { name: legacy ? (mac ? "现在打开安装包吗？" : "现在重启并安装更新吗？") : "更新已下载" });
+    await (legacy ? install : prompt).waitFor({ timeout: 240000 });
+    const confirm = !legacy || await prompt.isVisible();
     if (confirm) {
-      const later = prompt.getByRole("button", { name:"稍后" });
+      const later = prompt.getByRole("button", { name:legacy || mac ? "稍后" : "暂不重启" });
       await later.waitFor();
       assert.ok((await prompt.innerText()).includes("v" + version));
       assert.ok(await later.evaluate(el => el === document.activeElement));
@@ -249,7 +269,11 @@ async function smoke() {
       await install.click();
       await prompt.waitFor();
       assert.ok(await later.evaluate(el => el === document.activeElement));
-      await page.keyboard.press("Escape");
+      if (!previous) {
+        await page.mouse.click(2,2);
+        await page.keyboard.press("Escape");
+      }
+      await prompt.getByRole("button",{name:"关闭",exact:true}).click();
       await prompt.waitFor({state:"hidden"});
     }
     const appDir = dirname(executablePath);

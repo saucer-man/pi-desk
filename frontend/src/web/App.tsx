@@ -346,7 +346,7 @@ export default function App() {
     }
     lastCollapsed.current=collapsed;
   },[viewport,navOpen,collapsed]);
-  useModalLayer(sidebar,drawer,()=>setNavOpen(false));
+  useModalLayer(sidebar,drawer);
   const [inspector,setInspector]=useState(()=>matchMedia("(min-width: 1100px)").matches&&localStorage.getItem("pi-desk.inspector")==="true");const [wide,setWide]=useState(matchMedia("(min-width: 1100px)").matches);const [panelWidth,setPanelWidth]=useState(()=>Number(localStorage.getItem("pi-desk.inspector-width"))||440);const [panelFull,setPanelFull]=useState(false);
   const active=app.state?.sessions.find(r=>r.id===app.activeId);const workspace=app.state?.workspaces.find(w=>w.id===(active?.workspaceId||app.workspaceId));
   const actionWorkspace=app.state?.workspaces.find(w=>w.id===workspaceAction?.id);
@@ -462,7 +462,7 @@ export default function App() {
   useEffect(()=>localStorage.setItem("pi-desk.inspector",String(inspector)),[inspector]);
   return <div className={classes(`app-shell ${collapsed?"nav-collapsed":""} ${navOpen?"nav-open":""}`)} style={{"--sidebar-width":leftWidth+"px","--separator-width":separatorWidth+"px"} as React.CSSProperties}>
     {window.piDeskChooseDirectory&&<FindBar/>}
-    {viewport<=800&&<button disabled={!drawer} aria-hidden={!drawer||undefined} tabIndex={-1} className={css["sidebar-backdrop"]} aria-label={t("关闭导航")} onClick={()=>setNavOpen(false)}/>}
+    {viewport<=800&&<div aria-hidden className={css["sidebar-backdrop"]} onMouseDown={e=>e.preventDefault()}/>}
     <aside id="session-sidebar" ref={sidebar} role={drawer?"dialog":undefined} aria-modal={drawer||undefined} className={css.sidebar} aria-label={t("会话导航")}><div className={css.brand}><img src={brandLogo} alt="" width={32} height={32}/><strong>Pi Desk</strong><IconButton icon={LayoutPanelLeft} label={t("收起侧边栏")} onClick={closeSidebar} onKeyDown={e=>{if(!drawer&&e.key==="Escape"){e.preventDefault();closeSidebar();}}}/></div>
     <nav className={css["global-nav"]} aria-label={t("应用")}><button onClick={()=>void createSession()}><MessageSquare size={18}/>{t("新建任务")}</button><button onClick={()=>setSchedules(true)}><Clock size={18}/>{t("定时任务")}</button></nav>
     <div className={css["session-list"]}>
@@ -483,7 +483,7 @@ export default function App() {
     </>:group==="flat"?unpinned.map(r=>row(r)):<>{listedWorkspaces.map(w=>{const workspaceSessions=unpinned.filter(r=>r.workspaceId===w.id),limit=sessionLimits[w.id]||10,expanded=expandedWorkspaces.includes(w.id);const running=app.state?.sessions.some(r=>r.workspaceId===w.id&&r.status==="running")||app.state?.schedules?.some(task=>task.workspaceId===w.id&&task.lastStatus==="running");return <section key={w.id}><div className={classes(`workspace-group-row ${w.id===workspace?.id?"active":""}`)}><button className={classes(`workspace-row ${!app.activeId&&w.id===workspace?.id?"active":""}`)} title={w.remote?`${w.remote.target}:${w.path}`:w.path} aria-label={t("{0}工作区 {1}", expanded?t("折叠"):t("展开"), w.name)} aria-expanded={expanded} onClick={()=>setExpandedWorkspaces(ids=>ids.includes(w.id)?ids.filter(id=>id!==w.id):[...ids,w.id])}>{expanded?<FolderOpen size={18}/>:<Folder size={18}/>}<span>{w.name}</span>{w.pinned&&<Pin size={12} role="img" aria-hidden={false} aria-label={t("已置顶")}/>}</button>{w.remote&&(workspacePending===w.id?<span role="status" aria-label={t("SSH 正在处理")}><LoaderCircle size={14} className={css.spin}/></span>:<span role="img" aria-label={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} title={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} className={classes(`workspace-status ${w.remote.connected?"connected":"disconnected"}`)}/>)}<Menu contextMenu label={t("工作区操作：{0}", w.name)} className={css["workspace-more"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:Boolean(workspacePending)}}><MenuItem onClick={()=>void api(`/workspaces/${w.id}`,{pinned:!w.pinned},"PATCH").catch(app.fail)}><Pin size={16}/>{w.pinned?t("取消置顶"):t("置顶工作区")}</MenuItem>{w.remote&&<><MenuItem disabled={Boolean(running&&w.remote.connected)} title={running&&w.remote.connected?t("请先停止此工作区中的任务"):undefined} onClick={()=>void toggleSsh(w)}>{w.remote.connected?<X size={16}/>:<TerminalSquare size={16}/>} {w.remote.connected?t("断开 SSH 连接"):t("连接 SSH")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"info")}><FileCode2 size={16}/>{t("查看 SSH 连接信息")}</MenuItem><MenuSeparator/></>}<MenuItem onClick={()=>void createSession(w)}><Plus size={16}/>{t("新建会话")}</MenuItem><MenuItem disabled={!w.archived&&running} title={!w.archived&&running?t("请先停止此工作区中的任务"):undefined} onClick={()=>void api(`/workspaces/${w.id}`,{archived:!w.archived},"PATCH").then(()=>app.refresh()).catch(app.fail)}>{w.archived?<ArchiveOff size={16}/>:<Archive size={16}/>} {w.archived?t("恢复工作区及全部会话"):t("归档工作区及全部会话")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"rename")}><Edit size={16}/>{t("重命名")}</MenuItem><MenuItem disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>setWorkspaceDialog({defaultPath:w.path,editing:w})}><FolderOpen size={16}/>{t("修改工作区目录")}</MenuItem><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>openWorkspaceAction(w,"delete")}><Trash2 size={16}/>{t("删除工作区")}</MenuItem></Menu></div>{expanded&&<>{workspaceSessions.slice(0,limit).map(row)}{workspaceSessions.length>limit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多会话", w.name)} onClick={()=>changeSessionLimit(w.id,limit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {workspaceSessions.length-limit} {t("条）")}</Button>}{limit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的会话", w.name)} onClick={()=>changeSessionLimit(w.id,10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>}</section>;})}{unpinned.some(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId))&&<section aria-label={t("未分组会话")}><div className={css["workspace-heading"]}>{t("未分组")}</div>{unpinned.filter(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId)).map(row)}</section>}</>}{!query&&!sessions.length&&(group==="flat"||!listedWorkspaces.length)&&<p className={css["sidebar-empty"]}>{app.state?.workspaces.some(w=>!w.hidden)?t("当前筛选下没有会话。"):t("添加工作区，开始新的对话。")}</p>}</div>
       </section>
     </div>
-    <footer className={css["sidebar-footer"]}><Button variant="ghost" size="sm" onClick={()=>openSettings()}><Settings2 size={18}/>{t("设置")}</Button><span className={css.version} aria-label={t("版本 {0}", version)}>v{version}</span></footer></aside>
+    <SettingsFooter open={settings} onOpenChange={value=>value?openSettings():setSettings(false)} tab={settingsTab} setTab={setSettingsTab}/></aside>
     <ResizeHandle label={t("调整左侧栏宽度")} value={leftWidth} min={200} max={sidebarMax} onChange={setSidebarWidth} className="sidebar-separator"/>
     <main className={css["main-shell"]}>
     <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) var(--separator-width) ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label={t("展开侧边栏")} id="sidebar-toggle" aria-controls="session-sidebar" aria-expanded={viewport<=800?navOpen:!collapsed} className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(viewport<=800&&!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||t("新会话")}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?t("关闭右侧面板"):t("打开右侧面板")} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label={t("会话视图")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>{t("对话")}</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>{t("轨迹")}</button></div></header>
@@ -493,7 +493,7 @@ export default function App() {
     <Dialog open={Boolean(renaming)} onOpenChange={open=>{if(!open&&!renamePending)setRenaming(undefined);}}><DialogContent><form onSubmit={e=>{e.preventDefault();void saveName();}}><DialogHeader><DialogTitle>{t("重命名会话")}</DialogTitle><DialogDescription>{t("使用便于查找的任务名称。")}</DialogDescription></DialogHeader><Input aria-label={t("会话名称")} data-modal-autofocus maxLength={200} value={renameTitle} disabled={renamePending} onChange={e=>setRenameTitle(e.target.value)}/>{renameError&&<p className={css["inline-error"]} role="alert">{renameError}</p>}<DialogFooter><Button variant="outline" disabled={renamePending} onClick={()=>setRenaming(undefined)}>{t("取消")}</Button><Button type="submit" disabled={renamePending||!renameTitle.trim()}>{t("保存名称")}</Button></DialogFooter></form></DialogContent></Dialog>
     <Dialog open={Boolean(removing)} onOpenChange={open=>{if(!open&&!removePending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除会话")}</DialogTitle><DialogDescription>{t("确认永久删除“")}{removing?.title}”{app.state?.sessions.some(r=>r.parentId===removing?.id)?t("及其所有子任务"):""}{t("？会话记录将被删除，此操作无法撤销。")}</DialogDescription></DialogHeader>{removeError&&<p className={css["inline-error"]} role="alert">{removeError}</p>}<DialogFooter><Button variant="outline" disabled={removePending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={removePending} onClick={()=>void removeSession()}>{removePending&&<LoaderCircle size={14} className={css.spin}/>}{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(actionWorkspace&&workspaceAction)} onOpenChange={open=>{if(!open&&!workspacePending)setWorkspaceAction(undefined);}}><DialogContent><form onSubmit={e=>{e.preventDefault();if(workspaceAction?.kind!=="info")void saveWorkspace();}}><DialogHeader><DialogTitle>{workspaceAction?.kind==="rename"?t("重命名工作区"):workspaceAction?.kind==="delete"?t("删除工作区"):t("SSH 连接信息")}</DialogTitle><DialogDescription>{workspaceAction?.kind==="rename"?t("修改显示名称，目录路径保持不变。"):workspaceAction?.kind==="delete"?t("删除工作区“{0}”及其全部会话和子任务，包含归档会话。会话记录将永久删除，无法撤销；项目文件保留，相关定时任务暂停。", actionWorkspace?.name):t("连接信息来自本机 SSH 配置和当前状态，查看不会建立远端连接。")}</DialogDescription></DialogHeader>{workspaceAction?.kind==="rename"?<Input aria-label={t("工作区名称")} data-modal-autofocus maxLength={100} value={workspaceName} disabled={Boolean(workspacePending)} onChange={e=>setWorkspaceName(e.target.value)}/>:workspaceAction?.kind==="info"?<dl className={css["ssh-info"]}><dt>{t("连接别名")}</dt><dd>{actionWorkspace?.remote?.target}</dd><dt>{t("状态")}</dt><dd>{actionWorkspace?.remote?.connected?t("已连接"):t("已断开")}</dd><dt>{t("远端目录")}</dt><dd>{actionWorkspace?.path}</dd>{sshInfo?<><dt>{t("主机")}</dt><dd>{sshInfo.hostname}</dd><dt>{t("用户名")}</dt><dd>{sshInfo.user}</dd><dt>{t("端口")}</dt><dd>{sshInfo.port}</dd><dt>{t("已知主机指纹")}</dt><dd>{sshInfo.hostFingerprints.join("\n")||t("本机没有匹配的 known_hosts 记录")}</dd></>:!workspaceError&&<><dt>{t("配置")}</dt><dd role="status">{t("正在读取…")}</dd></>}{actionWorkspace?.remote?.error&&<><dt>{t("最近连接提示")}</dt><dd>{actionWorkspace.remote.error}</dd></>}</dl>:<p className={css["settings-path"]}>{actionWorkspace?.path}</p>}{workspaceError&&<p className={css["inline-error"]} role="alert">{workspaceError}</p>}<DialogFooter><Button variant="outline" disabled={Boolean(workspacePending)} onClick={()=>setWorkspaceAction(undefined)}>{workspaceAction?.kind==="info"?t("关闭"):t("取消")}</Button>{workspaceAction?.kind!=="info"&&<Button type="submit" variant={workspaceAction?.kind==="delete"?"destructive":"default"} disabled={Boolean(workspacePending)||workspaceAction?.kind==="rename"&&!workspaceName.trim()}>{workspacePending&&<LoaderCircle size={14} className={css.spin}/>} {workspaceAction?.kind==="delete"?t("删除工作区"):t("保存名称")}</Button>}</DialogFooter></form></DialogContent></Dialog>
-    <SchedulesDialog open={schedules} onOpenChange={setSchedules}/>{workspaceDialog&&<WorkspaceDialog {...workspaceDialog} onAdded={showWorkspace} onOpenChange={()=>setWorkspaceDialog(undefined)}/>}<SettingsDialog open={settings} onOpenChange={setSettings} tab={settingsTab} setTab={setSettingsTab}/><InteractionDialog request={app.requests.find(r=>!r.oauth&&r.type!=="question")}/>
+    <SchedulesDialog open={schedules} onOpenChange={setSchedules}/>{workspaceDialog&&<WorkspaceDialog {...workspaceDialog} onAdded={showWorkspace} onOpenChange={()=>setWorkspaceDialog(undefined)}/>}<InteractionDialog request={app.requests.find(r=>!r.oauth&&r.type!=="question")}/>
     <OAuthLoginDialog/>
   </div>;
 }
@@ -1731,55 +1731,101 @@ function WorkspaceDialog({defaultPath,editing,onAdded,onOpenChange}:{defaultPath
 }
 
 type UpdateAction = "check" | "download" | "install";
-const updateActionLabel: Record<UpdateAction,string> = { check:t("检查更新"), download:t("下载更新"), install:t("重启并安装") };
+type Release = {tag:string;url:string;notes?:string;downloaded?:boolean;diskImage?:boolean};
+const desktopUpdate=(window as Window & {piDeskUpdate?:(action:UpdateAction,progress?:(percent:number)=>void)=>Promise<{version?:string;releaseNotes?:string;downloaded?:boolean;diskImage?:boolean;error?:string}>}).piDeskUpdate;
 
-function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChange:(value:boolean)=>void;tab:string;setTab:(tab:string)=>void}) {
+function releaseItems(notes:string) {
+  // GitHub's Atom feed contains HTML, the releases API returns Markdown. Omit the installation appendix.
+  const changes=notes.split(/^###\s+安装\s*$|<h3\b[^>]*>安装<\/h3>/im,1)[0].trim();
+  if(changes.startsWith("<")){
+    const template=document.createElement("template");
+    template.innerHTML=changes;
+    const items=Array.from(template.content.querySelectorAll("li,p"),item=>item.textContent.trim());
+    return items.length?items:[template.content.textContent?.trim()].filter(Boolean);
+  }
+  return changes.split(/\r?\n/).filter(Boolean).map(markdownText).filter(Boolean);
+}
+
+function downloadWebUpdate(tag:string,progress:(percent:number)=>void) {
+  return new Promise<void>((resolve,reject)=>{
+    const request=new XMLHttpRequest();
+    request.open("GET","/api/version/download?tag="+encodeURIComponent(tag));
+    request.responseType="blob";
+    request.onprogress=e=>{if(e.lengthComputable)progress(e.loaded/e.total*100);};
+    request.onloadend=()=>{
+      if(request.status!==200||!request.response?.size){reject(new Error(t("下载更新失败，请重试。")));return;}
+      const link=document.createElement("a");
+      link.href=URL.createObjectURL(request.response);
+      link.download="pi-desk.tgz";
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+      resolve();
+    };
+    request.send();
+  });
+}
+
+function SettingsFooter({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChange:(value:boolean)=>void;tab:string;setTab:(tab:string)=>void}) {
   const app=useApp();const [pending,setPending]=useState(false);
   const [error,setError]=useState("");const fail=(error:unknown)=>setError(error instanceof Error?error.message:String(error));
   useEffect(()=>setError(""),[open,tab]);
   const [maxRetries,setMaxRetries]=useState(String(app.state?.preferences.maxRetries??3));
   useEffect(()=>setMaxRetries(String(app.state?.preferences.maxRetries??3)),[open,app.state?.preferences.maxRetries]);
-  const [notifications,setNotifications]=useState(()=>localStorage.getItem("pi-desk.notifications")==="true");const [release,setRelease]=useState<{tag:string;url:string}>();const [updateStatus,setUpdateStatus]=useState("");
-  const [updateAction,setUpdateAction]=useState<UpdateAction>("check");
-  const [updating,setUpdating]=useState(false);
-  const [diskImage,setDiskImage]=useState(false);
-  const [confirmInstall,setConfirmInstall]=useState(false);
-  const updateLabel=diskImage && updateAction==="install" ? t("打开安装包") : updateActionLabel[updateAction];
-  const downloaded=release && updateAction==="install" ? (diskImage ? t("{0} 已下载。打开安装包后，Pi Desk 将退出。将新版本拖入「应用程序」完成更新。",release.tag) : t("{0} 已下载。重启会暂停正在运行的任务。",release.tag)) : "";
-  const status=updateStatus||downloaded;
-  const desktopUpdate=(window as Window & {piDeskUpdate?:(action:UpdateAction)=>Promise<{version?:string;downloaded?:boolean;diskImage?:boolean;error?:string}>}).piDeskUpdate;
-  async function runUpdate() {
-    setUpdating(true);
-    setUpdateStatus({check:t("正在检查更新…"),download:t("正在下载更新…"),install:t("正在重启…")}[updateAction]);
+  const [notifications,setNotifications]=useState(()=>localStorage.getItem("pi-desk.notifications")==="true");
+  const [release,setRelease]=useState<Release>(),[updateOpen,setUpdateOpen]=useState(false);
+  const [busy,setBusy]=useState<UpdateAction>(),[updateError,setUpdateError]=useState(""),[progress,setProgress]=useState<number>();
+  const checkTimer=useRef<number>(),later=useRef<HTMLButtonElement>(null);
+  useEffect(()=>{
+    checkTimer.current=window.setTimeout(()=>void runUpdate("check"),1000);
+    return ()=>clearTimeout(checkTimer.current);
+  },[]);
+  async function runUpdate(action:UpdateAction) {
+    clearTimeout(checkTimer.current);
+    if(busy)return;
+    setBusy(action);setUpdateError("");setProgress(undefined);
     try {
-      if (desktopUpdate) {
-        const result=await desktopUpdate(updateAction);
-        if (result.error) throw new Error(t(result.error));
-        if (updateAction==="install") return;
-        setDiskImage(!!result.diskImage);
-        const tag=result.version ? `v${result.version}` : "";
-        setRelease(tag ? {tag,url:`https://github.com/saucer-man/pi-desk/releases/tag/${result.version}`} : undefined);
-        setUpdateAction(result.downloaded ? "install" : tag ? "download" : "check");
-        setUpdateStatus(result.downloaded ? "" : tag ? t("发现新版本 {0}", tag) : t("当前版本已是最新。"));
-        if(result.downloaded)setConfirmInstall(true);
-      } else {
-        const {latest}=await api<{latest:{tag:string;url:string}}>("/version?check=1");
-        setRelease(latest);
-        setUpdateStatus(latest.tag ? t("最新发布：{0}", latest.tag) : t("当前没有公开发布版本"));
+      if(desktopUpdate){
+        const result=await desktopUpdate(action,action==="download"?setProgress:undefined);
+        if(result.error)throw new Error(t(result.error));
+        if(action==="check"){
+          setRelease(result.version?{tag:result.version,url:"https://github.com/saucer-man/pi-desk/releases/tag/"+result.version,notes:result.releaseNotes,downloaded:result.downloaded,diskImage:result.diskImage}:undefined);
+        }else if(action==="download"&&release){
+          if(!result.downloaded)throw new Error(t("下载更新失败，请重试。"));
+          setRelease({...release,downloaded:true});
+        }
+      }else if(action==="check"){
+        const {latest}=await api<{latest:Release}>("/version?check=1");
+        if(!latest.tag)throw new Error(t("当前没有公开发布版本"));
+        const next=latest.tag.replace(/^v/,"");
+        setRelease(/^\d+\.\d+\.\d+$/.test(next)&&next.localeCompare(version,"en",{numeric:true})>0?latest:undefined);
+      }else if(action==="download"&&release){
+        await downloadWebUpdate(release.tag,setProgress);
+        setRelease({...release,downloaded:true});
       }
-    } catch (error) {
-      setUpdateStatus(error instanceof Error ? error.message : String(error));
-    } finally {
-      setUpdating(false);
-    }
+    }catch(error){
+      if(action==="check")setRelease(undefined);
+      setUpdateError(error instanceof Error?error.message:String(error));
+    }finally{setBusy(undefined);}
   }
+  const notes=useMemo(()=>releaseItems(release?.notes||""),[release?.notes]);
+  const ready=release?.downloaded,latest=release?.tag.replace(/^v/,"");
+  useLayoutEffect(()=>{if(updateOpen&&ready)later.current?.focus();},[updateOpen,ready,busy]);
+  const checkUpdate=()=>{setUpdateOpen(true);if(!busy&&!ready)void runUpdate("check");};
+  const closeUpdate=()=>setUpdateOpen(false);
+  const updateTitle=busy==="check"?t("正在检查更新…"):busy==="download"?t("正在下载更新…"):busy==="install"?t("正在重启…"):ready?t("更新已下载"):release?t("软件有更新"):updateError?t("检查更新失败"):t("当前已是最新版本");
   const enableNotifications=async()=>{setError("");if(window.piDeskWindows){try{await api("/preferences",{windowsNotifications:!app.state?.preferences.windowsNotifications});await app.refresh();}catch(error){fail(error);}return;}if(notifications){setNotifications(false);localStorage.setItem("pi-desk.notifications","false");return;}try{if(!("Notification" in window))throw Error(t("当前浏览器不支持通知"));const permission=await Notification.requestPermission();if(permission!=="granted")throw Error(t("未获得通知权限，请在浏览器站点设置中允许通知"));setNotifications(true);localStorage.setItem("pi-desk.notifications","true");}catch(error){fail(error);}};
   const [fontSize,setFontSize]=useState(()=>Math.max(12,Math.min(18,Number(localStorage.getItem("pi-desk.font-size"))||14)));const [textFont,setTextFont]=useState(readTextFont);const [enter,setEnter]=useState(()=>localStorage.getItem("pi-desk.enter")||"enter");
   useEffect(()=>{if(open && tab==="models")void app.loadModels().catch(fail);},[open,tab]);
   const titles:Record<string,string>={appearance:t("外观"),agent:t("Agent 设置"),modes:t("模式管理"),roles:t("角色管理"),models:t("模型管理"),prompts:t("提示词管理"),skills:t("技能管理"),mcp:t("MCP 管理"),plugins:t("插件管理"),about:t("关于软件")};
   const size=(value:number)=>{const n=Math.max(12,Math.min(18,value));setFontSize(n);document.body.style.setProperty("--ui-font-scale",String(n/14));localStorage.setItem("pi-desk.font-size",String(n));document.body.style.setProperty("--dsh-content-font-size",n+"px");document.body.style.setProperty("--dsh-content-font-delta",n-14+"px");};
   const font=(value:string)=>{localStorage.setItem("pi-desk.text-font",value);applyTextFont(value);};
-  return <><Dialog explicitClose open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>{t("设置")}</DialogTitle><DialogDescription className={classes("sr-only")}>{t("Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。")}</DialogDescription><nav className={classes("settings-nav")} aria-label={t("设置")}>{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
+  return <><footer className={css["sidebar-footer"]}>
+    <Button variant="ghost" size="sm" onClick={()=>onOpenChange(true)}><Settings2 size={18}/>{t("设置")}</Button>
+    {release?<button type="button" className={css["update-badge"]} aria-haspopup="dialog" onClick={()=>setUpdateOpen(true)}>
+      <span>v{version}</span><strong>{busy==="download"?t("下载中"):ready?t("已下载"):t("有更新")}</strong>
+    </button>:<span className={css.version} aria-label={t("版本 {0}", version)}>v{version}</span>}
+  </footer>
+  <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className={classes("settings-dialog")}><DialogTitle className={classes("settings-title")}>{t("设置")}</DialogTitle><DialogDescription className={classes("sr-only")}>{t("Pi Desk 的外观、agent、模式、角色、模型、prompt、skills、MCP、插件与软件信息。")}</DialogDescription><nav className={classes("settings-nav")} aria-label={t("设置")}>{[["appearance",Sliders],["agent",Sparkles],["modes",Sliders],["roles",MessageSquare],["models",Database],["prompts",FileCode2],["skills",Sparkles],["mcp",Workflow],["plugins",Plugin],["about",Activity]].map(([id,Icon])=>{const I=Icon as IconComponent;return <button key={String(id)} aria-current={tab===id?"page":undefined} className={tab===id?css.active:""} onClick={()=>setTab(String(id))}><I size={16}/>{titles[String(id)]}</button>;})}</nav><header className={classes("settings-header")}><h3>{titles[tab]}</h3></header><div className={css["settings-content"]}>
     {error&&<p className={css["inline-error"]} role="alert">{error}</p>}
     {tab==="appearance"&&<>
       <section className={css["agent-settings-section"]}><h3>{t("界面设置")}</h3>
@@ -1804,13 +1850,33 @@ function SettingsDialog({open,onOpenChange,tab,setTab}:{open:boolean;onOpenChang
     {tab==="prompts"&&<ResourceManager/>}
     {tab==="plugins"&&<PluginManager/>}
     {tab==="agent"&&<><section className={css["agent-settings-section"]}><h3>{t("模型请求")}</h3><div className={css["setting-row"]}><div><label htmlFor="max-retries"><strong>{t("最大重试次数")}</strong></label><p>{t("网络失败、限流或服务暂时不可用时自动重试，耗尽后停止。默认 3 次，设为 0 不重试。")}</p></div><Input id="max-retries" style={{width:88,flexShrink:0}} type="number" min={0} max={100} step={1} required value={maxRetries} disabled={pending} onChange={e=>setMaxRetries(e.target.value)} onBlur={e=>{if(!e.currentTarget.reportValidity()){setMaxRetries(String(app.state?.preferences.maxRetries??3));return;}const value=e.currentTarget.valueAsNumber;if(value===app.state?.preferences.maxRetries)return;setPending(true);setError("");void api("/preferences",{maxRetries:value}).catch(error=>{setMaxRetries(String(app.state?.preferences.maxRetries??3));fail(error);}).finally(()=>setPending(false));}}/></div></section><section className={css["agent-settings-section"]}><h3>{t("任务通知")}</h3><div className={css["setting-row"]}><div><strong>{window.piDeskWindows?t("Windows 托盘通知"):t("浏览器通知")}</strong><p>{window.piDeskWindows?t("窗口隐藏到托盘后仍会通知。点击通知返回对应会话。"):t("页面保持打开时，其他会话完成后发送通知；关闭浏览器后可通过未读标记查看结果。")}</p></div><Button variant="outline" onClick={()=>void enableNotifications()}>{(window.piDeskWindows?app.state?.preferences.windowsNotifications:notifications)?t("关闭通知"):t("启用通知")}</Button></div></section><section className={css["agent-settings-section"]}><h3>{t("输入与会话设置")}</h3><div className={classes("setting-row")}><div><strong>{t("发送消息")}</strong><p>{t("换行不会发送；中文输入法组合期间不触发发送")}</p></div><Select aria-label={t("发送消息按键")} value={enter} onValueChange={value=>{setEnter(value);localStorage.setItem("pi-desk.enter",value);}}><option value="enter">{t("Enter 发送")}</option><option value="ctrl-enter">{t("Ctrl / ⌘ + Enter 发送")}</option></Select></div></section></>}
-    {tab==="about"&&<><div className={css["about-brand"]}><span>π</span><div><h3>Pi Desk</h3><p>{desktopUpdate ? t("桌面版") : t("Node.js + Web · Pi SDK 本地工作台")}</p></div></div><dl className={css["about-versions"]}><div><dt>{t("软件版本")}</dt><dd aria-label={t("软件版本")}>v{version}</dd></div><div><dt>{t("Pi SDK 版本")}</dt><dd aria-label={t("Pi SDK 版本")}>v{piVersion}</dd></div></dl><div className={css["settings-actions"]}><Button variant="outline" disabled={updating} onClick={()=>updateAction==="install"?setConfirmInstall(true):void runUpdate()}>{updateLabel}</Button></div><p role="status" hidden={!status}>{status}</p>{release&&<a href={release.url} target="_blank" rel="noreferrer">{t("查看发布与升级说明")}</a>}</>}
+    {tab==="about"&&<><div className={css["about-brand"]}><span>π</span><div><h3>Pi Desk</h3><p>{desktopUpdate ? t("桌面版") : t("Node.js + Web · Pi SDK 本地工作台")}</p></div></div><dl className={css["about-versions"]}><div><dt>{t("软件版本")}</dt><dd aria-label={t("软件版本")}>v{version}</dd></div><div><dt>{t("Pi SDK 版本")}</dt><dd aria-label={t("Pi SDK 版本")}>v{piVersion}</dd></div></dl><div className={css["settings-actions"]}><Button variant="outline" onClick={checkUpdate}>{t("检查更新")}</Button></div></>}
     </div></DialogContent></Dialog>
-    {confirmInstall&&<Dialog open onOpenChange={setConfirmInstall}><DialogContent>
-      <DialogHeader><DialogTitle>{diskImage?t("现在打开安装包吗？"):t("现在重启并安装更新吗？")}</DialogTitle><DialogDescription>{downloaded}</DialogDescription></DialogHeader>
-      <DialogFooter><Button variant="outline" data-modal-autofocus onClick={()=>setConfirmInstall(false)}>{t("稍后")}</Button>
-        <Button disabled={updating} onClick={()=>{setConfirmInstall(false);void runUpdate();}}>{updateLabel}</Button></DialogFooter>
-    </DialogContent></Dialog>}</>;
+    <Dialog open={updateOpen} onOpenChange={setUpdateOpen}><DialogContent className={css["update-dialog"]}>
+      <DialogHeader className={css["update-header"]}>
+        <img src={brandLogo} width={42} height={42} alt=""/>
+        <div><DialogTitle>{updateTitle}</DialogTitle>
+          <DialogDescription>{t("当前版本号：{0}","v"+version)}{release&&busy!=="check"&&<strong>{t("最新版本号：{0}","v"+latest)}</strong>}</DialogDescription>
+        </div>
+      </DialogHeader>
+      {busy==="download"&&<div className={css["update-progress"]}>
+        <progress aria-label={t("下载进度")} max={100} value={progress}/>{progress!==undefined&&<span>{Math.floor(progress)}%</span>}
+      </div>}
+      {release&&!busy&&!ready&&<div className={css["update-notes"]}>
+        <strong>{t("更新说明")}</strong>
+        {!!notes.length&&<ul>{notes.map((note,i)=><li key={i}>{note}</li>)}</ul>}
+        <a href={release.url} target="_blank" rel="noreferrer">{t("查看发布与升级说明")} ↗</a>
+      </div>}
+      {ready&&!busy&&<p>{!desktopUpdate?t("请在终端停止旧服务，再从下载目录运行 npx ./pi-desk.tgz web。"):release.diskImage?t("打开安装包后，Pi Desk 将退出。将新版本拖入「应用程序」完成更新。"):t("点击「确定」重启并安装更新。重启会暂停正在运行的任务。")}</p>}
+      {updateError&&<p role="alert" className={css["inline-error"]}>{updateError}</p>}
+      <DialogFooter>
+        {busy?<Button variant="outline" disabled={busy==="install"} onClick={closeUpdate}>{busy==="download"?t("在后台下载"):t("关闭")}</Button>
+          :ready&&desktopUpdate?<><Button variant="outline" ref={later} data-modal-autofocus onClick={closeUpdate}>{release.diskImage?t("稍后"):t("暂不重启")}</Button><Button onClick={()=>void runUpdate("install")}>{release.diskImage?t("打开安装包"):t("确定")}</Button></>
+          :release&&!ready?<><Button variant="outline" data-modal-autofocus onClick={closeUpdate}>{t("取消")}</Button><Button onClick={()=>void runUpdate("download")}>{t("更新")}</Button></>
+          :updateError?<><Button variant="outline" onClick={closeUpdate}>{t("取消")}</Button><Button onClick={checkUpdate}>{t("重试")}</Button></>
+          :<Button data-modal-autofocus onClick={closeUpdate}>{t("确定")}</Button>}
+      </DialogFooter>
+    </DialogContent></Dialog></>;
 }
 function ProxySettings({provider}:{provider?:string}={}) {
   const app=useApp(),config=app.state?.preferences.proxy;

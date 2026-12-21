@@ -842,6 +842,30 @@ test("composer: project file search, references, file paste, reasoning sync and 
       const reply=tab.waitForResponse(r=>r.url().endsWith("/prompt")&&r.status()===202);await button.click();await reply;
     }finally{await tab.close();}
   });
+  await t.test("update checks stay quiet at startup and share the version dialog with settings",async()=>{
+    const tab=await context.newPage();
+    try{
+      let tag="v99.0.0",checks=0;
+      await tab.route("**/api/version?check=1",route=>{
+        checks++;
+        return route.fulfill({json:{latest:{tag,url:"https://github.com/saucer-man/pi-desk/releases/tag/"+tag,notes:"- 更新说明示例\n\n### 安装\n省略安装附录"}}});
+      });
+      await tab.goto(url);
+      const badge=tab.getByRole("button",{name:/有更新/}),dialog=tab.getByRole("dialog",{name:"软件有更新"});
+      await badge.waitFor();assert.equal(checks,1);assert.equal(await dialog.count(),0);
+      await badge.click();
+      await dialog.getByText("更新说明示例",{exact:true}).waitFor();
+      assert.doesNotMatch(await dialog.innerText(),/省略安装附录|vv99/);
+      await dialog.getByRole("button",{name:"取消"}).click();
+      await tab.getByRole("button",{name:"设置",exact:true}).click();
+      await tab.getByRole("button",{name:"关于软件"}).click();
+      tag="0.0.1";
+      await tab.getByRole("button",{name:"检查更新"}).click();
+      await tab.getByRole("dialog",{name:"当前已是最新版本"}).getByRole("button",{name:"确定"}).click();
+      assert.equal(await badge.count(),0);assert.equal(checks,2);
+      await tab.getByRole("heading",{name:"关于软件"}).waitFor();
+    }finally{await tab.close();}
+  });
   await t.test("changed files default to the turn diff and can switch to the full file",async()=>{
     const tab=await context.newPage(),history=SessionManager.create(project,join(agent,"sessions"));
     try{
@@ -867,12 +891,15 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await tab.keyboard.press("Control+f");
       await tab.getByRole("textbox",{name:"搜索正文"}).fill("folded-file.txt");
       await card.getByRole("button",{name:/folded-file/}).waitFor();
+      const [lastFile,collapse]=await Promise.all([card.locator("details button").last().boundingBox(),card.locator("summary").boundingBox()]);
+      assert.ok(lastFile&&collapse&&collapse.y>=lastFile.y+lastFile.height,"collapse follows the last file");
       await tab.keyboard.press("Escape");
       await card.locator("summary").click();
       await card.getByRole("button",{name:"查看变更"}).click();
       const review=tab.getByRole("dialog",{name:"已编辑 4 个文件"});
       await review.getByRole("button",{name:"folded-file.txt"}).waitFor();
-      await tab.keyboard.press("Escape");
+      await tab.mouse.click(2,2);await tab.keyboard.press("Escape");
+      await review.getByRole("button",{name:"关闭",exact:true}).click();
       await review.waitFor({state:"hidden"});
       await row.click();
       assert.deepEqual(await card.locator("button ins,button del").allTextContents(),["+101","−1","+2","−0","+1","−0","+1","−0"]);
@@ -1142,7 +1169,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await view.getByRole("button",{name:"展开表格"}).click();
       const preview=tab.getByRole("dialog",{name:"表格预览"});
       assert.equal(await preview.locator("table").innerText(),await view.locator("table").innerText());
-      await tab.keyboard.press("Escape");
+      await tab.mouse.click(2,2);await tab.keyboard.press("Escape");
+      await preview.getByRole("button",{name:"关闭",exact:true}).click();
       await preview.waitFor({state:"hidden"});
       await tab.setViewportSize({width:375,height:812});
       assert.ok(await view.locator("[data-md-table]").evaluate(el=>el.scrollWidth>el.clientWidth&&getComputedStyle(el).overflowX==="auto"));
@@ -1358,7 +1386,8 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await mcpPanel.getByText(/fixture connection refused/).waitFor();
   denyMcp=false;await mcpPanel.getByRole("button",{name:"重新连接 retry-fixture"}).click();
   await mcpPanel.getByText("2/2 已就绪").waitFor();
-  await page.keyboard.press("Escape");
+  await page.mouse.click(2,2);await page.keyboard.press("Escape");
+  await mcpPanel.getByRole("button",{name:"关闭",exact:true}).click();
   await mcpPanel.waitFor({state:"hidden"});
   await page.screenshot({path:join(reviewDir,"mcp-closed.png"),animations:"disabled"});
   for(const width of [1280,375]){
@@ -1371,7 +1400,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
     assert.ok(await mcpPanel.evaluate(el=>el.scrollWidth<=el.clientWidth));
     assert.deepEqual(await mcpPanel.getByText("已就绪",{exact:true}).evaluateAll(rows=>rows.map(row=>row.clientHeight<=parseFloat(getComputedStyle(row).lineHeight))),[true,true]);
     await page.screenshot({path:join(reviewDir,"mcp-panel-"+width+".png"),animations:"disabled"});
-    await page.keyboard.press("Escape");
+    await mcpPanel.getByRole("button",{name:"关闭",exact:true}).click();
   }
   await page.setViewportSize({width:1280,height:900});
   await page.getByRole("button",{name:"会话统计",exact:true}).click();
@@ -1382,7 +1411,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.equal(await page.getByText(/MCP servers need attention/).count(),0);
   assert.match(await diagnostics.innerText(),/较慢/);
   await diagnostics.getByText("MCP · slow-fixture",{exact:true}).waitFor();
-  await page.screenshot({path:join(reviewDir,"session-diagnostics.png")});await page.keyboard.press("Escape");
+  await page.screenshot({path:join(reviewDir,"session-diagnostics.png")});await diagnostics.getByRole("button",{name:"关闭",exact:true}).click();
   const mcpDeadline=Date.now()+6000;
   const mcpDone=()=>timings().some(row=>row.sessionId===coldId&&row.server==="slow-fixture"&&row.phase==="mcp.tools/list"&&row.event==="end");
   while(!mcpDone()&&Date.now()<mcpDeadline)await new Promise(resolve=>setTimeout(resolve,50));

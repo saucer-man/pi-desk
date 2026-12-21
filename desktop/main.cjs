@@ -33,7 +33,11 @@ function trusted(event) {
 
 let window, origin, host, hostClosed;
 let quitting = false, allowQuit = false, installing = false;
-let updateVersion = "", downloaded = false, updating = false, diskImage;
+let updateVersion = "", releaseNotes, downloaded = false, updating = false, diskImage;
+
+function downloadProgress({ percent }) {
+  if (window && !window.isDestroyed()) window.webContents.send("pi-desk:update-progress", percent);
+}
 
 async function exit(install = false) {
   if (quitting) return;
@@ -90,6 +94,7 @@ async function openWindow() {
   autoUpdater = require("electron-updater").autoUpdater;
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
+  autoUpdater.on("download-progress", downloadProgress);
   if (windows) autoUpdater.setFeedURL({provider:"github", owner:"saucer-man", repo:"pi-desk", channel:"portable-zip"});
   autoUpdater.on("error", error => {
     console.error("Pi Desk update:", error);
@@ -163,11 +168,14 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
       if (!downloaded) {
         const result = await autoUpdater.checkForUpdates();
         updateVersion = result?.isUpdateAvailable ? result.updateInfo.version : "";
+        releaseNotes = updateVersion && result.updateInfo.releaseNotes;
+        if (Array.isArray(releaseNotes)) releaseNotes = releaseNotes.find(item => item.version === updateVersion)?.note;
+        diskImage = undefined;
         if ((windows || process.platform === "darwin") && updateVersion) {
           const name = windows ? "Pi-Desk-windows-x64-portable.zip" : `Pi-Desk-macos-${process.arch}.dmg`;
           const file = autoUpdater.updateInfoAndProvider.provider.resolveFiles(result.updateInfo).find(file => file.info.url === name);
           if (!file?.info.sha512) throw new Error("Missing update checksum");
-          diskImage = { url: file.url, path: join(app.getPath("userData"), name), options: { sha512: file.info.sha512, cancellationToken: result.cancellationToken } };
+          diskImage = { url: file.url, path: join(app.getPath("userData"), name), options: { sha512: file.info.sha512, cancellationToken: result.cancellationToken, onProgress: downloadProgress } };
         }
       }
     } else if (action === "download" && updateVersion) {
@@ -206,7 +214,7 @@ ipcMain.handle("pi-desk:update", async (event, action) => {
     } else {
       return { error: "请先检查并下载更新。" };
     }
-    return { version: updateVersion, downloaded, diskImage: !windows && !!diskImage };
+    return { version: updateVersion, releaseNotes, downloaded, diskImage: !windows && !!diskImage };
   } catch (error) {
     if (action === "install") return { error: "无法打开安装包，请重试。" };
     if (windows && ["EACCES","EPERM","EROFS"].includes(error.code)) return {error:"请将便携版移到可写目录后重试。"};

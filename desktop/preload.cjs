@@ -1,6 +1,11 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
-contextBridge.exposeInMainWorld("piDeskUpdate", action => ipcRenderer.invoke("pi-desk:update", action));
+if (process.isMainFrame) contextBridge.exposeInMainWorld("piDeskUpdate", async (action, onProgress) => {
+  const progress = (_event, percent) => onProgress(percent);
+  if (onProgress) ipcRenderer.on("pi-desk:update-progress", progress);
+  try { return await ipcRenderer.invoke("pi-desk:update", action); }
+  finally { if (onProgress) ipcRenderer.removeListener("pi-desk:update-progress", progress); }
+});
 if (process.isMainFrame) contextBridge.exposeInMainWorld("piDeskChooseDirectory", path => ipcRenderer.invoke("pi-desk:choose-directory", path));
 if (process.platform === "win32" && process.isMainFrame) {
   contextBridge.exposeInMainWorld("piDeskWindows", {

@@ -43,7 +43,7 @@ const focusable = 'button:not(:disabled), input:not(:disabled), textarea:not(:di
  * @param open - whether this layer is active.
  * @param onClose - top-layer Escape or application close action.
  */
-export function useModalLayer(dialog: RefObject<HTMLElement | null>, open: boolean, onClose: () => void): void {
+export function useModalLayer(dialog: RefObject<HTMLElement | null>, open: boolean, onClose?: () => void): void {
   const close = useRef(onClose)
   const pendingRestore = useRef<HTMLElement | undefined>(undefined)
   close.current = onClose
@@ -62,7 +62,7 @@ export function useModalLayer(dialog: RefObject<HTMLElement | null>, open: boole
     const previous = document.activeElement
     const stack = layers.get(document) ?? []
     layers.set(document, stack)
-    const layer = { element, close: () => { close.current() } }
+    const layer = { element, close: () => { close.current?.() } }
     stack.push(layer)
     const initial = element.querySelector<HTMLElement>('[data-modal-autofocus]')
       ?? element.querySelector<HTMLElement>(focusable) ?? element
@@ -73,7 +73,7 @@ export function useModalLayer(dialog: RefObject<HTMLElement | null>, open: boole
         || event.ctrlKey || event.altKey || event.metaKey) return
       if (event.key === 'Escape' && !event.shiftKey) {
         event.preventDefault()
-        if (!event.repeat) close.current()
+        if (!event.repeat) layer.close()
       }
       if (event.key !== 'Tab') return
       // Portaled menus own their traversal while they contain focus.
