@@ -13,6 +13,6 @@ export default function OfficePreview({name,base64}:{name:string;base64:string})
   if(failed)return <p className={css["file-error"]} role="alert">{t("无法读取此 Office 文件，请检查文件是否损坏或已加密。")}</p>;
   return <DocViewer src={file} worker={worker} style={{height:"100%"}} strings={document.documentElement.lang==="en"?undefined:zhCn}
     theme={document.documentElement.classList.contains("dark")?"dark":"light"}
-    allowEdit={false} allowSave={false} allowDownload={false} fileMenu={false} allowOpen={false} thumbnails={false} comments={false}
+    allowEdit={false} allowSave={false} allowDownload={false} fileMenu={false} allowOpen={false} thumbnails={false} comments={false} captureSelectAll={false}
     onError={()=>setFailed(true)}/>;
 }

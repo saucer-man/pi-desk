@@ -13,7 +13,7 @@
 | 编辑器 | Lexical 0.49.0、plain-text、history | DSH 输入框依赖；保留纯文本、换行、撤销和中文组合输入保护 |
 | 图标 | DSH SVG 图形，仅保留实际使用的图标 | `packages/client/ui-primitives/src/icons/artwork.ts` |
 | 状态、布局、拖放 | React `useSyncExternalStore`、原生 CSS / Pointer Events / HTML 拖放 | 保留功能，不再引入 Zustand、面板或拖拽依赖 |
-| 文本、代码、PDF | markdown-it、Pi 已有的 highlight.js 10.7.3、浏览器原生 PDF | 共用一份高亮依赖；代码按需加载，PDF 使用临时 Blob；移除前端 xterm 依赖 |
+| 文本、代码、PDF | markdown-it、Pi 已有的 highlight.js 10.7.3、PDF.js | 共用一份高亮依赖；代码和 PDF 阅读器按需加载；移除前端 xterm 依赖 |
 
 DSH 本机 Vite 为 6.4.3；本项目采用同一 6.4 分支的安全修订版 [6.4.5](https://github.com/vitejs/vite/releases/tag/v6.4.5)，既有 Markdown 解析器同步修订为 [markdown-it 15.0.3](https://github.com/markdown-it/markdown-it/releases/tag/15.0.3)。
 
@@ -188,9 +188,9 @@ MCP 与 skills 共用列表行、单行省略、启用开关和删除入口；�
 
 对话和预览中的 Markdown 共用现有 markdown-it。局部解析原生 Windows / POSIX 路径、file URI、相对文件链接及行内文件名；代码块保持原文，链接与文件属性按 HTML 规则转义，禁用原始 HTML。预览内相对路径以当前文件所在目录为基准；消息以会话工作目录为基准。点击本地目录会打开系统文件管理器，SSH 目录仍在右侧文件树展开。点击文件在右侧预览，读取失败时显示原因。HTTP / HTTPS 链接默认在右侧浏览器打开，拒绝含认证信息的地址。按住 Ctrl 或 Cmd 点击、中键点击、浏览器插件关闭或内置浏览器打开失败时，使用系统默认浏览器。打开请求只处理一次，面板重建时不重放旧请求，后续文件点击不会被旧网页请求覆盖。同路径文件与相同 URL 默认激活已有标签，右键可显式新建独立标签。文件引用可通过 Enter / Space 打开；存在文字选区时不打开资源，右键保留文字复制。正文中的明确路径和行内网址可点击，普通文件名、单独的扩展名和代码块保留原样。
 
-目录接口仍校验工作区和 canonical path，拒绝越界目录，不在目录列表中展示符号链接。独立的单文件预览请求允许显式选中的工作区外文件，只读并拒绝外部目录、设备和非普通文件。文本按 UTF-8 解码；图片只开放 PNG / JPEG / WebP / GIF，PDF 使用浏览器原生预览并在退出时释放 Blob URL；文件预览不设固定大小上限，SSH 预览分块传输并校验完整性，编码或格式不支持时显示明确提示。Word（DOC、DOCX、使用 DOCS 后缀的 Word 文件）和 PowerPoint（PPT、PPTX）在本地 Web Worker 中解析，按需加载只读预览组件。布局仅持久化标签路径、活动标签、目录展开和显示方式，不缓存文件正文。
+目录接口仍校验工作区和 canonical path，拒绝越界目录，不在目录列表中展示符号链接。独立的单文件预览请求允许显式选中的工作区外文件，只读并拒绝外部目录、设备和非普通文件。文本按 UTF-8 解码；图片只开放 PNG / JPEG / WebP / GIF，PDF 默认用 PDF.js 在本地渲染，页码两侧的按钮逐页翻阅，也可输入页码跳转。通过文件栏的 PDF 菜单可切换到浏览器原生预览，退出时释放 Blob URL；文件预览不设固定大小上限，SSH 预览分块传输并校验完整性，编码或格式不支持时显示明确提示。Word（DOC、DOCX、使用 DOCS 后缀的 Word 文件）和 PowerPoint（PPT、PPTX）在本地 Web Worker 中解析，按需加载只读预览组件。布局仅持久化标签路径、活动标签、目录展开和显示方式，不缓存文件正文。
 
-桌面版按 Ctrl+F 或 Cmd+F 在已渲染的对话和文件正文中查找，输入或修改关键词后定位到最后一处，显示当前位置和匹配总数。Enter 和 Shift+Enter 在匹配项间循环跳转，Esc 关闭搜索并清除高亮。浏览器版保留浏览器原有的查找功能。
+在右侧打开文件或点击预览区域后，Ctrl+A 全选当前预览的内容，Ctrl+F 只搜索当前文件。PDF 分页预览支持跨页搜索和全文复制。输入框保留自己的全选行为。Enter 和 Shift+Enter 在匹配项间循环跳转，Esc 关闭搜索并清除高亮。回到对话区后，桌面版 Ctrl+F 只搜索对话正文，浏览器版使用浏览器查找。macOS 使用 Cmd 代替 Ctrl。
 
 文件预览右上角复用分体「打开方式」菜单，显示已安装的文件管理器、VS Code 和 Cursor，单独记住默认文件应用。编辑器接收当前文件路径；Windows 文件管理器定位并选中文件，macOS 使用 Finder 显示文件，Linux 打开所在目录。沿用单文件预览的路径范围，服务端校验普通文件，不把文件路径交给 Shell；SSH 文件禁用本机打开入口。预览区宽度达到 400 px 时，目录树与正文并排显示。更窄时，目录树从右上角展开，高度随内容调整。目录树自动展开父目录并标记当前文件，支持切换文件、通过按钮或 Esc 收起。
 

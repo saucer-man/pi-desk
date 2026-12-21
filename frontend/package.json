@@ -1,7 +1,7 @@
 {
   "name": "@pi-desk/frontend",
   "private": true,
-  "version": "2.5.10",
+  "version": "2.6.0",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -16,6 +16,7 @@
     "highlight.js": "10.7.3",
     "lexical": "0.49.0",
     "markdown-it": "15.0.3",
+    "pdfjs-dist": "6.5.438",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"

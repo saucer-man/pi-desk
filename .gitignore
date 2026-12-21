@@ -14,6 +14,7 @@
 /bak/
 /bin/
 /frontend/dist/
+/frontend/public/pdfjs/
 /frontend/node_modules/
 /build/remote-helper/artifacts/helper-*
 /build/remote-helper/artifacts/manifest.json

@@ -5,8 +5,7 @@ import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $create
 import { registerPlainText } from "@lexical/plain-text";
 import { registerHistory, createEmptyHistoryState } from "@lexical/history";
 import { observeComposition } from "./dsh/keyboard-composition";
-import { Edit, FileCode2, FolderOpen, LoaderCircle, TerminalSquare, X } from "./icons";
-import { Menu, MenuItem } from "./ui";
+import { FileCode2, FolderOpen, LoaderCircle, TerminalSquare, X } from "./icons";
 import type { DraftFile, SlashCommandInfo } from "../../../src/types";
 import { api } from "./store";
 import { resolveLink } from "./lib/links";
@@ -26,20 +25,35 @@ class FileReference extends DecoratorNode<ReactNode> {
   isInline(){return true;}
   createDOM(){const element=document.createElement("span");element.className=css.fileReference;element.contentEditable="false";return element;}
   updateDOM(){return false;}
-  decorate(editor:LexicalEditor){
-    const convert=()=>{
-      if(!editor.isEditable())return;
-      editor.update(()=>{$getNodeByKey(this.getKey())?.replace($createTextNode(this.__path)).selectEnd();},{tag:HISTORY_PUSH_TAG});
-      editor.focus();
-    };
-    return <>
-      <button type="button" className={css.fileReferenceName} title={this.__path} aria-label={t("预览文件：{0}", this.__path)} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path:this.__path}}))}><FileCode2 size={14}/><span>{this.__path.split('/').at(-1)||this.__path}</span></button>
-      <button type="button" className={css.fileReferenceRemove} aria-label={t("移除文件引用：{0}", this.__path)} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(this.getKey())?.remove();});}}><X size={12}/></button>
-      <Menu contextMenu={()=>editor.isEditable()} label={t("文件或链接操作")} buttonProps={{style:{display:"none"}}}>
-        <MenuItem onClick={convert}><Edit size={16}/>{t("转为文本")}</MenuItem>
-      </Menu>
-    </>;
-  }
+  decorate(editor:LexicalEditor){return <FileChip editor={editor} nodeKey={this.getKey()} path={this.__path}/>;}
+}
+
+function FileChip({editor,nodeKey,path}:{editor:LexicalEditor;nodeKey:NodeKey;path:string}) {
+  const [editing,setEditing]=useState(false);
+  const label=t("编辑文件路径：{0}",path);
+  const stop=(e:React.SyntheticEvent)=>e.stopPropagation();
+  if(editing)return <input autoFocus aria-label={label} defaultValue={path} size={Math.max(16,path.length)} spellCheck={false}
+    onFocus={e=>e.currentTarget.setSelectionRange(path.length,path.length)}
+    onCopy={stop} onCut={stop} onPaste={stop} onCompositionStart={stop} onCompositionEnd={stop}
+    onKeyDown={e=>{
+      e.stopPropagation();
+      if(e.nativeEvent.isComposing||!["Enter","Escape"].includes(e.key))return;
+      e.preventDefault();
+      if(e.key==="Escape")e.currentTarget.value=path;
+      e.currentTarget.blur();
+    }}
+    onBlur={e=>{
+      setEditing(false);
+      const next=e.currentTarget.value.trim().replaceAll("\\","/");
+      if(next&&next!==path&&editor.isEditable())editor.update(()=>{
+        $getNodeByKey(nodeKey)?.replace(new FileReference(next));
+      },{tag:HISTORY_PUSH_TAG,discrete:true});
+    }}/>;
+  return <>
+    <button type="button" className={css.fileReferencePreview} title={t("预览文件：{0}",path)} aria-label={t("预览文件：{0}",path)} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path}}))}><FileCode2 size={14}/></button>
+    <button type="button" className={css.fileReferenceName} title={path} aria-label={label} disabled={!editor.isEditable()} onMouseDown={event=>event.preventDefault()} onClick={()=>setEditing(true)}><span>{path.split("/").at(-1)||path}</span></button>
+    <button type="button" className={css.fileReferenceRemove} aria-label={t("移除文件引用：{0}",path)} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(nodeKey)?.remove();});}}><X size={12}/></button>
+  </>;
 }
 
 export type CommandOption = SlashCommandInfo & { label?: string; type: string };
@@ -241,7 +255,12 @@ export function Editor({value,files,onChange,onSend,onFiles,onError,insertFiles,
     },COMMAND_PRIORITY_HIGH);
     return()=>{insertFiles.current=null;plain();history();decorated();format();update();paste();enter();keys();composition.dispose();e.setRootElement(null);};
   },[]);
-  useLayoutEffect(()=>{const e=editor.current!;e.setEditable(!disabled);setDecorators({...e.getDecorators()});},[disabled]);
+  useLayoutEffect(()=>{
+    const e=editor.current!;
+    e.setEditable(!disabled);
+    // Refresh buttons created while the saved draft was still read-only.
+    e.update(()=>{for(const key of Object.keys(e.getDecorators()))$getNodeByKey(key)?.markDirty();},{tag:"external"});
+  },[disabled]);
   useLayoutEffect(()=>{
     const e=editor.current!;
     const same=e.getEditorState().read(()=>$getRoot().getTextContent()===value && (!files || JSON.stringify(files)===JSON.stringify($draftFiles())));
