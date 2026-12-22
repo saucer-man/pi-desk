@@ -31,3 +31,11 @@ npx https://github.com/saucer-man/pi-desk/releases/latest/download/pi-desk.tgz w
 3. 打开已有会话，或点击「新建任务」并选择模型。输入任务后，在「轨迹」中查看工具调用，在右侧面板检查文件改动。
 
 桌面版可在「设置 → 关于软件」检查更新。
+
+## 发布 Release
+
+1. 同步根目录和 `frontend` 的版本号、`package-lock.json`、`CHANGELOG.md` 和 `docs/index.html` 中的启动命令。提交前在本地运行 `npm test`，Windows 便携版可用 `npm run pack:win` 和 `node desktop/smoke.cjs` 验证。
+2. 将发布提交推送到 `main`，再推送与版本号一致的标签，例如 `git tag -a 2.6.4 -m "Pi Desk 2.6.4"` 和 `git push origin 2.6.4`。正式版标签不带 `v`，其他标签发布为预发布版。
+3. `main` 独立同步官网。标签触发三平台并行编译打包，发布后核对公开校验清单和下载链接。PR 和手动运行只构建产物。
+
+推送触发的任务失败后，GitHub Actions 最多自动重试两次，只重跑失败项和依赖它们的任务。仍失败时，在原运行中查看日志并选择 **Re-run failed jobs**，无需空提交或重新打标签。

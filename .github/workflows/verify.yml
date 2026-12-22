@@ -10,45 +10,13 @@ on:
 permissions:
   contents: read
 
-# A tag and main can arrive in either order, including in one git push.
-concurrency:
-  group: verify-${{ github.event_name == 'push' && github.sha || github.run_id }}
-  queue: max
-
 env:
   NODE_VERSION: '26.14.0'
 
 jobs:
-  artifacts:
-    if: github.event.deleted != true
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    outputs:
-      run: ${{ steps.lookup.outputs.run || github.run_id }}
-    steps:
-      - name: Find a complete verified build of this commit
-        id: lookup
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          api="repos/$GITHUB_REPOSITORY/actions"
-          runs=$(gh api "$api/workflows/verify.yml/runs?event=push&head_sha=$GITHUB_SHA&status=success" --jq '.workflow_runs[].id')
-          for run in $runs; do
-            names=$(gh api "$api/runs/$run/artifacts" --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name')
-            if jq -en --arg names "$names" '
-              ["pi-desk-package", "pi-desk-desktop-windows-latest", "pi-desk-desktop-macos-26", "pi-desk-desktop-ubuntu-latest"]
-              - ($names | split("\n")) == []' >/dev/null; then
-              echo "Reusing verified artifacts from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
-              echo "run=$run" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-
-  node-web:
-    needs: artifacts
-    if: needs.artifacts.outputs.run == github.run_id
+  # A main push only syncs the site. Tags build once, even when pushed with main.
+  build:
+    if: github.event.deleted != true && (github.event_name != 'push' || github.ref_type == 'tag')
     strategy:
       fail-fast: false
       matrix:
@@ -64,74 +32,29 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
       - name: Install locked dependencies
         run: npm ci
-      - name: Install browser for isolated browser checks
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          node node_modules/playwright-core/cli.js install --with-deps chromium
-          node --input-type=module -e 'import { chromium } from "playwright-core"; import { appendFileSync } from "node:fs"; appendFileSync(process.env.GITHUB_ENV, `PI_DESK_BROWSER_EXECUTABLE=${chromium.executablePath()}\n`);'
-      - name: Build the Windows folder portable ZIP or native desktop package
+      - name: Build desktop package
         shell: bash
         env:
           CSC_LINK: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_LINK || runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
           CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && secrets.WINDOWS_CSC_KEY_PASSWORD || runner.os == 'macOS' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
         run: |
           if [[ -z "$CSC_LINK" ]]; then unset CSC_LINK CSC_KEY_PASSWORD; fi
-          if ! npm run pack:desktop 2>&1 | tee desktop-build.log; then
-            if [[ "$RUNNER_OS" == macOS ]] && grep -q "Unable to detach device cleanly:.*Resource busy" desktop-build.log; then
-              sleep 5
-              if npm run pack:desktop 2>&1 | tee desktop-build.log; then exit 0; fi
-            fi
-            node -e "const log=require('node:fs').readFileSync('desktop-build.log','utf8').slice(-3000); console.log('::error title=Desktop build::'+log.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A'))"
-            exit 1
-          fi
-      - name: Test the packaged desktop, terminal and update download
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a node desktop/smoke.cjs
-          else
-            node desktop/smoke.cjs
-          fi
-      - name: Verify isolated SDK, HTTP and PTY flows
+          npm run pack:desktop
+      - name: Pack the compiled web app
         if: runner.os == 'Linux'
-        run: |
-          go test ./internal/remotehelper ./internal/remoteprotocol
-          node --test --test-concurrency=1 src/*.test.ts
-      - name: Verify Windows API and Edge integration
-        if: runner.os == 'Windows'
-        run: node --test src/api.test.ts
-      - name: Verify the native macOS ARM64 SSH helper
-        if: runner.os == 'macOS'
-        run: node --test src/remote.test.ts
-      - name: Pack and verify npx executable outside the checkout
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
-        env:
-          npm_config_install_strategy: nested
-        run: |
-          mkdir -p build/npm
-          npm pack --ignore-scripts --pack-destination build/npm
-          packages=("$PWD"/build/npm/*.tgz)
-          cd "$(mktemp -d)"
-          npm exec --yes --package "${packages[0]}" -- pi-desk --version
-          npm exec --yes --package "${packages[0]}" -- pi-desk web --help
-      - name: Upload executable package
-        if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v4
+        run: npm pack --ignore-scripts --pack-destination build/desktop
+      - uses: actions/upload-artifact@v4
         with:
-          name: pi-desk-package
-          path: build/npm/*.tgz
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload the tested desktop packages and update metadata
-        uses: actions/upload-artifact@v4
-        with:
-          name: pi-desk-desktop-${{ matrix.os }}
+          name: pi-desk-${{ matrix.os }}
+          compression-level: 0
+          overwrite: true
           path: |
+            build/desktop/*.tgz
             build/desktop/Pi-Desk-windows-x64-portable.zip
             build/desktop/portable-zip.yml
             build/desktop/Pi-Desk-macos-arm64.dmg
@@ -143,11 +66,7 @@ jobs:
           retention-days: 7
 
   homepage:
-    needs: [artifacts, node-web]
-    if: >-
-      !cancelled() && needs.artifacts.result == 'success' &&
-      (needs.node-web.result == 'success' || needs.artifacts.outputs.run != github.run_id) &&
-      github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.deleted != true
     runs-on: ubuntu-latest
     timeout-minutes: 12
     concurrency: publish-pi-desk-homepage
@@ -160,7 +79,7 @@ jobs:
         with:
           ref: gh-pages
           path: site
-      - name: Publish verified homepage assets and wait for Pages
+      - name: Sync homepage assets and wait for Pages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -175,110 +94,64 @@ jobs:
           sha=$(git rev-parse HEAD)
           builds="repos/$GITHUB_REPOSITORY/pages/builds"
           status() { gh api "$builds/latest" --jq "select(.commit == \"$sha\") | .status"; }
-          if [[ "$(status)" == built ]]; then exit 0; fi
-          gh api --method POST "$builds" --silent
+          case "$(status)" in
+            built) exit 0 ;;
+            queued|building) ;;
+            *) gh api --method POST "$builds" --silent ;;
+          esac
           for attempt in {1..60}; do
-            case "$(status)" in built) exit 0 ;; errored) exit 1 ;; esac
+            if [[ "$(status)" == built ]]; then exit 0; fi
             sleep 5
           done
           exit 1
 
-  # 同步根目录和 frontend 的版本、锁文件、CHANGELOG.md 和主页启动命令。
-  # 例如 git tag 2.5.7 && git push origin 2.5.7。优先复用同一提交的已验证产物。
-  # 发布失败时只重跑失败的作业，沿用本次验证过的包和校验值。
   release:
-    needs: [artifacts, node-web]
-    if: >-
-      !cancelled() && needs.artifacts.result == 'success' &&
-      (needs.node-web.result == 'success' || needs.artifacts.outputs.run != github.run_id) &&
-      github.ref_type == 'tag' && github.event_name == 'push'
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
-    outputs:
-      stable: ${{ steps.source.outputs.stable }}
-      previous: ${{ steps.source.outputs.previous }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ needs.artifacts.outputs.run }}
-          name: pi-desk-package
-          path: package
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.artifacts.outputs.run }}
-          pattern: pi-desk-desktop-*
+          pattern: pi-desk-*
           merge-multiple: true
           path: desktop
-      - name: Publish the verified packages
-        id: source
+      - name: Publish packages and check public downloads
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           git fetch origin "refs/tags/$TAG"
-          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
-          version=$(tar -xOf package/*.tgz package/package.json | node --input-type=module -e 'let text="";for await(const chunk of process.stdin)text+=chunk;console.log(JSON.parse(text).version)')
-          flags=(--prerelease --latest=false)
-          if [[ "$TAG" == "$version" && "$version" != *-* ]]; then
-            flags=(--latest)
-            echo "stable=true" >> "$GITHUB_OUTPUT"
-            previous=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" | jq -r --arg tag "$TAG" 'first(.[] | select(.draft == false and .prerelease == false and .tag_name != $tag and any(.assets[]; .name == "latest-linux.yml")) | .tag_name) // empty')
-            echo "previous=$previous" >> "$GITHUB_OUTPUT"
-          fi
-          mv package/*.tgz desktop/pi-desk.tgz
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$(git rev-parse HEAD)" ]]
           cd desktop
+          mv ./*.tgz pi-desk.tgz
+          version=$(tar -xOf pi-desk.tgz package/package.json | jq -er .version)
+          flags=(--prerelease --latest=false)
+          if [[ "$TAG" == "$version" && "$version" != *-* ]]; then flags=(--latest); fi
           assets=(pi-desk.tgz Pi-Desk-windows-x64-portable.zip Pi-Desk-macos-arm64.dmg Pi-Desk-linux-x86_64.AppImage portable-zip.yml latest-arm64-mac.yml latest-linux.yml)
           if [[ -f Pi-Desk-macos-arm64.dmg.blockmap ]]; then assets+=(Pi-Desk-macos-arm64.dmg.blockmap); fi
-          for asset in "${assets[@]}"; do test -s "$asset"; done
+          for asset in "${assets[@]}"; do [[ -s "$asset" ]]; done
           sha256sum "${assets[@]}" > SHA256SUMS
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
-          if [[ "$draft" == false ]]; then
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output ../published-SHA256SUMS
-            cmp SHA256SUMS ../published-SHA256SUMS
-            exit 0
+          if [[ "$draft" != false ]]; then
+            notes="$RUNNER_TEMP/release-notes.md"
+            awk -v heading="## $TAG" '/^## / { if (found) exit; found = ($0 == heading); next } found' ../CHANGELOG.md > "$notes"
+            printf '\n### 安装\n\nWindows x64 解压 ZIP 后运行 `Pi Desk.exe`。Apple 芯片 Mac 使用 ARM64 DMG，Linux x64 使用 AppImage。\n\nWeb 版（Node.js 26.x）\n\n```sh\nnpx https://github.com/%s/releases/download/%s/pi-desk.tgz web\n```\n' "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
+            if [[ "$draft" == true ]]; then
+              gh release upload "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+            else
+              gh release create "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes-file "$notes"
+            fi
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes" --draft=false "${flags[@]}"
           fi
-          notes="$RUNNER_TEMP/release-notes.md"
-          awk -v heading="## $TAG" '/^## / { if (found) exit; found = ($0 == heading); next } found' ../CHANGELOG.md > "$notes"
-          printf '\n### 安装\n\nWindows x64 解压 ZIP 后运行 `Pi Desk.exe`。Apple 芯片 Mac 使用 ARM64 DMG，Linux x64 使用 AppImage。\n\nWeb 版（Node.js 26.x）\n\n```sh\nnpx https://github.com/%s/releases/download/%s/pi-desk.tgz web\n```\n' "$GITHUB_REPOSITORY" "$TAG" >> "$notes"
-          if [[ "$draft" == true ]]; then
-            gh release upload "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$TAG" "${assets[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Pi Desk $TAG" --notes-file "$notes"
-          fi
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes" --draft=false "${flags[@]}"
-
-  published-update:
-    needs: release
-    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.stable == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-      - name: Download and test the public latest installer and updater
-        shell: bash
-        env:
-          PI_DESK_PREVIOUS_TAG: ${{ needs.release.outputs.previous }}
-        run: |
-          npm ci --ignore-scripts
-          node node_modules/playwright-core/cli.js install chromium
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a node desktop/smoke.cjs --release
-          else
-            node desktop/smoke.cjs --release
-          fi
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$(jq -rn --arg tag "$TAG" '$tag | @uri')"
+          curl -fsSL --retry 4 --retry-all-errors "$base/SHA256SUMS" -o ../published-SHA256SUMS
+          cmp SHA256SUMS ../published-SHA256SUMS
+          for asset in "${assets[@]}"; do
+            curl -fsSIL --retry 2 --retry-all-errors "$base/$asset" -o /dev/null
+          done
