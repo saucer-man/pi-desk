@@ -55,7 +55,7 @@ export function Menu({label,trigger,children,className,panelClassName,role="menu
   const contextAnchor=useRef<HTMLElement|null>(null);
   const closeAll=(restore=true)=>{setOpen(false);parent.close(restore);if(!nested&&restore)requestAnimationFrame(()=>{const anchor=contextAnchor.current||triggerRef.current;if(anchor&&document.activeElement===document.body&&!isBehindModal(anchor))anchor.focus({preventScroll:true});});};
   const items=()=>[...menu.current!.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled),button[role="option"]:not(:disabled)')];
-  const dialog=role==="dialog";
+  const dialog=role==="dialog",ready=children!=null;
   useModalLayer(menu,open,dialog?undefined:()=>setOpen(false));
   const present=usePopupPresence(open,menu);
   useLayoutEffect(()=>{
@@ -75,7 +75,7 @@ export function Menu({label,trigger,children,className,panelClassName,role="menu
     };
     const initial=position(box);
     popup.style.setProperty("--menu-offset",initial.top<rect.top?"4px":"-4px");
-    setPoint({...initial,label:select?buttonProps?.["aria-label"]||[...anchor.labels||[]].map(l=>l.textContent).join(" ")||label:label});
+    if(ready)setPoint({...initial,label:select?buttonProps?.["aria-label"]||[...anchor.labels||[]].map(l=>l.textContent).join(" ")||label:label});
     const observer=new ResizeObserver(()=>{
       const next=position(popup.getBoundingClientRect());
       setPoint(point=>!point||point.left===next.left&&point.top===next.top?point:{...point,...next});
@@ -83,7 +83,7 @@ export function Menu({label,trigger,children,className,panelClassName,role="menu
     if(dialog){observer.observe(document.documentElement);return ()=>observer.disconnect();}
     const close=(e:PointerEvent)=>{const path=(e.target as Element).closest?.('[data-menu-path]')?.getAttribute('data-menu-path')?.split(' ');if(!popup.contains(e.target as Node)&&!anchor.contains(e.target as Node)&&!path?.includes(id))setOpen(false);};const resize=()=>setOpen(false);const scroll=(e:Event)=>{if(popup.contains(e.target as Node))return;const current=positionAnchor.getBoundingClientRect();if(Math.abs(current.top-rect.top)>1||Math.abs(current.left-rect.left)>1)setOpen(false);};
     document.addEventListener("pointerdown",close);document.addEventListener("scroll",scroll,true);window.addEventListener("resize",resize);return()=>{observer.disconnect();document.removeEventListener("pointerdown",close);document.removeEventListener("scroll",scroll,true);window.removeEventListener("resize",resize);};
-  },[open,contextPoint,align,dialog]);
+  },[open,contextPoint,align,dialog,ready]);
   useLayoutEffect(()=>{if(open&&point&&!menu.current?.contains(document.activeElement)){const preferred=select||nested?menu.current?.querySelector<HTMLButtonElement>(select?'[aria-selected="true"]:not(:disabled)':'[aria-checked="true"]:not(:disabled)'):undefined;const target=preferred||items()[0];target?.focus({preventScroll:true});target?.scrollIntoView({block:"nearest"});}},[open,point]);
   return <><button {...buttonProps} ref={triggerRef} type="button" role={select?"combobox":nested?"menuitem":undefined} aria-label={select?buttonProps?.["aria-label"]:label} title={buttonProps?.title||(select?undefined:label)} aria-haspopup={role} aria-controls={open?id:undefined} aria-expanded={open} className={clsx(css.menuTrigger,nested&&css.submenuTrigger,className)} onKeyDown={e=>{buttonProps?.onKeyDown?.(e);if(!e.defaultPrevented&&((!nested||select)&&["ArrowDown","ArrowUp"].includes(e.key)||nested&&e.key==="ArrowRight")){e.preventDefault();if(open)return;contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}} onClick={()=>{if(open){if(!nested)closeAll();return;}contextAnchor.current=null;setContextPoint(undefined);setPoint(undefined);typed.current={text:"",at:0};setOpen(true);}}>{trigger||<><span>{label}</span><ChevronDown size={12}/></>}</button>{present&&createPortal(<MenuContext.Provider value={{close:closeAll,path:(parent.path+" "+id).trim(),anchor:parent.anchor||contextAnchor.current||triggerRef.current}}>{dialog&&open&&<div className={css.overlay} onMouseDown={e=>e.preventDefault()}/>}<div ref={menu} id={id} role={open?role:undefined} aria-modal={dialog&&open||undefined} data-closing={!open||undefined} aria-hidden={!open||undefined} tabIndex={-1} data-menu-path={(parent.path+" "+id).trim()} aria-label={point?.label||label} className={clsx(css.menu,select&&css.selectMenu,nested&&css.submenu,panelClassName)} style={{left:point?.left,top:point?.top,visibility:point?"visible":"hidden"}} onKeyDown={e=>{
     if(e.defaultPrevented||dialog)return;if(nested)e.stopPropagation();

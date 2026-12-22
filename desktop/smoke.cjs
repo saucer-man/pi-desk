@@ -95,12 +95,33 @@ async function smoke() {
       execFileSync(env.APPIMAGE, ["--appimage-extract"], { cwd: home, stdio: "ignore" });
       executablePath = join(home, "squashfs-root/pi-desk");
     }
-    const started = performance.now();
-    desktop = await _electron.launch({
+    const launch = () => _electron.launch({
       executablePath,
       args: ["--user-data-dir=" + join(home, "electron")],
       env
     });
+    if (!previous) {
+      // Playwright marks a crashed Page permanently, so use a separate launch.
+      desktop = await launch();
+      const page = await desktop.firstWindow({ timeout: 60000 });
+      await page.getByRole("button", { name: "设置", exact: true }).waitFor();
+      await page.evaluate(() => history.replaceState(null, "", "/?smoke=recovery"));
+      const before = page.url();
+      const restored = await desktop.evaluate(async ({ BrowserWindow }) => {
+        const contents = BrowserWindow.getAllWindows()[0].webContents;
+        const loaded = process.mainModule.require("node:events").once(contents, "did-finish-load", { signal: AbortSignal.timeout(15000) });
+        contents.forcefullyCrashRenderer();
+        await loaded;
+        return contents.executeJavaScript("fetch('/api/state').then(r => r.ok && location.href)");
+      });
+      assert.equal(restored, before);
+      const crash = JSON.parse(await readFile(join(home, "electron", "renderer-crash.log"), "utf8"));
+      assert.ok(["crashed", "killed"].includes(crash.reason));
+      assert.equal(typeof crash.exitCode, "number");
+      await desktop.close();
+    }
+    const started = performance.now();
+    desktop = await launch();
     let diagnostic = "";
     for (const stream of [desktop.process().stdout, desktop.process().stderr]) {
       stream?.on("data", chunk => { diagnostic = (diagnostic + chunk).slice(-2400); });

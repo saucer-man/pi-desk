@@ -30,6 +30,7 @@ export interface LocalSubmission {
   draft:{text:string; images:DraftImage[]; files?:DraftFile[]}; waiting?:boolean; failed?:boolean; error?:string; restoredRevision?:number;
 }
 interface AppState {
+  applications?: {id:string;name:string;icon?:string}[];
   submissions: LocalSubmission[];
   code: CodePreferences; setCode: (update: Partial<CodePreferences>) => void;
   state?: State; activeId: string; workspaceId: string; page: "workbench" | "trajectory"; connected: boolean; promptRevision?: number;

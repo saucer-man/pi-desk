@@ -3,7 +3,7 @@ const { fork, spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { homedir } = require("node:os");
 const { dirname, join } = require("node:path");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { appendFile, mkdtemp, rm } = require("node:fs/promises");
 const { readFileSync } = require("node:fs");
 const windows = process.platform === "win32";
 const icon = join(__dirname, "pi-desk.ico");
@@ -140,7 +140,24 @@ async function start() {
   });
   await contents.session.cookies.set({ url: origin, name: "pi-desk-" + new URL(origin).port, value: ready.cookie, httpOnly: true, sameSite: "lax" });
   if (quitting) return;
-  await window.loadURL(origin + "/");
+  let lastCrash = 0, retryMs = 0;
+  contents.on("render-process-gone", (_event, { reason, exitCode }) => {
+    if (quitting || reason === "clean-exit") return;
+    const now = Date.now();
+    retryMs = now - lastCrash < 60000 ? Math.min(30000, retryMs * 2 || 1000) : 0;
+    lastCrash = now;
+    // Reload only the current session page. The host keeps running its tasks.
+    setTimeout(() => {
+      if (!quitting && host.connected && !contents.isDestroyed() && contents.isCrashed()) contents.reload();
+    }, retryMs);
+    const entry = {
+      at: new Date(now).toISOString(), reason, exitCode, retryMs, version: app.getVersion(),
+      electron: process.versions.electron, platform: process.platform, arch: process.arch,
+      hostPid: host.pid, systemMemoryKB: process.getSystemMemoryInfo()
+    };
+    void appendFile(join(app.getPath("userData"), "renderer-crash.log"), JSON.stringify(entry) + "\n").catch(console.error);
+  });
+  await window.loadURL(origin + "/").catch(error => { if (!lastCrash) throw error; });
 }
 
 ipcMain.handle("pi-desk:choose-directory", async (event, path) => {

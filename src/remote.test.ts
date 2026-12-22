@@ -86,6 +86,7 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   assert.equal((await runtime.remote.files({...w,path:remoteHome},"~/remote.xlsx")).excel,workbook.toString("base64"));
   await assert.rejects(runtime.remote.files(w,"~/remote.xlsx"),/路径超出远端工作区/);
   await writeFile(join(project,"slides.pptx"),workbook);
+  assert.deepEqual(await runtime.remote.files(w,"slides.pptx",null,true),{path:"slides.pptx",name:"slides.pptx",size:workbook.length});
   assert.equal((await runtime.remote.files(w,"slides.pptx")).office,workbook.toString("base64"));
   const largeText="a".repeat(16*1024*1024-1)+"跨块末尾";
   await writeFile(join(project,"large.txt"),largeText);

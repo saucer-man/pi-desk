@@ -103,13 +103,28 @@ function openResource(target:LinkTarget,workspace?:Workspace,fresh=false) {
   useApp.setState(s=>({followBrowser:s.agentTab?false:s.followBrowser,browserRequest:{url:target.url,fresh,version:(s.browserRequest?.version||0)+1}}));
 }
 function ResourceMenu({host,resolve,workspace}:{host:{current:HTMLElement|null};resolve:(event:MouseEvent)=>LinkTarget|undefined;workspace?:Workspace}) {
-  const app=useApp(s=>({fail:s.fail,browserEnabled:s.state?.preferences.pluginOverrides?.["builtin:browser"]!==false})),[resource,setResource]=useState<LinkTarget>(),[file,setFile]=useState<FileData>();
-  useEffect(()=>{setFile(undefined);if(resource?.kind!=="file"||!workspace)return;const controller=new AbortController();void api<FileData>(`/files/${workspace.id}/preview`,{path:resource.path,contextMenu:true},"POST",controller.signal).then(setFile).catch(error=>{if(!controller.signal.aborted)app.fail(error);});return()=>controller.abort();},[resource,workspace?.id]);
+  const app=useApp(s=>({fail:s.fail,browserEnabled:s.state?.preferences.pluginOverrides?.["builtin:browser"]!==false}));
+  const [target,setTarget]=useState<LinkTarget>(),[file,setFile]=useState<FileData>();
+  useEffect(()=>{
+    if(target?.kind!=="file"||!workspace)return;
+    const controller=new AbortController();
+    void api<FileData>(`/files/${workspace.id}/preview`,{path:target.path,contextMenu:true},"POST",controller.signal)
+      .then(setFile).catch(error=>{if(!controller.signal.aborted){setFile({path:target.path});app.fail(error);}});
+    return()=>controller.abort();
+  },[target,workspace?.id]);
+  const resource=target?.kind==="file"&&workspace&&!file?undefined:target;
   const directory=file?.entries&&!workspace?.remote;
-  return <Menu label={t("文件或链接操作")} className={css["resource-menu-trigger"]} contextTarget={host} contextMenu={event=>{if(textSelected())return false;const target=resolve(event);if(!target)return false;setResource(target);return true;}}>
+  const unsupported=/\.(bin|zip|7z|rar|gz|exe|dll|mp[34]|mov|wav|avi|mkv)$/i.test(file?.name||"");
+  const canCopyText=file?.name&&!unsupported&&!/\.(png|jpe?g|webp|gif|pdf|xlsx?|doc[xs]?|pptx?)$/i.test(file.name);
+  const copyContents=async(path:string)=>{
+    const data=await api<FileData>(`/files/${workspace!.id}/preview`,{path});
+    if(data.text===undefined)throw new Error(data.unsupported||t("此文件格式暂不支持预览"));
+    await copyText(data.text);
+  };
+  return <Menu label={t("文件或链接操作")} className={css["resource-menu-trigger"]} contextTarget={host} contextMenu={event=>{if(textSelected())return false;const target=resolve(event);if(!target)return false;setFile(undefined);setTarget(target);return true;}}>
     {resource&&<><MenuItem disabled={resource.kind==="web"&&!app.browserEnabled} title={resource.kind==="web"&&!app.browserEnabled?t("需要启用 desk_browser 插件"):undefined} onClick={()=>openResource(resource,workspace)}>{directory?t("在资源管理器打开"):resource.kind==="file"?t("在右侧预览"):t("在右侧打开")}</MenuItem>
     {resource.kind==="file"&&workspace&&!workspace.remote&&file?.canCopy&&<MenuItem onClick={()=>void api(`/files/${workspace.id}/copy`,{path:resource.path}).catch(app.fail)}>{t("复制")}</MenuItem>}
-    {resource.kind==="file"?<>{!directory&&(workspace&&!workspace.remote?file&&<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>{t("远端文件不支持用本机应用打开")}</MenuLabel>)}<MenuSeparator/><MenuItem onClick={()=>void copyText(resource.path).catch(app.fail)}>{t("复制完整路径")}</MenuItem>{file?.text!==undefined&&<MenuItem onClick={()=>void copyText(file.text!).catch(app.fail)}>{t("复制文本内容")}</MenuItem>}{file?.unsupported&&<MenuLabel>{file.unsupported}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,workspace,true)}>{t("在新标签中打开")}</MenuItem><MenuItem onClick={()=>openExternal(resource.url)}>{t("用系统默认浏览器打开")}</MenuItem><MenuSeparator/><MenuItem onClick={()=>void copyText(resource.url).catch(app.fail)}>{t("复制链接")}</MenuItem></>}</>}
+    {resource.kind==="file"?<>{!directory&&(workspace&&!workspace.remote?file?.name&&<OpenWith workspace={workspace} filePath={resource.path} asMenu/>:<MenuLabel>{t("远端文件不支持用本机应用打开")}</MenuLabel>)}<MenuSeparator/><MenuItem onClick={()=>void copyText(resource.path).catch(app.fail)}>{t("复制完整路径")}</MenuItem>{canCopyText&&<MenuItem onClick={()=>void copyContents(resource.path).catch(app.fail)}>{t("复制文本内容")}</MenuItem>}{unsupported&&<MenuLabel>{t("此文件格式暂不支持预览")}</MenuLabel>}</>:<><MenuItem disabled={!app.browserEnabled} onClick={()=>openResource(resource,workspace,true)}>{t("在新标签中打开")}</MenuItem><MenuItem onClick={()=>openExternal(resource.url)}>{t("用系统默认浏览器打开")}</MenuItem><MenuSeparator/><MenuItem onClick={()=>void copyText(resource.url).catch(app.fail)}>{t("复制链接")}</MenuItem></>}</>}
   </Menu>;
 }
 const Markdown=memo(function Markdown({text,base,sessionId,streaming}:{text:string;base?:string;sessionId?:string;streaming?:boolean}) {
@@ -426,6 +441,11 @@ export default function App() {
   const actionWorkspace=app.state?.workspaces.find(w=>w.id===workspaceAction?.id);
   useEffect(()=>{setSshInfo(undefined);setWorkspaceError("");if(workspaceAction?.kind!=="info")return;const controller=new AbortController();void api<NonNullable<typeof sshInfo>>(`/workspaces/${workspaceAction.id}/ssh-info`,undefined,"GET",controller.signal).then(setSshInfo).catch(e=>{if(!controller.signal.aborted)setWorkspaceError(e.message);});return()=>controller.abort();},[workspaceAction]);
   useEffect(connect,[]);
+  useEffect(()=>{
+    const refresh=()=>loadApplications();
+    refresh();window.addEventListener("focus",refresh);
+    return()=>window.removeEventListener("focus",refresh);
+  },[]);
   useEffect(()=>{sessionStorage.removeItem("pi-desk.language-settings");return window.piDeskWindows?.onSelect(id=>{useApp.getState().setPage("workbench");void useApp.getState().select(id);});},[]);
   useEffect(()=>{if(app.state&&!app.activeId)void app.loadModels().catch(()=>{});},[Boolean(app.state),app.workspaceId,app.activeId]);
   useEffect(()=>{localStorage.setItem("pi-desk.nav-collapsed",String(collapsed));localStorage.setItem("pi-desk.pinned-collapsed",String(pinnedCollapsed));localStorage.setItem("pi-desk.workspaces-collapsed",String(workspacesCollapsed));},[collapsed,pinnedCollapsed,workspacesCollapsed]);
@@ -572,18 +592,27 @@ export default function App() {
   </div>;
 }
 
+let applicationsExpire=0;
+function loadApplications(refresh=false) {
+  if(!refresh&&Date.now()<applicationsExpire)return;
+  applicationsExpire=Date.now()+60000;
+  void api<ReturnType<typeof useApp.getState>["applications"]>(refresh?"/applications?refresh=1":"/applications")
+    .then(applications=>useApp.setState({applications}))
+    .catch(error=>{applicationsExpire=0;if(!refresh)useApp.getState().fail(error);});
+}
 function OpenWith({workspace,record,filePath,asMenu=false}:{workspace?:Workspace;record?:SessionRecord;filePath?:string;asMenu?:boolean}) {
   const file=Boolean(filePath),storageKey=file?"pi-desk.open-file-with":"pi-desk.open-with";
-  const [apps,setApps]=useState<{id:string;name:string;icon?:string}[]>([]);const [choice,setChoice]=useState(()=>localStorage.getItem(storageKey)||(file?"vscode":"file-manager"));const [pending,setPending]=useState(false);const [notice,setNotice]=useState("");
-  useEffect(()=>{let alive=true;const refresh=()=>void api<typeof apps>("/applications").then(value=>{if(alive)setApps(file?value.filter(app=>["file-manager","cursor","vscode"].includes(app.id)):value);}).catch(useApp.getState().fail);refresh();window.addEventListener("focus",refresh);return()=>{alive=false;window.removeEventListener("focus",refresh);};},[file]);
+  const all=useApp(s=>s.applications);
+  const apps=(file?all?.filter(app=>["file-manager","cursor","vscode"].includes(app.id)):all)??[];
+  const [choice,setChoice]=useState(()=>localStorage.getItem(storageKey)||(file?"vscode":"file-manager"));const [pending,setPending]=useState(false);const [notice,setNotice]=useState("");
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),5000);return()=>clearTimeout(timer);},[notice]);
   const selected=apps.find(app=>app.id===choice)||(file?apps.find(app=>app.id==="vscode")||apps.find(app=>app.id==="cursor"):undefined)||apps[0];
   const target=file?t("文件"):t("工作区"),label=file?t("用 {0} 打开", selected?.name||t("默认应用")):t("使用{0}打开工作区", selected?.name||t("默认应用")),remoteMessage=file?t("SSH 文件暂不支持用本机应用打开"):t("SSH 工作区请使用右侧文件面板");
-  const open=async(id:string)=>{if(!workspace||pending)return;const name=id==="default"?t("默认应用"):apps.find(app=>app.id===id)?.name||t("应用");setPending(true);setNotice(t("正在启动 {0}…", name));try{await api(`/workspaces/${workspace.id}/open`,{applicationId:id,sessionId:record?.id,...(filePath?{path:filePath}:{})});if(!asMenu){setChoice(id);localStorage.setItem(storageKey,id);}setNotice(t("已请求在 {0} 中打开{1}", name, target));}catch(error){setNotice("");useApp.getState().fail(error);void api<typeof apps>("/applications").then(value=>setApps(file?value.filter(app=>["file-manager","cursor","vscode"].includes(app.id)):value)).catch(()=>{});}finally{setPending(false);}};
+  const open=async(id:string)=>{if(!workspace||pending)return;const name=id==="default"?t("默认应用"):apps.find(app=>app.id===id)?.name||t("应用");setPending(true);setNotice(t("正在启动 {0}…", name));try{await api(`/workspaces/${workspace.id}/open`,{applicationId:id,sessionId:record?.id,...(filePath?{path:filePath}:{})});if(!asMenu){setChoice(id);localStorage.setItem(storageKey,id);}setNotice(t("已请求在 {0} 中打开{1}", name, target));}catch(error){setNotice("");useApp.getState().fail(error);loadApplications(true);}finally{setPending(false);}};
   const image=(app?:typeof selected)=>app?.icon?<img src={app.icon} width={18} height={18} alt=""/>:app?.id==="powershell"?<TerminalSquare size={18}/>:<FolderOpen size={18}/>;
   if(asMenu)return <>
     <MenuItem disabled={pending} onClick={()=>void open("default")}>{t("用默认应用打开")}</MenuItem>
-    <MenuItem disabled={!apps.some(app=>app.id==="file-manager")} onClick={()=>void open("file-manager")}>{t("在资源管理器打开")}</MenuItem>
+    <MenuItem disabled={all&&!apps.some(app=>app.id==="file-manager")} onClick={()=>void open("file-manager")}>{t("在资源管理器打开")}</MenuItem>
   </>;
   return <div className={css["open-with-container"]}><div className={css["open-with"]} role="group" aria-label={t("打开方式")}><button aria-label={label} title={workspace?.remote?remoteMessage:label} disabled={pending||!selected||!workspace||Boolean(workspace.remote)} onClick={()=>selected&&void open(selected.id)}>{pending?<LoaderCircle size={16} className={css.spin}/>:image(selected)}</button><Menu label={t("选择打开方式")} className={css["open-with-menu"]} trigger={<ChevronDown size={12}/>}>{apps.map(app=><MenuItem key={app.id} disabled={pending||!workspace||Boolean(workspace.remote)} title={workspace?.remote?remoteMessage:undefined} selected={selected?.id===app.id} onClick={()=>void open(app.id)}>{image(app)}{app.name}{selected?.id===app.id?t("（默认）"):""}</MenuItem>)}{!apps.length&&<MenuLabel>{t("未检测到可用应用")}</MenuLabel>}</Menu></div>{notice&&<span className={css["open-with-status"]} role="status">{notice}</span>}</div>;
 }

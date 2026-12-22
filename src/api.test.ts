@@ -648,6 +648,10 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.match((await request("/files/ssh-menu/copy",{path:"hello.txt"})).data.error,/本机文件/);
   await writeFile(join(cwd,"unsupported.bin"),Buffer.from([0xff,0,1]));assert.match((await request(`/files/${w.id}/preview`,{path:"unsupported.bin"})).data.unsupported,/暂不支持/);
   await writeFile(join(cwd,"sample.pdf"),"%PDF-1.4\npreview fixture");assert.equal(Buffer.from((await request(`/files/${w.id}/preview`,{path:"sample.pdf"})).data.pdf,"base64").toString(),"%PDF-1.4\npreview fixture");
+  for(const path of ["hello.txt","sample.pdf","unsupported.bin"]){
+    const {data}=await request(`/files/${w.id}/preview`,{path,contextMenu:true});
+    assert.deepEqual(data,{path,name:path,size:(await stat(join(cwd,path))).size,canCopy:true});
+  }
   for(const ext of ["DOC","docs","docx","ppt","PPTX"]){
     const path="preview."+ext,bytes=Buffer.from([0xd0,0xcf,0x11,0xe0,0,0xff]);
     await writeFile(join(cwd,path),bytes);
@@ -802,9 +806,16 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await pane.getByRole("button",{name:"打开工具",exact:true}).click();await page.getByRole("menu",{name:"打开工具",exact:true}).getByRole("menuitem",{name:"工作区文件",exact:true}).click();
       const fileLink=page.getByRole("button",{name:"文件",exact:true});await fileLink.evaluate(node=>{const range=document.createRange();range.selectNodeContents(node);window.getSelection()!.removeAllRanges();window.getSelection()!.addRange(range);(node as HTMLElement).click();});assert.equal(await pane.getByRole("tab",{name:"工作区文件",exact:true}).getAttribute("aria-selected"),"true");
       assert.equal(await fileLink.evaluate(node=>node.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))),true,"selected text keeps the native menu");assert.equal(await page.getByRole("menu",{name:"文件或链接操作"}).count(),0);await page.evaluate(()=>window.getSelection()!.removeAllRanges());await fileLink.focus();await page.keyboard.press("Space");await pane.getByRole("tab",{name:"hello.txt",exact:true,selected:true}).waitFor();assert.equal(await pane.getByRole("tab",{name:"hello.txt",exact:true}).getAttribute("aria-selected"),"true");
-      await fileLink.click({button:"right"});const menu=page.getByRole("menu",{name:"文件或链接操作"});await menu.getByRole("menuitem",{name:"复制文本内容",exact:true}).click();assert.equal(await page.evaluate(()=>(window as any).copied),"workspace preview");
+      await fileLink.click({button:"right"});const menu=page.getByRole("menu",{name:"文件或链接操作"});await menu.getByRole("menuitem",{name:"复制文本内容",exact:true}).click();await page.waitForFunction(()=>(window as any).copied==="workspace preview");
       await fileLink.click({button:"right"});await menu.getByRole("menuitem",{name:"复制完整路径",exact:true}).click();assert.equal(await page.evaluate(()=>(window as any).copied),join(cwd,"hello.txt").replaceAll("\\","/"));
-      const previewRoute=`**/api/files/${w.id}/preview`;await page.route(previewRoute,async route=>{await new Promise(resolve=>setTimeout(resolve,200));await route.continue();});await fileLink.evaluate(node=>(node as HTMLElement).style.cssText="position:fixed;right:8px;bottom:8px;z-index:1000");await fileLink.click({button:"right"});await menu.getByRole("menuitem",{name:"复制文本内容",exact:true}).waitFor();await page.waitForFunction(()=>{const box=document.querySelector('[role="menu"][aria-label="文件或链接操作"]')!.getBoundingClientRect();return box.right<=innerWidth-7&&box.bottom<=innerHeight-7;});await page.keyboard.press("Tab");assert.equal(await menu.count(),0);assert.notEqual(await page.evaluate(()=>document.activeElement?.getAttribute("aria-label")),"文件或链接操作");await fileLink.evaluate(node=>(node as HTMLElement).style.cssText="");await page.unroute(previewRoute);
+      const previewRoute=`**/api/files/${w.id}/preview`, metadata=Promise.withResolvers<void>();
+      await page.route(previewRoute,async route=>{await metadata.promise;await route.continue();});
+      await fileLink.evaluate(node=>(node as HTMLElement).style.cssText="position:fixed;right:8px;bottom:8px;z-index:1000");
+      await Promise.all([page.waitForRequest(previewRoute),fileLink.click({button:"right"})]);
+      assert.equal(await menu.isVisible(),false,"do not paint a partial file menu");
+      metadata.resolve();await menu.waitFor();
+      assert.deepEqual(await menu.getByRole("menuitem").allTextContents(),["在右侧预览","复制","用默认应用打开","在资源管理器打开","复制完整路径","复制文本内容"]);
+      await page.waitForFunction(()=>{const box=document.querySelector('[role="menu"][aria-label="文件或链接操作"]')!.getBoundingClientRect();return box.right<=innerWidth-7&&box.bottom<=innerHeight-7;});await page.keyboard.press("Tab");assert.equal(await menu.count(),0);assert.notEqual(await page.evaluate(()=>document.activeElement?.getAttribute("aria-label")),"文件或链接操作");await fileLink.evaluate(node=>(node as HTMLElement).style.cssText="");await page.unroute(previewRoute);
       await pane.getByRole("tab",{name:"工作区文件",exact:true}).click();await fileLink.click({button:"right"});await menu.waitFor();
       for(const name of ["在新标签中预览","用应用打开"])assert.equal(await menu.getByRole("menuitem",{name,exact:true}).count(),0);
       await menu.getByRole("menuitem",{name:"在右侧预览",exact:true}).click();await pane.getByRole("tab",{name:"hello.txt",exact:true,selected:true}).waitFor();assert.equal(await pane.getByRole("tab",{name:"hello.txt",exact:true}).count(),1,"the context menu reuses the open file preview");
@@ -834,7 +845,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       assert.deepEqual(launches.at(-1),{applicationId:"file-manager",path:join(cwd,"html").replaceAll("\\","/"),directoryOnly:true});
       await Promise.all([page.waitForResponse(previewRoute),folder.click({button:"right"})]);await menu.getByRole("menuitem",{name:"在资源管理器打开"}).waitFor();
       assert.equal(await menu.getByRole("menuitem",{name:"用默认应用打开"}).count(),0);await page.keyboard.press("Escape");
-      await page.route("**/api/applications",route=>route.fulfill({json:[{id:"file-manager",name:"文件资源管理器"},{id:"vscode",name:"VS Code"},{id:"cursor",name:"Cursor"}]}));
+      let appQueries=0;page.on("request",request=>{if(new URL(request.url()).pathname==="/api/applications")appQueries++;});
       await page.evaluate(()=>localStorage.setItem("pi-desk.open-file-with","cursor"));
       const filePath=join(cwd,"hello.txt").replaceAll("\\","/");
       const copyRoute=`**/api/files/${w.id}/copy`;
@@ -852,6 +863,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await Promise.all([page.waitForResponse(`**/api/workspaces/${w.id}/open`),menu.getByRole("menuitem",{name:"在资源管理器打开",exact:true}).click()]);
       assert.deepEqual(launches.at(-1),{applicationId:"file-manager",path:filePath});
       assert.equal(await page.evaluate(()=>localStorage.getItem("pi-desk.open-file-with")),"cursor");
+      assert.equal(appQueries,0,"chat and tree menus reuse the application list");
       await pane.getByRole("button",{name:"隐藏目录树",exact:true}).click();
       await page.getByRole("button",{name:"二进制",exact:true}).click({button:"right"});await menu.getByText("此文件格式暂不支持预览",{exact:true}).waitFor();assert.equal(await menu.getByRole("menuitem",{name:"复制文本内容",exact:true}).count(),0);await page.keyboard.press("Escape");
       const web=page.getByRole("link",{name:"网页",exact:true}),before=(await request("/browser")).data.tabs.length;await web.click();await pane.getByRole("tab",{name:"Sidebar fixture",exact:true}).waitFor();assert.equal((await request("/browser")).data.tabs.length,before,"normal URL clicks reuse the managed browser tab");
@@ -1365,6 +1377,10 @@ test("Windows open-with: installed apps, visible launch, PowerShell cwd and star
     assert.equal(launches.at(-1).options.env.PI_DESK_COPY_PATH,file);
     assert.match(launches.at(-1).args.at(-1),/Set-Clipboard -LiteralPath \$env:PI_DESK_COPY_PATH/);
     const apps=await request("/applications");assert.deepEqual(apps.map((app:any)=>app.id),["file-manager","cursor","gitbash","powershell"]);assert.ok(apps.every((app:any)=>!("command" in app)));
+    await unlink(paths[1]);
+    assert.deepEqual(await request("/applications"),apps);
+    assert.ok(!(await request("/applications?refresh=1")).some((app:any)=>app.id==="cursor"));
+    await writeFile(paths[1],"");await request("/applications?refresh=1");
     for(const id of ["cursor","gitbash","powershell"]){assert.equal((await request("/workspaces/fixture/open",{applicationId:id})).opened,true);const last=launches.at(-1);assert.equal(last.options.cwd,cwd);assert.equal(last.options.windowsHide,false);assert.equal(last.options.env.ELECTRON_RUN_AS_NODE,undefined);assert.equal(last.options.env.NODE_OPTIONS,undefined);assert.equal(last.options.env.VSCODE_IPC_HOOK_CLI,undefined);assert.deepEqual(last.args,id==="powershell"?["-NoLogo","-NoExit","-WindowStyle","Normal"]:[id==="gitbash"?"--cd="+cwd:cwd]);}
     assert.equal((await request("/workspaces/fixture/open",{applicationId:"cursor",path:"file & 'quoted',=100%.txt"})).opened,true);assert.deepEqual(launches.at(-1).args,[file]);assert.equal(launches.at(-1).options.cwd,cwd);
     assert.equal((await request("/workspaces/fixture/open",{applicationId:"cursor",path:outside})).opened,true);assert.deepEqual(launches.at(-1).args,[outside]);assert.equal(launches.at(-1).options.cwd,root);

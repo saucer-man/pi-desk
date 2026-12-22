@@ -250,7 +250,7 @@ export class RemoteManager {
 
   async git(w:Workspace,cwd:string,args:string[],signal?:AbortSignal){const result=await this.shell(w,"git "+args.map(quote).join(" "),{cwd,signal});if(result.exitCode!==0)throw Error(result.output||"远端 Git 执行失败");return result.output.trim();}
   async worktreePath(w:Workspace,id:string){await this.connect(w);if(!/^[a-f0-9-]{36}$/.test(id))throw Error("worktree ID 无效");return posix.join(this.homes.get(w.id)!,".pi/desk/worktrees",id);}
-  async files(w:Workspace,requested:string,query:string|null=null){
+  async files(w:Workspace,requested:string,query:string|null=null,contextMenu=false){
     if(query!==null){
       if(query.length>200)throw Error("搜索内容过长");const result=await this.operation(w,"search.find",{path:".",pattern:"**/*",limit:2000});
       const words=query.toLowerCase().split(/\s+/).filter(Boolean),matches=result.value.paths.filter((path:string)=>words.every(word=>{let index=0;for(const char of path.toLowerCase())if(char===word[index])index++;return index===word.length;}));
@@ -262,10 +262,12 @@ export class RemoteManager {
     }
     const path=this.logical(w.path,requested||"."),info=(await this.operation(w,"file.stat",{path})).value;
     if(info.kind==="directory"){
+      if(contextMenu)return {path,entries:[]};
       const listing=(await this.operation(w,"file.list",{path})).value;
       return {path:path==="."?"":path,entries:listing.entries.filter((entry:any)=>entry.kind!=="symlink").map((entry:any)=>({name:posix.basename(entry.path),directory:entry.kind==="directory",path:entry.path})).sort((a:any,b:any)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name)),truncated:listing.truncated};
     }
     if(info.kind!=="file")throw Error("仅支持远端普通文件预览");
+    if(contextMenu)return {path,name:posix.basename(path),size:info.size};
     const bytes=await this.content(w,path,w.path,true),binary=binaryPreview(path,bytes);
     const metadata={path,name:posix.basename(path),size:bytes.length};
     if(binary)return {...metadata,...binary};
