@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent, ProxyAgent, fetch as proxyFetch } from "undici";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -15,7 +15,7 @@ import { Type } from "typebox";
 import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type SystemMessage } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
-import { Store, agentDir, deskDir, sessionRoot, subagentSessionPrefix, safeError, inside } from "./storage.ts";
+import { Store, agentDir, deskDir, sessionRoot, subagentSessionPrefix, safeError, inside, binaryPreview } from "./storage.ts";
 import { agentModes, modeIncludes } from "./types.ts";
 import type { AgentMode, ResourceSelection, Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole, Workspace } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
@@ -157,6 +157,19 @@ export class Runtime {
   readonly remote = new RemoteManager(this);
   readonly browser = new BrowserHost();
   readonly htmlPreviews = new Map<string,string>();
+  readonly documentPreviews = new Map<string,{workspaceId:string;root:string;remote:boolean;path:string;size:number;mtime:number;pdf:boolean}>();
+  async previewFile(w:Workspace,path:string,size:number,mtime:number){
+    const office=/\.(doc[xs]?|pptx?)$/i.test(path);
+    if(!office&&!/\.pdf$/i.test(path)){
+      const bytes=w.remote?await this.remote.content(w,path,w.path,true):await readFile(path);
+      // Keep recognizing PDFs without a .pdf suffix.
+      if(bytes.toString("ascii",0,5)!=="%PDF-")return binaryPreview(path,bytes)??bytes;
+    }
+    const token=randomUUID();
+    this.documentPreviews.set(token,{workspaceId:w.id,root:w.path,remote:!!w.remote,path,size,mtime,pdf:!office});
+    if(this.documentPreviews.size>128)this.documentPreviews.delete(this.documentPreviews.keys().next().value!);
+    return office?{officeUrl:`/api/office/${token}`}:{pdfUrl:`/api/pdf/${token}`};
+  }
   readonly scheduler = new Scheduler(this);
   readonly live = new Map<string, Live>();
   readonly creating = new Map<string, Promise<Live>>();

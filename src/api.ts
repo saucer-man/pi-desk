@@ -8,11 +8,11 @@ import { pathToFileURL } from "node:url";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { delimiter, isAbsolute, dirname } from "node:path";
-import { statSync } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
 import { Runtime, defaultPreamble, LLAMA_PROVIDER_ID, DEFAULT_LLAMA_SERVER_URL } from "./runtime.ts";
 import { openExternal } from "./browser.ts";
 import { versions, sdkVersion, latestRelease } from "./maintenance.ts";
-import { agentDir, deskDir, directory, inside, safeError, binaryPreview } from "./storage.ts";
+import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
 import { git, delegate } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, modelCapabilities, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
 import { agentModes, maxRequestBytes, type ChatMessage, type ServerEvent, type SessionSnapshot, type Workspace } from "./types.ts";
@@ -695,6 +695,45 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const paths:string[]=[];for(const file of data.files){const path=join(folder,file.name);await writeFile(path,Buffer.from(file.data,"base64"),{flag:"wx"});paths.push(path);}
     json(res,{paths});return;
   }
+  if((resource==="office"||resource==="pdf")&&id&&(method==="GET"||method==="HEAD")){
+    const file=runtime.documentPreviews.get(id);
+    if(!file||file.pdf!==(resource==="pdf")){res.writeHead(404).end();return;}
+    const w=workspace(runtime,file.workspaceId),{path,size,mtime}=file;
+    if(w.path!==file.root||!!w.remote!==file.remote){res.writeHead(410).end();return;}
+    if(!w.remote){
+      const info=await stat(path);
+      if(!info.isFile()||info.size!==size||info.mtimeMs!==mtime||await realpath(path)!==path){res.writeHead(410).end();return;}
+    }
+    res.setHeader("Accept-Ranges","bytes");
+    res.setHeader("Content-Type",file.pdf?"application/pdf":"application/octet-stream");
+    if(file.pdf){
+      res.setHeader("X-Frame-Options","SAMEORIGIN");
+      res.setHeader("Content-Disposition",`inline; filename*=UTF-8''${encodeURIComponent(basename(path)).replace(/'/g,"%27")}`);
+    }
+    let start=0,end=size-1;
+    const range=req.headers.range;
+    if(range){
+      const match=/^bytes=(\d*)-(\d*)$/i.exec(range);
+      if(match?.[1]){
+        start=Number(match[1]);
+        if(match[2])end=Math.min(end,Number(match[2]));
+      }else if(match?.[2])start=Math.max(0,size-Number(match[2]));
+      else start=size;
+      if(start>end){res.writeHead(416,{"Content-Range":`bytes */${size}`}).end();return;}
+      res.setHeader("Content-Range",`bytes ${start}-${end}/${size}`);
+    }
+    res.writeHead(range?206:200,{"Content-Length":end-start+1});
+    if(method==="HEAD"||!size){res.end();return;}
+    async function* remoteBytes(){
+      for(let offset=start;offset<=end;){
+        const length=Math.min(1024*1024,end-offset+1);
+        yield await runtime.remote.content(w,path,w.path,false,{offset,length,modTimeMillis:mtime});
+        offset+=length;
+      }
+    }
+    await pipeline(w.remote?remoteBytes():createReadStream(path,{start,end}),res);
+    return;
+  }
   if (resource === "files" && id && (method === "GET"&&!action || method === "POST"&&action==="preview")) {
     const w=workspace(runtime,id),data=method==="POST"?await body(req):undefined;
     const requested=data?text(data.path):url.searchParams.get("path")||".";
@@ -707,8 +746,8 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if(!info.isFile())throw new Error("仅支持普通文件预览");
     const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size,canCopy:data?.contextMenu&&localRequest(req)};
     if(data?.contextMenu){json(res,metadata);return;}
-    const content=await readFile(path),binary=binaryPreview(path,content);
-    if(binary){json(res,{...metadata,...binary});return;}
+    const content=await runtime.previewFile(w,path,info.size,info.mtimeMs);
+    if(!Buffer.isBuffer(content)){json(res,{...metadata,...content});return;}
     try{const text=new TextDecoder("utf-8",{fatal:true}).decode(content);if(text.includes("\0"))throw new Error();let html:string|undefined;if(/\.html?$/i.test(path)){const token=[...runtime.htmlPreviews].find(([,file])=>file===path)?.[0]||randomUUID();runtime.htmlPreviews.set(token,path);if(runtime.htmlPreviews.size>128)runtime.htmlPreviews.delete(runtime.htmlPreviews.keys().next().value!);html=`/preview/${token}/${encodeURIComponent(basename(path))}`;}json(res,{...metadata,text,html});}catch{json(res,{...metadata,unsupported:"此文件格式暂不支持预览"});}return;
   }
   if (resource === "git" && id && method === "GET") {

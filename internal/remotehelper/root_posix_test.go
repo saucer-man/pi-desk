@@ -111,7 +111,7 @@ func TestRootManagerReadOnlyFileOperationsStayWithinRoot(t *testing.T) {
 		t.Fatalf("read=%#v err=%v", read, err)
 	}
 	digest := sha256.Sum256([]byte(content))
-	full, fullBlob, err := manager.Content(context.Background(), opened.Handle, "notes.txt", nil)
+	full, fullBlob, err := manager.Content(context.Background(), FileRequest{RootHandle: opened.Handle, Path: "notes.txt"}, nil)
 	if err != nil || full.SHA256 != hex.EncodeToString(digest[:]) || string(fullBlob) != content {
 		t.Fatalf("content=%#v blob=%q err=%v", full, fullBlob, err)
 	}
@@ -130,7 +130,7 @@ func TestRootManagerReadOnlyFileOperationsStayWithinRoot(t *testing.T) {
 	if _, err := manager.Hash(context.Background(), opened.Handle, "pipe"); !errors.Is(err, ErrFileUnsupported) {
 		t.Fatalf("special file hash error=%v", err)
 	}
-	if _, _, err := manager.Content(context.Background(), opened.Handle, "outside-link", nil); err == nil {
+	if _, _, err := manager.Content(context.Background(), FileRequest{RootHandle: opened.Handle, Path: "outside-link"}, nil); err == nil {
 		t.Fatal("content followed symlink outside root")
 	}
 	if _, _, err := manager.Image(context.Background(), opened.Handle, "outside-link"); err == nil {

@@ -1,19 +1,54 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { DocViewer } from "@p10node/office-engine";
 import { zhCn } from "@p10node/office-engine/locales/zh-cn";
 import workerUrl from "@p10node/office-engine/worker?url";
 import { t } from "./i18n";
-import { previewBytes } from "./store";
+import { PageControls } from "./ui";
 import css from "./App.module.css";
 
 const worker = () => new Worker(workerUrl, {type:"module"});
 
-export default function OfficePreview({name,base64}:{name:string;base64:string}) {
+export default function OfficePreview({name,url}:{name:string;url:string}) {
   const [failed,setFailed]=useState(false);
-  const file=useMemo(()=>new File([previewBytes(base64)],name.replace(/\.docs$/i,".docx")),[name,base64]);
+  const [deck,setDeck]=useState<{count:number;w:number;h:number}>(),[page,setPage]=useState(1);
+  const root=useRef<HTMLDivElement>(null),go=useRef<(n:number)=>void>(()=>{});
+  useLayoutEffect(()=>{
+    const scroll=root.current?.querySelector<HTMLElement>(".de-scroll"),slides=scroll?.firstElementChild as HTMLElement|null;
+    if(!deck?.count||!scroll||!slides)return;
+    // Align to the top even when several slides fit. Subscribing to the engine's outline scans every slide.
+    const {count,w,h}=deck;
+    scroll.style.setProperty("--inset",18-9*w/h+"px");
+    let pitch=0,current=1,layoutHeight="";
+    const update=()=>{
+      // Zoom can clamp scrollTop before the new slide positions are measured.
+      if(!pitch||slides.style.height!==layoutHeight)return;
+      current=Math.min(count,Math.max(1,1+Math.round(scroll.scrollTop/pitch)));
+      setPage(current);
+    };
+    go.current=n=>{current=n;scroll.scrollTop=(n-1)*pitch;setPage(n);};
+    const resize=new ResizeObserver(()=>{
+      // The engine uses a 24px inset and gap. Expand each fitted slide by 9px above and below
+      // without changing its centre or the positions used by the virtual scroller.
+      layoutHeight=slides.style.height;
+      pitch=(parseFloat(layoutHeight)-24)/count;
+      const height=pitch-24,fit=Math.abs(height*w/h+48-scroll.clientWidth)<1;
+      const inset=fit?9:18;
+      slides.style.setProperty("--slide-scale",String(fit?1+18/height:1));
+      slides.style.marginTop=-inset+"px";
+      slides.style.marginBottom=Math.max(-inset,scroll.clientHeight-pitch-24+inset)+"px";
+      go.current(current);
+    });
+    resize.observe(scroll);
+    resize.observe(slides);
+    scroll.addEventListener("scroll",update);
+    return ()=>{resize.disconnect();scroll.removeEventListener("scroll",update);};
+  },[deck,failed]);
   if(failed)return <p className={css["file-error"]} role="alert">{t("无法读取此 Office 文件，请检查文件是否损坏或已加密。")}</p>;
-  return <DocViewer src={file} worker={worker} style={{height:"100%"}} strings={document.documentElement.lang==="en"?undefined:zhCn}
+  return <div ref={root} className={deck?css["ppt-reader"]:undefined} style={{height:"100%"}}>
+    {deck&&<div className={css["pdf-toolbar"]} role="toolbar" aria-label={name}><PageControls page={page} count={deck.count} go={n=>go.current(n)}/></div>}
+    <DocViewer src={url} name={name.replace(/\.docs$/i,".docx")} worker={worker} toolbar={false} style={{height:"100%"}} strings={document.documentElement.lang==="en"?undefined:zhCn}
     theme={document.documentElement.classList.contains("dark")?"dark":"light"}
     allowEdit={false} allowSave={false} allowDownload={false} fileMenu={false} allowOpen={false} thumbnails={false} comments={false} captureSelectAll={false}
-    onError={()=>setFailed(true)}/>;
+    onLoad={client=>setDeck(client.info.pptx)} onError={()=>setFailed(true)}/>
+  </div>;
 }

@@ -327,6 +327,14 @@ button.settings-list-row{width:100%;padding-right:16px;border:0;background:trans
 .image-preview>img{display:block;max-width:100%;max-height:100%;object-fit:contain}
 .pdf-preview{display:block;width:100%;height:100%;min-height:320px;border:0}.file-content:has(>iframe[sandbox]){background:#fff;color-scheme:light}
 .pdf-reader{position:relative;height:100%;background:#525659;color-scheme:dark}
+.ppt-reader{display:flex;flex-direction:column;overflow:hidden}
+.ppt-reader>.pdf-toolbar{flex:none;height:36px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);border-bottom:1px solid var(--dsw-alias-border-l3)}
+.ppt-reader>.pdf-toolbar input,.ppt-reader>.pdf-toolbar button:enabled:hover{background:var(--dsw-alias-bg-layer-2)}
+.ppt-reader :global(.de-root){min-height:0;overflow:hidden}
+/* office-engine reserves 24px on each side. Keep 6px and the scrollbar inside the pane. */
+.ppt-reader :global(.de-scroll){margin-left:calc(-2 * var(--inset));overflow-anchor:none}
+.ppt-reader :global(.de-scroll)>div{margin-left:var(--inset);width:auto!important}
+.ppt-reader :global(.de-slide-frame){scale:var(--slide-scale)}
 .pdf-pages{position:absolute;inset:44px 0 0;overflow:auto;overflow-anchor:none}
 .pdf-pages [data-page-number]{box-sizing:content-box}
 .pdf-pages [data-page-number][aria-current=page]:not(:only-child){box-shadow:-3px 0 #8cc6ff}

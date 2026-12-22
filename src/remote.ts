@@ -11,7 +11,7 @@ import {StringDecoder} from "node:string_decoder";
 import type {WebSocket} from "ws";
 import type {Runtime} from "./runtime.ts";
 import type {Workspace} from "./types.ts";
-import {binaryPreview,deskDir,safeError} from "./storage.ts";
+import {deskDir,safeError} from "./storage.ts";
 import {importRemoteHistory} from "./remote-history.ts";
 
 export const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
@@ -228,13 +228,13 @@ export class RemoteManager {
     const result=posix.normalize(value||".");if(posix.isAbsolute(result)||result===".."||result.startsWith("../"))throw Error("路径超出远端工作区");return result;
   }
   async operation(w:Workspace,method:string,data:Record<string,unknown>,options:Parameters<HelperConnection["request"]>[2]={},cwd=w.path){const connection=await this.connect(w);const run=(root:any)=>connection.call(method,{...data,rootHandle:root.handle},options);return cwd===w.path?run(await connection.root(cwd)):connection.usingRoot(cwd,run,options.signal);}
-  async content(w:Workspace,path:string,cwd=w.path,preview=false){
+  async content(w:Workspace,path:string,cwd=w.path,preview=false,range?:{offset:number;length:number;modTimeMillis:number}){
     const chunks:Buffer[]=[];
-    const reply=await this.operation(w,"file.content",{path:this.logical(cwd,path),preview},preview?{
+    const reply=await this.operation(w,"file.content",{path:this.logical(cwd,path),preview,...range},preview?{
       timeout:300000,event:(method,_data,blob)=>{if(method==="file.chunk")chunks.push(blob);}
     }:{},cwd);
     const bytes=preview?Buffer.concat(chunks):reply.blob;
-    if(reply.value.size!==bytes.length||reply.value.sha256!==createHash("sha256").update(bytes).digest("hex"))throw Error("远端文件内容校验失败");
+    if(range&&range.length!==bytes.length||reply.value.size!==bytes.length||reply.value.sha256!==createHash("sha256").update(bytes).digest("hex"))throw Error("远端文件内容校验失败");
     return bytes;
   }
   async context(w:Workspace,cwd=w.path){
@@ -267,10 +267,11 @@ export class RemoteManager {
       return {path:path==="."?"":path,entries:listing.entries.filter((entry:any)=>entry.kind!=="symlink").map((entry:any)=>({name:posix.basename(entry.path),directory:entry.kind==="directory",path:entry.path})).sort((a:any,b:any)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name)),truncated:listing.truncated};
     }
     if(info.kind!=="file")throw Error("仅支持远端普通文件预览");
-    if(contextMenu)return {path,name:posix.basename(path),size:info.size};
-    const bytes=await this.content(w,path,w.path,true),binary=binaryPreview(path,bytes);
-    const metadata={path,name:posix.basename(path),size:bytes.length};
-    if(binary)return {...metadata,...binary};
+    const metadata={path,name:posix.basename(path),size:info.size};
+    if(contextMenu)return metadata;
+    const bytes=await this.runtime.previewFile(w,path,info.size,info.modTimeMillis);
+    if(!Buffer.isBuffer(bytes))return {...metadata,...bytes};
+    metadata.size=bytes.length;
     try{const text=new TextDecoder("utf-8",{fatal:true}).decode(bytes);if(text.includes("\0"))throw Error();return {...metadata,text};}catch{return {...metadata,unsupported:"此文件格式暂不支持预览"};}
   }
   async terminal(w:Workspace,socket:WebSocket){

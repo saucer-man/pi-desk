@@ -425,7 +425,7 @@ func (server *Server) handleRequest(request *helperRequest, frame remoteprotocol
 						if request.Preview {
 							preview = previewWriter{server, envelope}
 						}
-						response, blob, operationErr = server.roots.Content(ctx, request.RootHandle, request.Path, preview)
+						response, blob, operationErr = server.roots.Content(ctx, request, preview)
 					}
 					if operationErr == nil {
 						return requestTerminal{value: response, blob: blob, release: release}

@@ -647,7 +647,20 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   assert.equal((await request(`/files/${w.id}/copy`,{path:"."})).status,400);
   assert.match((await request("/files/ssh-menu/copy",{path:"hello.txt"})).data.error,/本机文件/);
   await writeFile(join(cwd,"unsupported.bin"),Buffer.from([0xff,0,1]));assert.match((await request(`/files/${w.id}/preview`,{path:"unsupported.bin"})).data.unsupported,/暂不支持/);
-  await writeFile(join(cwd,"sample.pdf"),"%PDF-1.4\npreview fixture");assert.equal(Buffer.from((await request(`/files/${w.id}/preview`,{path:"sample.pdf"})).data.pdf,"base64").toString(),"%PDF-1.4\npreview fixture");
+  for(const path of ["sample.pdf","报告.PDF","no-extension"]){
+    const content="%PDF-1.4\npreview fixture";
+    await writeFile(join(cwd,path),content);
+    const {data}=await request(`/files/${w.id}/preview`,{path});
+    assert.match(data.pdfUrl,/^\/api\/pdf\//);assert.ok(!("pdf" in data));
+    const url=origin+data.pdfUrl;
+    assert.equal((await fetch(url)).status,401);
+    const part=await authenticatedFetch(url,{headers:{Range:"bytes=0-4"}});
+    assert.equal(part.status,206);assert.equal(part.headers.get("content-type"),"application/pdf");
+    assert.equal(part.headers.get("x-frame-options"),"SAMEORIGIN");
+    assert.equal(part.headers.get("content-range"),`bytes 0-4/${content.length}`);
+    assert.equal(await part.text(),"%PDF-");
+    assert.equal(await (await authenticatedFetch(url)).text(),content);
+  }
   for(const path of ["hello.txt","sample.pdf","unsupported.bin"]){
     const {data}=await request(`/files/${w.id}/preview`,{path,contextMenu:true});
     assert.deepEqual(data,{path,name:path,size:(await stat(join(cwd,path))).size,canCopy:true});
@@ -655,7 +668,22 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
   for(const ext of ["DOC","docs","docx","ppt","PPTX"]){
     const path="preview."+ext,bytes=Buffer.from([0xd0,0xcf,0x11,0xe0,0,0xff]);
     await writeFile(join(cwd,path),bytes);
-    assert.equal((await request(`/files/${w.id}/preview`,{path})).data.office,bytes.toString("base64"));
+    const data=(await request(`/files/${w.id}/preview`,{path})).data;
+    assert.ok(!("office" in data));assert.match(data.officeUrl,/^\/api\/office\//);
+    if(ext!=="PPTX")continue;
+    const url=origin+data.officeUrl,part=(Range:string)=>authenticatedFetch(url,{headers:{Range}});
+    assert.equal((await fetch(url)).status,401);
+    const head=await authenticatedFetch(url,{method:"HEAD"});
+    assert.equal(head.headers.get("accept-ranges"),"bytes");assert.equal(head.headers.get("content-length"),"6");
+    assert.deepEqual(Buffer.from(await (await authenticatedFetch(url)).arrayBuffer()),bytes);
+    for(const range of ["bytes=2-5","bytes=2-","bytes=-4","bytes=2-99"]){
+      const response=await part(range);
+      assert.equal(response.status,206);assert.equal(response.headers.get("content-range"),"bytes 2-5/6");
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes.subarray(2));
+    }
+    for(const range of ["bytes=6-","bytes=4-1","bytes=-0","bytes=0-1,3-4"])assert.equal((await part(range)).status,416);
+    await appendFile(join(cwd,path),"changed");
+    assert.equal((await part("bytes=0-1")).status,410);
   }
   const largeText="a".repeat(2*1024*1024)+"末尾";
   await writeFile(join(cwd,"large.txt"),largeText);
@@ -754,6 +782,13 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
     try{
       await page.setContent('<p style="break-after:page">First page</p><p>Second page</p>');
       await page.pdf({path:join(cwd,"sample.pdf")});
+      const {CFB}=await import("xlsx"),deck=CFB.utils.cfb_new(),slides=[1,2,3,4,5];
+      const add=(path:string,xml:string)=>CFB.utils.cfb_add(deck,path,Buffer.from(xml));
+      add("ppt/presentation.xml",`<p:presentation><p:sldIdLst>${slides.map(i=>`<p:sldId id="${255+i}" r:id="rId${i}"/>`).join("")}</p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>`);
+      add("ppt/_rels/presentation.xml.rels",`<Relationships>${slides.map(i=>`<Relationship Id="rId${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i}.xml"/>`).join("")}</Relationships>`);
+      for(const i of slides)add(`ppt/slides/slide${i}.xml`,"<p:sld><p:cSld><p:spTree/></p:cSld></p:sld>");
+      CFB.utils.cfb_add(deck,"ppt/media/video.mp4",Buffer.alloc(2*1024*1024));
+      await writeFile(join(cwd,"slides.pptx"),CFB.write(deck,{type:"buffer",fileType:"zip"}));
       await request(`/sessions/${linked.id}/prompt`,{text:`[文件](hello.txt) [网页](http://127.0.0.1:${modelPort}/sidebar) [缺失文件](missing.txt) [HTML](html/index.html) [二进制](unsupported.bin) [重定向](http://127.0.0.1:${modelPort}/redirect) 和 \`hello.txt\` [目录](html) ./html/index.html \`http://127.0.0.1:${modelPort}/sidebar\``});
       for(let i=0;i<60&&(await request(`/sessions/${linked.id}`)).data.record.status==="running";i++)await new Promise(resolve=>setTimeout(resolve,50));
       await page.addInitScript(id=>{if(window!==window.top)return;localStorage.setItem("pi-desk.active",id);localStorage.setItem("pi-desk.inspector","false");},session.id);
@@ -823,7 +858,10 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await pane.getByRole("button",{name:"large.txt",exact:true}).click();
       assert.equal(await pane.getByRole("tabpanel",{name:"large.txt"}).locator("code").evaluate(el=>el.textContent?.endsWith("末尾")),true);
       await pane.getByRole("button",{name:"关闭 large.txt",exact:true}).click();
+      const pdfRequest=page.waitForResponse(r=>r.url().includes("/api/pdf/"));
       await pane.getByRole("button",{name:"sample.pdf",exact:true}).click();
+      const pdfPart=await pdfRequest;
+      assert.equal(pdfPart.status(),206);assert.match(pdfPart.request().headers().range,/^bytes=0-/);
       const prev=pane.getByRole("button",{name:"上一页"}),next=pane.getByRole("button",{name:"下一页"}),number=pane.getByRole("textbox",{name:"页码"});
       assert.ok(await prev.isDisabled());await next.click();
       await pane.locator('[data-page-number="2"][aria-current="page"] canvas').first().waitFor();
@@ -832,8 +870,22 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await pane.locator('[data-page-number="1"] canvas').first().click({force:true});
       await page.keyboard.press("Control+f");await query.fill("Second page");
       await findFile.getByText("1 / 1").waitFor();assert.equal(await number.inputValue(),"2");
+      const [download]=await Promise.all([page.waitForEvent("download"),pane.getByRole("link",{name:"下载文件"}).click()]);
+      assert.equal(download.suggestedFilename(),"sample.pdf");
+      assert.deepEqual(await readFile(await download.path()),await readFile(join(cwd,"sample.pdf")));
       await pane.getByRole("button",{name:"关闭 sample.pdf",exact:true}).click();
       await findFile.waitFor({state:"detached"});
+      const ranges:number[]=[];
+      page.on("response",r=>{if(r.url().includes("/api/office/"))ranges.push(Number(r.headers()["content-length"]));});
+      await pane.getByRole("button",{name:"slides.pptx",exact:true}).click();
+      await number.waitFor();assert.ok(await prev.isDisabled());
+      assert.equal(await pane.locator(".de-bar").count(),0);
+      await next.click();assert.equal(await number.inputValue(),"2");
+      await number.fill("5");await number.press("Enter");await pane.locator('[data-slide="5"]').waitFor();
+      assert.ok(await next.isDisabled());
+      await prev.click();assert.equal(await number.inputValue(),"4");
+      assert.ok(ranges.length>0&&ranges.reduce((sum,n)=>sum+n,0)<2*1024*1024);
+      await pane.getByRole("button",{name:"关闭 slides.pptx",exact:true}).click();
       await fileLink.click();await pane.getByRole("tab",{name:"hello.txt",selected:true}).waitFor();
       const launches:any[]=[];await page.route(`**/api/workspaces/${w.id}/open`,async route=>{
         const data=route.request().postDataJSON();

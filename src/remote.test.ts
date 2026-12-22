@@ -87,9 +87,17 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   await assert.rejects(runtime.remote.files(w,"~/remote.xlsx"),/路径超出远端工作区/);
   await writeFile(join(project,"slides.pptx"),workbook);
   assert.deepEqual(await runtime.remote.files(w,"slides.pptx",null,true),{path:"slides.pptx",name:"slides.pptx",size:workbook.length});
-  assert.equal((await runtime.remote.files(w,"slides.pptx")).office,workbook.toString("base64"));
+  const {officeUrl}=await runtime.remote.files(w,"slides.pptx");
+  assert.match(officeUrl,/^\/api\/office\//);
+  const preview=runtime.documentPreviews.get(officeUrl.split("/").pop()!)!;
+  assert.deepEqual(await runtime.remote.content(w,preview.path,w.path,false,{offset:5,length:10,modTimeMillis:preview.mtime}),workbook.subarray(5,15));
   const largeText="a".repeat(16*1024*1024-1)+"跨块末尾";
   await writeFile(join(project,"large.txt"),largeText);
+  await writeFile(join(project,"large.PDF"),"%PDF-"+largeText);
+  const pdf=await runtime.remote.files(w,"large.PDF");
+  assert.match(pdf.pdfUrl,/^\/api\/pdf\//);assert.ok(!("pdf" in pdf));
+  const document=runtime.documentPreviews.get(pdf.pdfUrl.split("/").pop()!)!;
+  assert.equal((await runtime.remote.content(w,document.path,w.path,false,{offset:document.size-6,length:6,modTimeMillis:document.mtime})).toString(),"末尾");
   assert.equal((await runtime.remote.files(w,"large.txt")).text,largeText);
   await assert.rejects(runtime.remote.content(w,"large.txt"),/REMOTE_OUTPUT_LIMIT/);
   assert.match(JSON.stringify(await invoke("bash",{command:"sleep 0.1; printf timeout-seconds-ok",timeout:2})),/timeout-seconds-ok/);

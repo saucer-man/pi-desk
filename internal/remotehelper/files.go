@@ -47,6 +47,9 @@ type FileRequest struct {
 	RootHandle string `json:"rootHandle"`
 	Path       string `json:"path"`
 	Preview    bool   `json:"preview,omitempty"`
+	Offset     int64  `json:"offset,omitempty"`
+	Length     int64  `json:"length,omitempty"`
+	ModTime    int64  `json:"modTimeMillis,omitempty"`
 }
 
 type FileReadRequest struct {
@@ -329,7 +332,8 @@ func imageMIME(content []byte) string {
 	}
 }
 
-func (manager *rootManager) Content(ctx context.Context, handle, logicalPath string, preview io.Writer) (FileContentResponse, []byte, error) {
+func (manager *rootManager) Content(ctx context.Context, request FileRequest, preview io.Writer) (FileContentResponse, []byte, error) {
+	handle, logicalPath := request.RootHandle, request.Path
 	if err := ctx.Err(); err != nil {
 		return FileContentResponse{}, nil, err
 	}
@@ -349,22 +353,31 @@ func (manager *rootManager) Content(ctx context.Context, handle, logicalPath str
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
 		return FileContentResponse{}, nil, ErrFileUnsupported
 	}
+	size := info.Size()
+	var source io.Reader = io.LimitReader(file, size+1)
+	if request.Length != 0 || request.Offset != 0 {
+		if request.Offset < 0 || request.Length <= 0 || request.Length > size-request.Offset || request.ModTime != info.ModTime().UnixMilli() {
+			return FileContentResponse{}, nil, ErrFileInvalidPath
+		}
+		size = request.Length
+		source = io.NewSectionReader(file, request.Offset, size)
+	}
 	var content bytes.Buffer
 	if preview == nil {
-		if info.Size() > maxReadableFileBytes {
+		if size > maxReadableFileBytes {
 			return FileContentResponse{}, nil, ErrFileOutputLimit
 		}
 		preview = &content
 	}
 	digest := sha256.New()
-	written, err := io.Copy(io.MultiWriter(preview, digest), io.LimitReader(&contextReader{ctx: ctx, reader: file}, info.Size()+1))
+	written, err := io.Copy(io.MultiWriter(preview, digest), &contextReader{ctx: ctx, reader: source})
 	if err != nil {
 		if isContextError(err) {
 			return FileContentResponse{}, nil, err
 		}
 		return FileContentResponse{}, nil, ErrFileUnsupported
 	}
-	if written != info.Size() {
+	if written != size {
 		return FileContentResponse{}, nil, ErrFileOutputLimit
 	}
 	return FileContentResponse{Path: logicalPath, Size: written, SHA256: hex.EncodeToString(digest.Sum(nil))}, content.Bytes(), nil

@@ -62,7 +62,7 @@ type rootCapabilityManager interface {
 	List(context.Context, string, string) (FileListResponse, error)
 	Read(context.Context, FileReadRequest) (FileReadResponse, error)
 	Image(context.Context, string, string) (FileImageResponse, []byte, error)
-	Content(context.Context, string, string, io.Writer) (FileContentResponse, []byte, error)
+	Content(context.Context, FileRequest, io.Writer) (FileContentResponse, []byte, error)
 	Hash(context.Context, string, string) (FileHashResponse, error)
 	Write(context.Context, FileWriteRequest, []byte) (FileWriteResponse, error)
 	Mkdir(context.Context, FileMkdirRequest) (FileMkdirResponse, error)

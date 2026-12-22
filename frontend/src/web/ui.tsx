@@ -7,6 +7,17 @@ import { useModalLayer, isBehindModal } from "./dsh/useModalLayer";
 import { X, Check, ChevronDown, ArrowLeft } from "./icons";
 import css from "./ui.module.css";
 
+export function PageControls({page,count,go}:{page:number;count:number;go:(n:number)=>void}){
+  return <>
+    <button aria-label={t("上一页")} title={t("上一页")} disabled={page===1} onClick={()=>go(page-1)}><ChevronDown size={19} style={{transform:"rotate(180deg)"}}/></button>
+    <input key={page} aria-label={t("页码")} inputMode="numeric" defaultValue={page} onFocus={e=>e.target.select()}
+      onKeyDown={e=>{if(e.key==="Escape")e.currentTarget.value=String(page);if(e.key==="Enter"||e.key==="Escape")e.currentTarget.blur();}}
+      onBlur={e=>{const n=Number(e.target.value);if(Number.isInteger(n)&&n>=1&&n<=count&&n!==page)go(n);e.target.value=String(page);}}/>
+    <span>/ {count}</span>
+    <button aria-label={t("下一页")} title={t("下一页")} disabled={page===count} onClick={()=>go(page+1)}><ChevronDown size={19}/></button>
+  </>;
+}
+
 export const Button=forwardRef<HTMLButtonElement,ButtonHTMLAttributes<HTMLButtonElement>&{variant?:"default"|"ghost"|"outline"|"secondary"|"destructive";size?:"default"|"sm"|"icon"}>(function Button({variant="default",size="default",className,...props},ref){return <button type="button" ref={ref} data-slot="button" className={clsx(css.button,css[variant],size==="default"?undefined:css[size],className)} {...props}/>;});
 export const Input=forwardRef<HTMLInputElement,InputHTMLAttributes<HTMLInputElement>>(function Input({className,...props},ref){return <input ref={ref} className={clsx(css.input,className)} {...props}/>;});
 export const Textarea=forwardRef<HTMLTextAreaElement,TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea({className,...props},ref){return <textarea ref={ref} className={clsx(css.input,css.textarea,className)} {...props}/>;});
