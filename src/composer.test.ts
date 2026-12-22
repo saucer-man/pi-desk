@@ -947,6 +947,13 @@ test("composer: project file search, references, file paste, reasoning sync and 
       assert.equal(await pane.getByRole("alert").count(),0);
       await doc.click();fail=false;await pane.getByRole("button",{name:"重试"}).click();await pane.getByText("fixture content",{exact:true}).first().waitFor();
       assert.deepEqual(reads,["src/app.tsx","docs/app.tsx","docs/app.tsx"]);
+      await tab.reload();await pane.getByText("fixture content",{exact:true}).first().waitFor();
+      assert.equal(reads.length,4,"a normal reload restores the file");
+      await tab.addInitScript(id=>sessionStorage.setItem("pi-desk.preview."+id,"src/app.tsx"),workspace.id);
+      await tab.reload();await pane.getByRole("alert").getByText(/上次预览意外中断/).waitFor();
+      assert.equal(reads.length,4,"an interrupted preview must not restart automatically");
+      await pane.getByRole("button",{name:"重试"}).click();await pane.getByText("fixture content",{exact:true}).first().waitFor();
+      assert.equal(reads.length,5);
     }finally{await tab.close();}
   });
   await t.test("Excel previews show formatted values, formulas, merged cells and bounded worksheets",async()=>{

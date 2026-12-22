@@ -573,6 +573,7 @@ const english: Record<string, string> = {
   "隐藏目录树": "Hide file tree",
   "显示目录树": "Show file tree",
   "无法预览文件：": "Cannot preview file: ",
+  "上次预览意外中断，已暂停自动加载。": "The previous preview was interrupted. Automatic loading is paused.",
   "重试": "Retry",
   "HTML 网页预览": "HTML preview",
   "目录树": "File tree",

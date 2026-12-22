@@ -5,6 +5,7 @@ import { EventBus, LinkTarget, PDFFindController, PDFLinkService, PDFViewer } fr
 import "pdfjs-dist/web/pdf_viewer.css";
 import { ChevronDown, Download, Plus } from "./icons";
 import { t } from "./i18n";
+import { previewBytes } from "./store";
 import css from "./App.module.css";
 
 GlobalWorkerOptions.workerSrc=workerUrl;
@@ -15,7 +16,7 @@ export default function PdfPreview({base64,name,children,onViewer}:{base64:strin
   const [url,setUrl]=useState(""),[failed,setFailed]=useState(false);
   useEffect(()=>{
     if(failed)return;
-    const data=Uint8Array.from(atob(base64),c=>c.charCodeAt(0));
+    const data=previewBytes(base64);
     const url=URL.createObjectURL(new Blob([data],{type:"application/pdf"}));
     setUrl(url);
     const controller=new AbortController(),eventBus=new EventBus();

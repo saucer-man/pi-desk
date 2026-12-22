@@ -12,7 +12,7 @@ import { version } from "../../../package.json";
 import { version as piVersion } from "../../../node_modules/@earendil-works/pi-coding-agent/package.json";
 import { renderMarkdown, stableMarkdownPrefix, resolveLink, markdownText, tableMarkdown, type LinkTarget } from "./lib/links";
 import type { SheetPreview } from "./excel.worker";
-import { api, connect, useApp, CODE_THEMES, type Catalog, type LocalSubmission } from "./store";
+import { api, connect, useApp, previewBytes, CODE_THEMES, type Catalog, type LocalSubmission } from "./store";
 import { agentModes, modeIncludes, maxRequestBytes } from "../../../src/types";
 import type { AgentMode, ModeCatalog, BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftFile, DraftImage, Mode, PendingPrompt, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
 
@@ -1521,7 +1521,7 @@ type FileData={path:string;canCopy?:boolean;error?:string;html?:string;name?:str
 function inspectorLayout(id?:string){try{const saved=JSON.parse(localStorage.getItem("pi-desk.layout."+id)||"{}");return {paths:Array.isArray(saved.paths)?saved.paths.filter((p:unknown)=>typeof p==="string").slice(0,20) as string[]:[],active:typeof saved.active==="string"&&(!saved.tab||saved.tab==="files")?saved.active:"",view:saved.view==="source"?"source":"preview",expanded:Array.isArray(saved.expanded)?saved.expanded.filter((p:unknown)=>typeof p==="string").slice(0,100) as string[]:[]};}catch{return {paths:[] as string[],active:"",view:"preview",expanded:[] as string[]};}}
 const normalizeFile=(file:FileData)=>({...file,path:file.path.replace(/\\/g,"/"),entries:file.entries?.map(entry=>({...entry,path:entry.path.replace(/\\/g,"/")}))});
 function NativePdfPreview({base64}:{base64:string}){
-  const [url,setUrl]=useState("");useEffect(()=>{const url=URL.createObjectURL(new Blob([Uint8Array.from(atob(base64),c=>c.charCodeAt(0))],{type:"application/pdf"}));setUrl(url);return()=>URL.revokeObjectURL(url);},[base64]);
+  const [url,setUrl]=useState("");useEffect(()=>{const url=URL.createObjectURL(new Blob([previewBytes(base64)],{type:"application/pdf"}));setUrl(url);return()=>URL.revokeObjectURL(url);},[base64]);
   return url?<iframe className={css["pdf-preview"]} title={t("PDF 文件预览")} src={url}/>:null;
 }
 interface BrowserTab {id:string;title:string;url:string;requestedUrl?:string}
@@ -1684,11 +1684,20 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   useEffect(()=>{
     ++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);setDirectories({});setError("");setLoadingDirs([]);setPending(false);
     if(!workspace)return;
-    const saved=inspectorLayout(workspace.id),tabs=saved.paths.map(p=>({path:p.replace(/\\/g,"/"),id:localId(),version:0}));
+    const saved=inspectorLayout(workspace.id),interrupted=sessionStorage.getItem("pi-desk.preview."+workspace.id);
+    const tabs=saved.paths.map(p=>({path:p.replace(/\\/g,"/"),id:localId(),version:p===interrupted?-1:0,error:p===interrupted?t("上次预览意外中断，已暂停自动加载。"):undefined}));
     setFiles(tabs);setActive((tabs.find(f=>f.path===saved.active.replace(/\\/g,"/"))||tabs.at(-1))?.id||"");
     setFileView(saved.view);setExpanded(saved.expanded);setReady(workspace.id);
     return()=>{epoch.current++;};
   },[workspace?.id,workspace?.path]);
+  // A renderer crash skips pagehide. Leave that preview paused until an explicit retry.
+  useEffect(()=>{
+    if(!ready||panel!=="file"||!path)return;
+    const key="pi-desk.preview."+ready,clear=()=>sessionStorage.removeItem(key);
+    sessionStorage.setItem(key,path);
+    window.addEventListener("pagehide",clear);
+    return()=>{window.removeEventListener("pagehide",clear);clear();};
+  },[ready,panel,path]);
   useEffect(()=>{
     if(ready!==workspace?.id||request)return;
     if(connected&&!pending&&panel==="file"&&file?.version===0)void open(file.path);

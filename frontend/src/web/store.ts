@@ -2,6 +2,14 @@ import { t } from "./i18n.ts";
 import { useRef, useSyncExternalStore } from "react";
 import type { BrowserCapture, DraftFile, DraftImage, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
 
+export function previewBytes(base64:string) {
+  if(Uint8Array.fromBase64)return Uint8Array.fromBase64(base64);
+  // Avoid materializing an array of individual characters on older browsers.
+  const raw=atob(base64),bytes=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+  return bytes;
+}
+
 export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal, prefix?:SessionSnapshot["transcript"]): Promise<T> {
   const headers:HeadersInit|undefined = prefix ? {"X-Pi-Desk-Transcript":prefix.version+":"+prefix.length} : data === undefined ? undefined : { "Content-Type": "application/json" };
   const res = await fetch("/api" + path, { method, signal, headers, body: data === undefined ? undefined : JSON.stringify(data) });
