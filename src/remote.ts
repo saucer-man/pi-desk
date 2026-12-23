@@ -264,7 +264,7 @@ export class RemoteManager {
     if(info.kind==="directory"){
       if(contextMenu)return {path,entries:[]};
       const listing=(await this.operation(w,"file.list",{path})).value;
-      return {path:path==="."?"":path,entries:listing.entries.filter((entry:any)=>entry.kind!=="symlink").map((entry:any)=>({name:posix.basename(entry.path),directory:entry.kind==="directory",path:entry.path})).sort((a:any,b:any)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name)),truncated:listing.truncated};
+      return {path:path==="."?"":path,entries:listing.entries.filter((entry:any)=>entry.kind!=="symlink").map((entry:any)=>({name:posix.basename(entry.path),directory:entry.kind==="directory",path:entry.path,mtime:entry.modTimeMillis})).sort((a:any,b:any)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name)),truncated:listing.truncated};
     }
     if(info.kind!=="file")throw Error("仅支持远端普通文件预览");
     const metadata={path,name:posix.basename(path),size:info.size};

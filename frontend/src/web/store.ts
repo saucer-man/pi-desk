@@ -2,9 +2,14 @@ import { t } from "./i18n.ts";
 import { useRef, useSyncExternalStore } from "react";
 import type { BrowserCapture, DraftFile, DraftImage, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
 
-export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal, prefix?:SessionSnapshot["transcript"]): Promise<T> {
-  const headers:HeadersInit|undefined = prefix ? {"X-Pi-Desk-Transcript":prefix.version+":"+prefix.length} : data === undefined ? undefined : { "Content-Type": "application/json" };
+type ShowHistory = (messages:ChatMessage[],transcript?:SessionSnapshot["transcript"]) => void;
+export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal, {prefix,showHistory}:{prefix?:SessionSnapshot["transcript"];showHistory?:ShowHistory}={}): Promise<T> {
+  const headers:HeadersInit = {};
+  if (data !== undefined) headers["Content-Type"]="application/json";
+  if (prefix) headers["X-Pi-Desk-Transcript"]=prefix.version+":"+prefix.length;
+  else if (showHistory) headers.Accept="application/x-ndjson";
   const res = await fetch("/api" + path, { method, signal, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  if (showHistory && res.ok && res.headers.get("Content-Type")==="application/x-ndjson") return readTranscript(res,showHistory) as Promise<T>;
   const body = await res.json(); if (!res.ok) throw Object.assign(new Error(body.error ? t(body.error) : `HTTP ${res.status}`),{status:res.status,uncertain:body.uncertain}); return body;
 }
 export interface Catalog { globalDefault?:string; defaultProvider?: string; defaultModel?: string; models: ModelInfo[]; allModels?: ModelInfo[]; selection?:Record<string,string[]>; providers: { id: string; name: string; configured: boolean; oauth: boolean; apiKey: boolean; builtinApiKey?: boolean; builtinKeyStored?:boolean; authType?:"api_key"|"oauth" }[]; warning?: string; agentDir: string }
@@ -48,6 +53,35 @@ interface AppState {
 type Update = Partial<AppState> | ((state: AppState) => Partial<AppState>);
 // Keep recent transcripts available while the selected session catches up with the server.
 type Transcript = Pick<SessionSnapshot,"messages"|"transcript">;
+async function readTranscript(res:Response,show:ShowHistory) {
+  const reader=res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let data:Transcript|undefined, pending=0, buffer="", nextUpdate=0;
+  for (;;) {
+    const {value,done}=await reader.read();
+    if (done) break;
+    buffer+=value;
+    let end:number;
+    while ((end=buffer.indexOf("\n"))>=0) {
+      const row=JSON.parse(buffer.slice(0,end));
+      buffer=buffer.slice(end+1);
+      if (!data) {
+        const {pending:count,...first}=row as Transcript & {pending:number};
+        data=first;
+        pending=count;
+      } else {
+        pending-=row.length;
+        for (let i=0;i<row.length;i++) data.messages[pending+i]={...data.messages[pending+i],...row[i]};
+      }
+      // Never publish the mutable assembly buffer, or render once per network packet.
+      if (pending && performance.now()>=nextUpdate) {
+        show(data.messages.filter(Boolean),data.transcript);
+        nextUpdate=performance.now()+100;
+      }
+    }
+  }
+  if (!data || pending!==0 || buffer) throw Error("Incomplete transcript");
+  return data;
+}
 const recentHistory = new Map<string, Transcript>();
 const listeners = new Set<() => void>();
 let cancelNotification: (() => void) | undefined;
@@ -113,9 +147,8 @@ function restoreMessages(next:SessionSnapshot, previous?:Transcript, offset=0) {
   }
   return next;
 }
-async function loadSnapshot(id:string,signal:AbortSignal,previous?:Transcript) {
-  const snapshot=await api<SessionSnapshot & {offset?:number}>(`/sessions/${id}`,undefined,"GET",signal,previous?.transcript);
-  return restoreMessages(snapshot,previous,snapshot.offset);
+function requestSnapshot(id:string,signal:AbortSignal,prefix?:Transcript["transcript"],showHistory?:ShowHistory) {
+  return api<SessionSnapshot & {offset?:number}>(`/sessions/${id}`,undefined,"GET",signal,{prefix,showHistory});
 }
 const loadError=(error:unknown,timeoutMessage:string)=>error instanceof DOMException&&error.name==="TimeoutError"?new Error(timeoutMessage):error;
 let state: AppState = ({
@@ -142,22 +175,33 @@ let state: AppState = ({
     const history = previous?.messages ?? (id===get().activeId ? get().history : undefined);
     recentHistory.delete(id);
     set({ activeId: id, subagentId, subagentSnapshot:undefined, workspaceId: record?.workspaceId || get().workspaceId, snapshot: undefined, configuration:undefined, history, loading: true, error: "" }, false, mode);
-    if (!history && record && record.status!=="running") {
-      void api<Transcript|null>(`/sessions/${id}?history=preview`,undefined,"GET",signal).then(preview=>{
-        if (preview && !signal.aborted && get().activeId===id && snapshotRevision===revision && !get().snapshot) {
-          previous=preview;
-          set({history:preview.messages});
-        }
-      }).catch(()=>{});
-    }
+    const first=Promise.withResolvers<Transcript["transcript"]>();
+    const showHistory:ShowHistory=(messages,transcript)=>{
+      first.resolve(transcript);
+      if (selection===current && !signal.aborted && snapshotRevision===revision && !get().snapshot) set({history:messages});
+    };
+    const preview=!history && record && record.status!=="running"
+      ? api<Transcript|null>(`/sessions/${id}?history=preview`,undefined,"GET",signal,{showHistory}).catch(()=>null).then(data=>{
+          if (data) showHistory(data.messages,data.transcript);
+          else first.resolve(undefined);
+          return data;
+        }) : undefined;
     try {
       // Debounce cold SDK loads only. A cached transcript can refresh on the next tick.
       await new Promise(resolve=>setTimeout(resolve,history ? 0 : 80));
       if(selection!==current)return;
       signal.throwIfAborted();
       void get().loadModels().catch(()=>{});
-      const snapshot=await loadSnapshot(id,signal,previous);
+      // Start the SDK once the preview identifies its branch. Only merge a complete prefix.
+      const prefix=preview?await first.promise:previous?.transcript;
+      if (selection!==current || snapshotRevision!==revision) return;
+      let snapshot=await requestSnapshot(id,signal,prefix,showHistory);
+      if (preview && snapshot.offset) {
+        previous=await preview ?? undefined;
+        if (!previous) snapshot=await requestSnapshot(id,signal,undefined,showHistory);
+      }
       if(selection===current&&!signal.aborted&&snapshotRevision===revision){
+        restoreMessages(snapshot,previous,snapshot.offset);
         const config=get().configuration;
         set({snapshot:config?.sessionId===id?configuredSnapshot(snapshot,config):snapshot,history:undefined});
       }
@@ -180,7 +224,8 @@ let state: AppState = ({
     if(get().subagentId&&!state.sessions.some(r=>r.id===get().subagentId))set({subagentId:"",subagentSnapshot:undefined},false,"replace");
     if(get().loading)return;
     const revision=++snapshotRevision;
-    try{const snapshot=await loadSnapshot(id,signal,get().snapshot);if(get().activeId===id&&snapshotRevision===revision)set({snapshot,history:undefined});}
+    const previous=get().snapshot;
+    try{const snapshot=await requestSnapshot(id,signal,previous?.transcript);if(get().activeId===id&&snapshotRevision===revision)set({snapshot:restoreMessages(snapshot,previous,snapshot.offset),history:undefined});}
     catch(error){if(get().activeId===id&&snapshotRevision===revision)throw loadError(error,t("会话刷新超时，请重试。"));}
   },
   loadModels: async (refresh=false) => {

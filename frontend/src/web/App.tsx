@@ -207,26 +207,28 @@ const Markdown=memo(function Markdown({text,base,sessionId,streaming}:{text:stri
 });
 
 function classes(value: string) { return value.split(/\s+/).map(name=>css[name] || name).join(" "); }
-type DisplayMessage=ChatMessage&{errorCount?:number;stopReason?:string};
-function mergeRepeatedErrors(messages:DisplayMessage[]):DisplayMessage[] {
-  const merged:DisplayMessage[]=[];let previousError:string|undefined,recovered=false;
+type DisplayMessage=ChatMessage&{stopReason?:string};
+function transcriptMessages(messages:DisplayMessage[],running:boolean) {
+  const visible:DisplayMessage[]=[];let hideErrors=running;
   for(let i=messages.length-1;i>=0;i--){
     const message=messages[i];
-    const emptyError=message.role==="assistant"&&message.errorMessage&&!message.manuallyExcluded&&
-      (typeof message.content==="string"?!message.content.trim():(message.content||[]).every(part=>part.type==="text"&&!part.text?.trim()));
-    const error=emptyError?message.errorMessage:undefined,previous=merged.at(-1);
-    if(message.role==="user")recovered=false;
-    if(message.role==="assistant"&&message.entryId&&!message.errorMessage&&message.stopReason!=="error"&&message.stopReason!=="aborted")recovered=true;
-    if(recovered&&error==="Connection error."){previousError=undefined;continue;}
-    if(error&&error===previousError&&message.model===previous?.model&&message.provider===previous?.provider)merged[merged.length-1]={...previous!,errorCount:(previous?.errorCount||1)+1};
-    else merged.push(message);
-    previousError=error;
+    if(message.role==="system")continue;
+    if(message.role==="user"||message.role==="compactionSummary")hideErrors=false;
+    // Only the last attempt can show an error. Keep earlier partial output and tool calls.
+    if(message.role==="assistant"){
+      if(hideErrors&&!message.manuallyExcluded&&(message.errorMessage||!message.entryId)){
+        if(typeof message.content==="string"?!message.content.trim():(message.content||[]).every(part=>part.type==="text"&&!part.text?.trim()))continue;
+        if(message.errorMessage){visible.push({...message,errorMessage:undefined});continue;}
+      }
+      if(message.errorMessage||message.entryId&&(message.stopReason==="stop"||message.stopReason==="toolUse"))hideErrors=true;
+    }
+    visible.push(message);
   }
-  return merged.reverse();
+  return visible.reverse();
 }
-function useTranscript(rows?:ChatMessage[]) {
+function useTranscript(rows:ChatMessage[]|undefined,running:boolean) {
   return useMemo(()=>{
-    const messages=mergeRepeatedErrors(rows||[]).filter(m=>m.role!=="system");
+    const messages=transcriptMessages(rows||[],running);
     const rounds:DisplayMessage[][]=[],calls=new Map<string,Content>(),results=new Map<string,ChatMessage>();
     for(const message of messages) {
       if(!rounds.length || message.role==="user" || message.role==="compactionSummary" || rounds.at(-1)![0].role==="compactionSummary") rounds.push([]);
@@ -235,7 +237,7 @@ function useTranscript(rows?:ChatMessage[]) {
       if(Array.isArray(message.content))for(const part of message.content)if(part.type==="toolCall"&&part.id)calls.set(part.id,part);
     }
     return {messages,rounds,calls,results};
-  },[rows]);
+  },[rows,running]);
 }
 const relativeTime=(value:string)=>{const minutes=Math.max(0,Math.floor((Date.now()-Date.parse(value))/60000));return minutes<1?t("刚刚"):minutes<60?t("{0}分钟", minutes):minutes<1440?t("{0}小时", Math.floor(minutes/60)):new Date(value).toLocaleDateString(document.documentElement.lang,{month:"numeric",day:"numeric"});};
 const defaultRoleName = t("默认角色");
@@ -491,12 +493,14 @@ export default function App() {
   const preference=(name:string,value:string,setter:(value:string)=>void)=>{setter(value);localStorage.setItem("pi-desk.dsh."+name,value);};
   const changeSessionLimit=(id:string,limit:number)=>setSessionLimits(current=>({...current,[id]:limit}));
   const query=search.trim().toLowerCase();
+  const [includeBody,setIncludeBody]=useState(false);
+  const closeSearch=()=>{setSearch("");setIncludeBody(false);setShowSearch(false);};
   const [searchResult,setSearchResult]=useState<{query:string;ids?:string[];error?:string}>();
   useEffect(()=>{
-    if(!query){setSearchResult(undefined);return;}
-    const controller=new AbortController(),timer=setTimeout(()=>{void api<string[]>(`/sessions?search=${encodeURIComponent(query)}`,undefined,"GET",controller.signal).then(ids=>{if(!controller.signal.aborted)setSearchResult({query,ids});}).catch(error=>{if(!controller.signal.aborted)setSearchResult({query,error:error.message});});},200);
+    if(!includeBody||!query){setSearchResult(undefined);return;}
+    const controller=new AbortController(),timer=setTimeout(()=>{void api<string[]>(`/sessions?search=${encodeURIComponent(query)}`,undefined,"GET",controller.signal).then(ids=>{if(!controller.signal.aborted)setSearchResult({query,ids});}).catch(error=>{if(!controller.signal.aborted)setSearchResult({query,error:error.message});});},300);
     return()=>{clearTimeout(timer);controller.abort();};
-  },[query]);
+  },[query,includeBody]);
   const matchesArchive=(archived?:boolean)=>archiveFilter==="all"||Boolean(archived)===(archiveFilter==="only");
   const rootSessions=(app.state?.sessions||[]).filter(r=>!r.parentId);
   const sessions=rootSessions.filter(r=>matchesArchive(r.archived)).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
@@ -521,11 +525,12 @@ export default function App() {
   const workspaceNames=new Map(listedWorkspaces.map(w=>[w.id,w.name]));
   const matchingWorkspaces=query?listedWorkspaces.filter(w=>matchesNames(w.name)):[];
   const nameMatches=query?sessions.filter(r=>matchesNames(workspaceNames.get(r.workspaceId)||"",r.title)):[];
-  const result=searchResult?.query===query?searchResult:undefined;
+  const result=includeBody&&searchResult?.query===query?searchResult:undefined;
+  const searchingBody=includeBody&&!!query&&!result;
   const bodyIds=new Set(result?.ids),nameIds=new Set(nameMatches.map(r=>r.id));
   const bodyMatches=result?.ids?sessions.filter(r=>bodyIds.has(r.id)&&!nameIds.has(r.id)):[];
   const showWorkspace=(id:string,initialSessionId?:string)=>{
-    setSearch("");setShowSearch(false);setWorkspacesCollapsed(false);expandWorkspace(id);setNavOpen(false);
+    closeSearch();setWorkspacesCollapsed(false);expandWorkspace(id);setNavOpen(false);
     if(initialSessionId){
       if(archiveFilter==="only")preference("archive","hide",setArchiveFilter);
       void select(initialSessionId);
@@ -570,11 +575,17 @@ export default function App() {
       {!query&&pinned.length>0&&<section className={css["pinned-section"]} aria-label={t("置顶会话")}><div className={css["workspace-heading"]}><button className={css["section-toggle"]} aria-expanded={!pinnedCollapsed} aria-controls="pinned-sessions" onClick={()=>setPinnedCollapsed(!pinnedCollapsed)}>{t("置顶")}{pinnedCollapsed?<ChevronRight size={14}/>:<ChevronDown size={14}/>}</button></div><div id="pinned-sessions" hidden={pinnedCollapsed}>{pinned.map(r=>row(r))}</div></section>}
       <section aria-label={t("工作区会话")}>
     <div className={css["workspace-heading"]}><button className={css["section-toggle"]} disabled={Boolean(query)} aria-expanded={!workspacesCollapsed||Boolean(query)} aria-controls="workspace-sessions" onClick={()=>setWorkspacesCollapsed(!workspacesCollapsed)}>{query?t("搜索结果"):t("工作区")}{!query&&(workspacesCollapsed?<ChevronRight size={14}/>:<ChevronDown size={14}/>)}</button><IconButton icon={Search} label={t("搜索会话")} aria-expanded={showSearch} aria-controls="session-search" onClick={()=>{setShowSearch(true);requestAnimationFrame(()=>document.querySelector<HTMLInputElement>('[data-session-search]')?.focus());}}/><Menu label={t("视图选项")} trigger={<Sliders size={16}/>}><MenuLabel>{t("分组方式")}</MenuLabel>{[["workspace",Folder,t("按工作区")],["flat",List,t("单列表")]].map(([key,Icon,label])=>{const I=Icon as IconComponent;return <MenuItem key={String(key)} selected={group===key} onClick={()=>preference("group",String(key),setGroup)}><I size={18}/>{String(label)}</MenuItem>;})}<MenuSeparator/><MenuLabel>{t("筛选会话")}</MenuLabel>{[["hide",ArchiveOff,t("隐藏已归档")],["all",MessageSquare,t("全部对话（显示已归档）")],["only",Archive,t("仅显示已归档")]].map(([key,Icon,label])=>{const I=Icon as IconComponent;return <MenuItem key={String(key)} selected={archiveFilter===key} onClick={()=>preference("archive",String(key),setArchiveFilter)}><I size={18}/>{String(label)}</MenuItem>;})}</Menu><IconButton icon={FolderAdd} label={t("添加工作区")} onClick={openWorkspaceDialog}/></div>
-    {showSearch&&<div id="session-search" className={css["session-search"]}><Search size={14}/><input data-session-search aria-label={t("搜索会话")} placeholder={t("搜索会话名称、工作区或正文")} maxLength={1000} value={search} onChange={e=>setSearch(e.target.value)}/><IconButton icon={X} label={t("关闭搜索")} onClick={()=>{setSearch("");setShowSearch(false);}}/></div>}
+    {showSearch&&<div id="session-search">
+      <div className={css["session-search"]}><Search size={14}/><input data-session-search aria-label={t("搜索会话")} placeholder={t("搜索会话名称、工作区")} maxLength={1000} value={search} onChange={e=>setSearch(e.target.value)}/><IconButton icon={X} label={t("关闭搜索")} onClick={closeSearch}/></div>
+      <label className={css["search-body"]}><input type="checkbox" checked={includeBody} onChange={e=>setIncludeBody(e.target.checked)}/>{t("同时搜索正文")}
+        {searchingBody&&<LoaderCircle size={14} className={css.spin} role="status" aria-hidden={false} aria-label={t("正在搜索正文…")}/>}
+      </label>
+    </div>}
     <div id="workspace-sessions" hidden={workspacesCollapsed&&!query}>{query?<>
       {matchingWorkspaces.map(w=><div key={w.id} className={css["workspace-group-row"]}><button type="button" className={css["workspace-row"]} aria-label={t("打开工作区 {0}", w.name)} onClick={()=>showWorkspace(w.id)}><Folder size={18}/><span>{w.name}</span></button></div>)}
-      {nameMatches.map(row)}{bodyMatches.map(row)}
-      {!result?<p className={css["sidebar-empty"]} role="status">{t("正在搜索正文…")}</p>:result.error?<p className={css["sidebar-empty"]} role="alert">{result.error}</p>:!matchingWorkspaces.length&&!nameMatches.length&&!bodyMatches.length&&<p className={css["sidebar-empty"]}>{t("没有匹配的工作区或会话。")}</p>}
+      {nameMatches.map(row)}
+      {bodyMatches.length>0&&<><div className={css["body-heading"]}>{t("正文匹配")}</div>{bodyMatches.map(row)}</>}
+      {result?.error?<p className={css["sidebar-empty"]} role="alert">{result.error}</p>:!searchingBody&&!matchingWorkspaces.length&&!nameMatches.length&&!bodyMatches.length&&<p className={css["sidebar-empty"]}>{t("没有匹配的工作区或会话。")}</p>}
     </>:group==="flat"?unpinned.map(r=>row(r)):<>{listedWorkspaces.map(w=>{const workspaceSessions=unpinned.filter(r=>r.workspaceId===w.id),limit=sessionLimits[w.id]||10,expanded=expandedWorkspaces.includes(w.id);const running=app.state?.sessions.some(r=>r.workspaceId===w.id&&r.status==="running")||app.state?.schedules?.some(task=>task.workspaceId===w.id&&task.lastStatus==="running");return <section key={w.id}><div className={classes(`workspace-group-row ${w.id===workspace?.id?"active":""}`)}><button className={classes(`workspace-row ${!app.activeId&&w.id===workspace?.id?"active":""}`)} title={w.remote?`${w.remote.target}:${w.path}`:w.path} aria-label={t("{0}工作区 {1}", expanded?t("折叠"):t("展开"), w.name)} aria-expanded={expanded} onClick={()=>setExpandedWorkspaces(ids=>ids.includes(w.id)?ids.filter(id=>id!==w.id):[...ids,w.id])}>{expanded?<FolderOpen size={18}/>:<Folder size={18}/>}<span>{w.name}</span>{w.pinned&&<Pin size={12} role="img" aria-hidden={false} aria-label={t("已置顶")}/>}</button>{w.remote&&(workspacePending===w.id?<span role="status" aria-label={t("SSH 正在处理")}><LoaderCircle size={14} className={css.spin}/></span>:<span role="img" aria-label={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} title={`SSH ${w.remote.connected?t("已连接"):t("已断开")}`} className={classes(`workspace-status ${w.remote.connected?"connected":"disconnected"}`)}/>)}<Menu contextMenu label={t("工作区操作：{0}", w.name)} className={css["workspace-more"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:Boolean(workspacePending)}}><MenuItem onClick={()=>void api(`/workspaces/${w.id}`,{pinned:!w.pinned},"PATCH").catch(app.fail)}><Pin size={16}/>{w.pinned?t("取消置顶"):t("置顶工作区")}</MenuItem>{w.remote&&<><MenuItem disabled={Boolean(running&&w.remote.connected)} title={running&&w.remote.connected?t("请先停止此工作区中的任务"):undefined} onClick={()=>void toggleSsh(w)}>{w.remote.connected?<X size={16}/>:<TerminalSquare size={16}/>} {w.remote.connected?t("断开 SSH 连接"):t("连接 SSH")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"info")}><FileCode2 size={16}/>{t("查看 SSH 连接信息")}</MenuItem><MenuSeparator/></>}<MenuItem onClick={()=>void createSession(w)}><Plus size={16}/>{t("新建会话")}</MenuItem><MenuItem disabled={!w.archived&&running} title={!w.archived&&running?t("请先停止此工作区中的任务"):undefined} onClick={()=>void api(`/workspaces/${w.id}`,{archived:!w.archived},"PATCH").then(()=>app.refresh()).catch(app.fail)}>{w.archived?<ArchiveOff size={16}/>:<Archive size={16}/>} {w.archived?t("恢复工作区及全部会话"):t("归档工作区及全部会话")}</MenuItem><MenuItem onClick={()=>openWorkspaceAction(w,"rename")}><Edit size={16}/>{t("重命名")}</MenuItem><MenuItem disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>setWorkspaceDialog({defaultPath:w.path,editing:w})}><FolderOpen size={16}/>{t("修改工作区目录")}</MenuItem><MenuItem style={{color:"var(--dsw-alias-state-error-primary)"}} disabled={running} title={running?t("请先停止此工作区中的任务"):undefined} onClick={()=>openWorkspaceAction(w,"delete")}><Trash2 size={16}/>{t("删除工作区")}</MenuItem></Menu></div>{expanded&&<>{workspaceSessions.slice(0,limit).map(row)}{workspaceSessions.length>limit&&<Button variant="ghost" size="sm" aria-label={t("展开 {0} 的更多会话", w.name)} onClick={()=>changeSessionLimit(w.id,limit+10)}><ChevronDown size={12}/>{t("展开更多（剩余")} {workspaceSessions.length-limit} {t("条）")}</Button>}{limit>10&&<Button variant="ghost" size="sm" aria-label={t("收起 {0} 的会话", w.name)} onClick={()=>changeSessionLimit(w.id,10)}><ArrowUp size={12}/>{t("收起")}</Button>}</>}</section>;})}{unpinned.some(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId))&&<section aria-label={t("未分组会话")}><div className={css["workspace-heading"]}>{t("未分组")}</div>{unpinned.filter(r=>!listedWorkspaces.some(w=>w.id===r.workspaceId)).map(row)}</section>}</>}{!query&&!sessions.length&&(group==="flat"||!listedWorkspaces.length)&&<p className={css["sidebar-empty"]}>{app.state?.workspaces.some(w=>!w.hidden)?t("当前筛选下没有会话。"):t("添加工作区，开始新的对话。")}</p>}</div>
       </section>
     </div>
@@ -1244,7 +1255,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
   const savedThinking=thinking||(!changing&&configuration?.model===selectedModelId?configuration.thinking:undefined)||(!changing&&sessionModelMatches?snapshot!.thinking:undefined)||(!changing?record?.thinking:undefined);
   const thinkingLevel=savedThinking&&thinkingLevels.includes(savedThinking)?savedThinking:selectedModel?.thinking||"off";
   const tasks = Math.max(record?.userTurns || 0, snapshot?.stats.userMessages || 0);
-  const {messages,rounds,calls,results}=useTranscript(snapshot?.messages??app.history);
+  const {messages,rounds,calls,results}=useTranscript(snapshot?.messages??app.history,busy);
   const goalLines = snapshot?.widgets["pi-desk-goal"];
   const incomingDraft=record && composerReady!==record.id && pendingNew.current!==record.id ? draftBuffers.get(record.id)?.value??{text:record.draft||"",files:record.draftFiles} : undefined;
   const localMessages=app.submissions.filter(s=>s.workspaceId===workspace?.id && (s.sessionId===app.activeId || !app.activeId && s.sessionId===pendingNew.current));
@@ -1261,7 +1272,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
   const lastUserId=messages.findLast(m=>m.role==="user")?.entryId;
   const turns=useMemo(()=>rounds.map((round,index)=>{
         if(round[0].role==="compactionSummary")return <Message key={round[0].entryId||round[0].timestamp} message={round[0]} calls={calls} results={results}/>;
-        return <ConversationTurn key={round[0].timestamp??round[0].entryId??index} round={round} defer={rounds.length>40&&index<rounds.length-8}>{()=>{
+        return <ConversationTurn key={round[0].timestamp??round[0].entryId??index} round={round} defer={messages.length>40&&index<rounds.length-2}>{()=>{
         const last=round.findLast(m=>m.role==="assistant"),finished=index<rounds.length-1||!busy;
         const output=round.filter(m=>m.role!=="user").map(message=>{
           const parts=traceParts(message),activity=parts.some(p=>p.type!=="text"&&p.type!=="image");
@@ -1275,11 +1286,11 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
         const elapsed=index===rounds.length-1&&snapshot?.metrics.durationMs!==undefined&&end!==undefined&&Date.parse(snapshot.metrics.endedAt||"")>=end?snapshot.metrics.durationMs:start!==undefined&&end!==undefined&&end>=start?end-start:undefined;
         const duration=elapsed===undefined?"":elapsed<60000?t("{0} 秒", Math.max(1,Math.round(elapsed/1000))):t("{0} 分 {1} 秒", Math.floor(elapsed/60000), Math.floor(elapsed%60000/1000));
         const label=`${status}${finished&&duration?t("，用时 {0}", duration):""}`;
-        const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${i}`} message={message} sessionId={record?.id} cwd={record?.cwd} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
+        const render=(message:ChatMessage,i:number,activityOnly=false,footer?:ChatMessage[])=> <Message key={`${message.role}/${message.toolCallId||""}/${message.timestamp??message.entryId??i}/${activityOnly?i:""}`} message={message} sessionId={record?.id} cwd={record?.cwd} canResend={message.role==="user"&&Boolean(message.entryId)&&message.entryId===lastUserId} execution={snapshot?.execution} activityOnly={activityOnly} footer={footer} busy={busy} calls={calls} results={results}/>;
         return <>
           {round[0].role==="user"&&render(round[0],0)}
           {output.length>0&&<TurnOutput label={label} finished={finished} hasActivity={output.some(item=>item.activity)}>
-            {output.map(({message,reply},i)=>render(message,i,!reply,finished&&reply?round:undefined))}
+            {showActivity=>output.map(({message,reply},i)=>(reply||showActivity)&&render(message,i,!reply,finished&&reply?round:undefined))}
           </TurnOutput>}
         </>;
         }}</ConversationTurn>;
@@ -1437,7 +1448,11 @@ function RunningIndicator({retry,children=t("正在处理任务…")}:{retry?:Tr
   useEffect(()=>{if(!retry)return;setNow(Date.now());const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[retry?.id]);
   const data=retry?.data as {attempt:number;maxAttempts:number;delayMs:number;errorMessage:string}|undefined;
   const seconds=data?Math.max(0,Math.ceil((Date.parse(retry!.at)+data.delayMs-now)/1000)):0;
-  return <div role="status" className={css["running-indicator"]}><LoaderCircle size={14} className={css.spin}/><span style={{minWidth:0,overflowWrap:"anywhere"}}>{data?<><span>{t("正在重试（")}{data.attempt}/{data.maxAttempts}） · {seconds>0?t("{0} 秒后重试", seconds):t("正在重新请求…")}</span><br/><span className={css["inline-error"]}>{data.errorMessage}</span></>:children}</span></div>;
+  const spinner=<LoaderCircle size={14} className={css.spin}/>;
+  return <div role="status" className={css["running-indicator"]}>{data?
+    <details className={css.thinking}><summary>{spinner}{seconds>0?t("{0} 秒后重试（{1}/{2}）",seconds,data.attempt,data.maxAttempts):t("正在重试（{0}/{1}）",data.attempt,data.maxAttempts)}<ChevronDown size={12}/></summary>
+      <div>{data.errorMessage}</div>
+    </details>:<>{spinner}<span>{children}</span></>}</div>;
 }
 function Elapsed({start}:{start:number}){
   const [now,setNow]=useState(Date.now);
@@ -1475,7 +1490,7 @@ function SubagentPanel({onClose}:{onClose?:()=>void}) {
   useEffect(()=>{const controller=new AbortController();setError("");follow.current=true;let request=0;const load=()=>{const token=++request,before=useApp.getState().subagentSnapshot;return api<NonNullable<typeof snapshot>>(`/sessions/${id}`,undefined,"GET",controller.signal).then(value=>{const current=useApp.getState();if(!controller.signal.aborted&&request===token&&current.subagentId===id&&current.subagentSnapshot===before){setError("");useApp.setState({subagentSnapshot:value});}}).catch(error=>{if(!controller.signal.aborted&&request===token)setError(error.message);});};void load();const reconnect=()=>{if(document.visibilityState==="visible")void load();};window.addEventListener("focus",reconnect);return()=>{controller.abort();window.removeEventListener("focus",reconnect);};},[id,app.connected]);
   useEffect(()=>{if(follow.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;},[snapshot]);
   useEffect(()=>{if(record?.unread&&document.visibilityState==="visible")void api(`/sessions/${id}/read`,{}).catch(app.fail);},[id,record?.unread]);
-  const {messages,calls,results}=useTranscript(snapshot?.messages);
+  const {messages,calls,results}=useTranscript(snapshot?.messages,record?.status==="running");
   const [retrying,setRetrying]=useState(false);
   const retry=async()=>{
     if(!record||retrying)return;
@@ -1500,13 +1515,21 @@ function ToolCall({call,result,running}:{call?:Content;result?:ChatMessage;runni
     {result&&<><pre>{t("执行结果")}{"\n"}{parts.map(p=>p.text||"").join("\n")||t("（无文本输出）")}</pre>{parts.filter(p=>p.type==="image").map((p,i)=><ImagePreview key={i} src={`data:${p.mimeType};base64,${p.data}`} alt={t("工具返回图片")}/>)}</>}
   </details>;
 }
-function TurnOutput({label,finished,hasActivity,children}:{label:string;finished:boolean;hasActivity:boolean;children:ReactNode}) {
-  const id=useId(),[expanded,setExpanded]=useState(!finished);
+function TurnOutput({label,finished,hasActivity,children}:{label:string;finished:boolean;hasActivity:boolean;children:(showActivity:boolean)=>ReactNode}) {
+  const id=useId(),[expanded,setExpanded]=useState(!finished),opened=useRef(false);
   useLayoutEffect(()=>setExpanded(!finished),[finished]);
+  // Mount the execution details on first use, then keep open tool rows across toggles.
+  useLayoutEffect(()=>{if(expanded)opened.current=true;},[expanded]);
   return <>{hasActivity?<button type="button" className={css["turn-status"]} aria-expanded={expanded} aria-controls={id} aria-label={t("{0}，展开或收起执行过程",label)} onClick={()=>setExpanded(!expanded)}>{label}<ChevronDown size={12}/></button>:<div className={css["turn-status"]}>{label}</div>}
-    <div id={id} className={css["turn-output"]} data-collapsed={!expanded||undefined}>{children}</div></>;
+    <div id={id} className={css["turn-output"]} data-collapsed={!expanded||undefined}>{children(expanded||opened.current)}</div></>;
 }
 const messageTime=new Intl.DateTimeFormat(document.documentElement.lang,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+// Keep plain text available for find until a closed section first needs Markdown.
+function MarkdownDetails({text="",sessionId,bodyClass,children,...props}:React.ComponentPropsWithoutRef<"details">&{text?:string;sessionId?:string;bodyClass?:string}) {
+  const [opened,setOpened]=useState(false);
+  const body=opened||props.open?<Markdown text={text} sessionId={sessionId}/>:text;
+  return <details {...props} onToggle={e=>{if(e.currentTarget.open)setOpened(true);}}>{children}{bodyClass?<div className={bodyClass}>{body}</div>:body}</details>;
+}
 const Message=memo(function Message({message,execution,footer,busy,calls,results,sessionId,cwd,readOnly,canResend,activityOnly}:{message:DisplayMessage;execution?:ExecutionState;footer?:ChatMessage[];busy?:boolean;calls:Map<string,Content>;results:Map<string,ChatMessage>;sessionId?:string;cwd?:string;readOnly?:boolean;canResend?:boolean;activityOnly?:boolean}) {
   const [copied,setCopied]=useState(false);const [action,setAction]=useState<"edit"|"delete"|"exclude">();const [text,setText]=useState("");const [pending,setPending]=useState(false);const [error,setError]=useState("");
   const parts:Content[]=typeof message.content==="string"?[{type:"text",text:message.content}]:message.content||[];
@@ -1514,9 +1537,9 @@ const Message=memo(function Message({message,execution,footer,busy,calls,results
   const allText=parts.filter(p=>p.type==="text").map(p=>p.text||"").join("\n");
   const user=message.role==="user",noun=user?t("消息"):t("回复");
   const mutate=async(resend=false)=>{const app=useApp.getState();if(!action||!message.entryId||pending)return;setPending(true);setError("");try{await api(`/sessions/${app.activeId}/message`,{operation:resend?"resend":action,entryId:message.entryId,text:action==="edit"?text:undefined});setAction(undefined);await app.refresh();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
-  if(message.role==="compactionSummary")return <details className={css["compaction-divider"]} data-message-role={message.role} data-message-id={message.entryId}><summary aria-label={t("上下文已压缩，展开或收起压缩摘要")}><span className={css["compaction-label"]}><ChevronRight size={14}/><strong>{t("上下文已压缩")}</strong>{message.tokensBefore!==undefined&&<span>{t("· 压缩前")} {message.tokensBefore.toLocaleString(document.documentElement.lang)}</span>}{message.estimatedTokensAfter!==undefined&&<span>{t("· 压缩后约")} {message.estimatedTokensAfter.toLocaleString(document.documentElement.lang)}</span>}{message.timestamp!==undefined&&<time dateTime={new Date(message.timestamp).toISOString()}>· {new Date(message.timestamp).toLocaleString(document.documentElement.lang,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})}</time>}</span></summary><div className={css["compaction-summary"]}><Markdown text={message.summary||""}/></div></details>;
+  if(message.role==="compactionSummary")return <MarkdownDetails text={message.summary} bodyClass={css["compaction-summary"]} className={css["compaction-divider"]} data-message-role={message.role} data-message-id={message.entryId}><summary aria-label={t("上下文已压缩，展开或收起压缩摘要")}><span className={css["compaction-label"]}><ChevronRight size={14}/><strong>{t("上下文已压缩")}</strong>{message.tokensBefore!==undefined&&<span>{t("· 压缩前")} {message.tokensBefore.toLocaleString(document.documentElement.lang)}</span>}{message.estimatedTokensAfter!==undefined&&<span>{t("· 压缩后约")} {message.estimatedTokensAfter.toLocaleString(document.documentElement.lang)}</span>}{message.timestamp!==undefined&&<time dateTime={new Date(message.timestamp).toISOString()}>· {new Date(message.timestamp).toLocaleString(document.documentElement.lang,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})}</time>}</span></summary></MarkdownDetails>;
   if(message.role==="toolResult")return calls.has(message.toolCallId||"")?null:<ToolCall result={message}/>;
-  return <article data-activity-only={activityOnly||undefined} className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId} streaming={Boolean(streaming)}/>:part.type==="thinking"?<details open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>{t("思考过程")}<ChevronDown size={12}/></summary><Markdown text={part.thinking||""} sessionId={sessionId}/></details>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt={t("消息附件")}/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}{(message.errorCount||0)>1&&<small> {t("· 连续出现")} {message.errorCount} {t("次")}</small>}</p>}</div>
+  return <article data-activity-only={activityOnly||undefined} className={classes(`message message-${message.role} ${message.contextExcluded?"message-excluded":""}`)}><div className={classes("message-body")}>{parts.map((part,i)=>part.type==="text"?<Markdown key={i} text={part.text||""} sessionId={sessionId} streaming={Boolean(streaming)}/>:part.type==="thinking"?<MarkdownDetails text={part.thinking} sessionId={sessionId} open={Boolean(busy&&streaming?.thinkingIndex===i)} className={classes("thinking")} key={i}><summary><Think size={14}/>{t("思考过程")}<ChevronDown size={12}/></summary></MarkdownDetails>:part.type==="toolCall"&&part.name==="subagent"&&!["list_roles","list_modes"].includes((part.arguments as {action?:string}|undefined)?.action||"")?<SubagentCall key={i} call={part} result={results.get(part.id||"")} parentId={sessionId||useApp.getState().activeId}/>:part.type==="toolCall"?<ToolCall key={i} call={part} result={results.get(part.id||"")} running={Boolean(busy&&(execution?.runningTools.includes(part.id||"")||streaming))}/>:part.type==="image"?<ImagePreview className={classes("message-image")} key={i} src={`data:${part.mimeType};base64,${part.data}`} alt={t("消息附件")}/>:null)}{message.errorMessage&&<p className={classes("inline-error")}>{message.errorMessage}</p>}</div>
     {message.manuallyExcluded&&<p className={css["excluded-note"]}>{t("已从上下文排除")}</p>}
     {footer&&<FileChanges messages={footer} cwd={cwd}/>}{!readOnly&&(footer||user)&&<div className={classes("message-actions reply-actions")} role="toolbar" aria-label={user?t("用户消息操作"):t("回复操作")}><IconButton icon={copied?Check:Copy} label={copied?t("已复制"):t("复制")} disabled={!allText} onClick={()=>void copyText(allText).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(useApp.getState().fail)}/><IconButton icon={Edit} label={t("编辑")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setText(allText);setError("");setAction("edit");}}/><IconButton icon={Trash2} label={t("删除")} disabled={busy||!message.entryId} onClick={()=>{setError("");setAction("delete");}}/><IconButton icon={ArchiveOff} label={t("从上下文中排除")} disabled={busy||!message.entryId||message.contextExcluded} onClick={()=>{setError("");setAction("exclude");}}/><span><IconButton icon={GitFork} label="fork" title={t("从此{0}创建分支", noun)} disabled={!message.entryId} onClick={()=>{const app=useApp.getState();void api<SessionRecord>(`/sessions/${app.activeId}/fork`,{entryId:message.entryId}).then(r=>app.select(r.id)).catch(app.fail);}}/>{message.timestamp&&<time dateTime={new Date(message.timestamp).toISOString()}>{messageTime.format(message.timestamp)}</time>}</span></div>}
     {action&&<Dialog open onOpenChange={open=>{if(!pending&&!open)setAction(undefined);}}><DialogContent><DialogHeader><DialogTitle>{action==="edit"?t("编辑{0}", noun):action==="delete"?t("删除{0}", noun):t("从上下文中排除")}</DialogTitle><DialogDescription>{action==="edit"?canResend?t("保存并重发会用修改后的消息重新生成本轮回复，保留图片和原始记录。已执行的文件修改不会撤销。"):t("保存后，后续轮次将使用修改后的内容，不会自动重新执行。"):action==="delete"?t("从当前对话及后续上下文移除这条{0}。Pi 原始历史记录仍会保留。", noun):t("保留这条{0}在页面中的显示，后续模型请求不再使用它。", noun)}</DialogDescription></DialogHeader>{action==="edit"&&<Textarea aria-label={t("{0}内容", noun)} value={text} onChange={e=>setText(e.target.value)} disabled={pending} rows={10}/>} {error&&<p className={css["inline-error"]} role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setAction(undefined)}>{t("取消")}</Button><Button variant={action==="delete"?"destructive":action==="edit"&&canResend?"outline":"default"} disabled={pending||busy||action==="edit"&&!text.trim()} onClick={()=>void mutate()}>{pending?t("正在保存…"):action==="edit"?t("保存修改"):action==="delete"?t("确认删除"):t("确认排除")}</Button>{action==="edit"&&canResend&&<Button disabled={pending||busy||!text.trim()} onClick={()=>void mutate(true)}>{t("保存并重发")}</Button>}</DialogFooter></DialogContent></Dialog>}
@@ -1653,7 +1676,7 @@ function Trajectory() {
     {ids.length>1&&app.snapshot&&<TaskTree root={app.snapshot.record} sessions={app.state?.sessions??[]}/>}
     <div className={css["trace-body"]} ref={bodyRef}><div className={css["trace-rows"]} role="list" aria-label={t("轨迹记录")}>{!filtered.length&&<Empty icon={Workflow} title={search?t("没有匹配的记录"):t("当前会话暂无轨迹")}><p>{t("发送任务后，可在这里检查模型消息与工具调用。")}</p></Empty>}{filtered.slice(0,visible).map(row=><div className={css["trace-row"]} role="listitem" key={row.id}><button type="button" data-trace-id={row.id} className={selected?.id===row.id?css["trace-selected"]:undefined} aria-expanded={selected?.id===row.id} title={row.label.slice(0,1000)} onClick={e=>{anchor.current=e.currentTarget;if(selected?.id===row.id)close();else setSelectedId(row.id);}}><small className={css["trace-round"]}>{row.round?t("第 {0} 轮", row.round):""}</small><span className={classes(`trace-kind kind-${row.kind}`)}>{row.kind}</span><span className={css["trace-label"]}>{row.label}</span>{measured(row.duration)&&<small className={css["trace-duration"]}>{time(row.duration)}</small>}</button></div>)}{filtered.length>visible&&<Button variant="ghost" onClick={()=>setVisible(n=>n+200)}>{t("加载更多（剩余")} {filtered.length-visible} {t("条）")}</Button>}</div>{selected&&wide&&<><ResizeHandle label={t("调整轨迹详情宽度")} value={detailWidth} min={280} max={640} direction={-1} onChange={setDetailWidth}/><aside className={css["trace-detail"]} style={{width:detailWidth}} ref={detailRef} tabIndex={-1} aria-label={t("轨迹详情")} onKeyDown={e=>{if(e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();close();}}}><TraceDetail key={selected.id} row={selected} onClose={close}/></aside></>}</div><Dialog open={Boolean(selected&&!wide)} onOpenChange={open=>{if(!open)close();}}><DialogContent className={css["trace-detail-dialog"]}><DialogHeader><DialogTitle>{t("轨迹详情")}</DialogTitle><DialogDescription>{t("已保存的 Pi 消息与运行事件")}</DialogDescription></DialogHeader>{selected&&<TraceDetail key={selected.id} row={selected}/>}</DialogContent></Dialog></section>;
 }
-type FileData={path:string;canCopy?:boolean;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdfUrl?:string;excel?:string;officeUrl?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
+type FileData={path:string;canCopy?:boolean;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdfUrl?:string;excel?:string;officeUrl?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean;mtime?:number}[]};
 function inspectorLayout(id?:string){try{const saved=JSON.parse(localStorage.getItem("pi-desk.layout."+id)||"{}");return {paths:Array.isArray(saved.paths)?saved.paths.filter((p:unknown)=>typeof p==="string").slice(0,20) as string[]:[],active:typeof saved.active==="string"&&(!saved.tab||saved.tab==="files")?saved.active:"",view:saved.view==="source"?"source":"preview",expanded:Array.isArray(saved.expanded)?saved.expanded.filter((p:unknown)=>typeof p==="string").slice(0,100) as string[]:[]};}catch{return {paths:[] as string[],active:"",view:"preview",expanded:[] as string[]};}}
 const normalizeFile=(file:FileData)=>({...file,path:file.path.replace(/\\/g,"/"),entries:file.entries?.map(entry=>({...entry,path:entry.path.replace(/\\/g,"/")}))});
 interface BrowserTab {id:string;title:string;url:string;requestedUrl?:string}
@@ -1772,6 +1795,16 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   const file=files.find(f=>f.id===active),path=file?.path||"",isMarkdown=/\.(?:md|markdown|mdown)$/i.test(path),isHtml=/\.html?$/i.test(path);
   const inspectorRef=useRef<HTMLElement>(null);
   const [showTree,setShowTree]=useState(false);const treeId=useId(),previewTree=useRef<HTMLElement>(null);
+  const sortKey=app.activeId&&"pi-desk.file-sort."+app.activeId;
+  const [byTime,setByTime]=useState(false);
+  useEffect(()=>setByTime(!!sortKey&&localStorage.getItem(sortKey)==="mtime"),[sortKey,workspace?.id]);
+  const sortFiles=(time:boolean)=>{
+    setByTime(time);
+    if(sortKey)time?localStorage.setItem(sortKey,"mtime"):localStorage.removeItem(sortKey);
+  };
+  const treeEntries=useMemo(()=>Object.fromEntries(Object.entries(directories).map(([dir,{entries}])=>[
+    dir,byTime?entries?.toSorted((a,b)=>Number(b.directory)-Number(a.directory)||(b.mtime??0)-(a.mtime??0)):entries
+  ])),[directories,byTime]);
   const [nativePdf,setNativePdf]=useState(false);
   const [pdfViewer,setPdfViewer]=useState<PDFViewer>();
   const epoch=useRef(0),selection=useRef(0),lastPath=useRef("");const tabList=useRef<HTMLDivElement>(null);
@@ -1780,8 +1813,21 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   const closeBrowser=async(id:string)=>{try{await api("/browser",{action:"close",id});setBrowsers(tabs=>tabs.filter(t=>t.id!==id));if(panel===`browser:${id}`)setPanel("start");}catch(e){app.fail(e);}};
   const syncBrowsers=(tabs:BrowserTab[])=>{setBrowsers(current=>current.flatMap(tab=>{const next=tabs.find(t=>t.id===tab.id);return next?[next]:[];}));if(panel.startsWith("browser:")&&!tabs.some(tab=>panel===`browser:${tab.id}`))setPanel("start");};
   const read=async(path:string)=>normalizeFile(await api<FileData>(`/files/${workspace!.id}/preview`,{path}));
-  const list=async(path:string)=>normalizeFile(await api<FileData>(`/files/${workspace!.id}?path=${encodeURIComponent(path)}`));
-  const loadDirectory=async(path:string)=>{if(!workspace)return;const generation=epoch.current;setLoadingDirs(value=>[...value,path]);try{const result=await list(path);if(generation===epoch.current)setDirectories(value=>({...value,[result.path]:result}));}catch(e){if(generation===epoch.current){lastPath.current=path;setError((e as Error).message);}}finally{if(generation===epoch.current)setLoadingDirs(value=>value.filter(p=>p!==path));}};
+  const directoryRequests=useRef<AbortController|null>(null);
+  const resetDirectories=()=>{
+    directoryRequests.current?.abort();directoryRequests.current=null;
+    setDirectories({});setLoadingDirs([]);setError("");
+  };
+  const loadDirectory=async(path:string)=>{
+    if(!workspace)return;
+    const {signal}=directoryRequests.current??=new AbortController();
+    setLoadingDirs(value=>[...value,path]);
+    try{
+      const result=normalizeFile(await api<FileData>(`/files/${workspace.id}?path=${encodeURIComponent(path)}${byTime?"&mtime=1":""}`,undefined,"GET",signal));
+      if(!signal.aborted)setDirectories(value=>({...value,[path]:result}));
+    }catch(e){if(!signal.aborted){lastPath.current=path;setError((e as Error).message);}}
+    finally{if(!signal.aborted)setLoadingDirs(value=>value.filter(p=>p!==path));}
+  };
   useEffect(()=>{if(!showTree||!path||!workspace||/^(?:[A-Za-z]:|\/)/.test(path))return;const parts=path.split("/").slice(0,-1),parents=parts.map((_,i)=>parts.slice(0,i+1).join("/"));setExpanded(value=>[...new Set([...value,...parents])]);},[showTree,path,workspace?.id]);
   useEffect(()=>{if(showTree)previewTree.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({block:"nearest"});},[showTree,active,directories]);
   const open=async(target:string,{diff,showDiff=Boolean(diff)}:{diff?:string;showDiff?:boolean}={})=>{
@@ -1814,13 +1860,13 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     }finally{if(generation===epoch.current&&token===selection.current)setPending(false);}
   };
   useEffect(()=>{
-    ++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);setDirectories({});setError("");setLoadingDirs([]);setPending(false);
+    ++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);resetDirectories();setPending(false);
     if(!workspace)return;
     const saved=inspectorLayout(workspace.id),interrupted=sessionStorage.getItem("pi-desk.preview."+workspace.id);
     const tabs=saved.paths.map(p=>({path:p.replace(/\\/g,"/"),id:localId(),pageRef:{current:1},version:p===interrupted?-1:0,error:p===interrupted?t("上次预览意外中断，已暂停自动加载。"):undefined}));
     setFiles(tabs);setActive((tabs.find(f=>f.path===saved.active.replace(/\\/g,"/"))||tabs.at(-1))?.id||"");
     setFileView(saved.view);setExpanded(saved.expanded);setReady(workspace.id);
-    return()=>{epoch.current++;};
+    return()=>{epoch.current++;directoryRequests.current?.abort();};
   },[workspace?.id,workspace?.path]);
   // A renderer crash skips pagehide. Leave that preview paused until an explicit retry.
   useEffect(()=>{
@@ -1836,9 +1882,12 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   },[panel,active,ready,request,file?.version,pending,connected]);
   useEffect(()=>{
     if(connected&&!pending&&ready && ready===workspace?.id && (panel==="files" || panel==="file"&&showTree)){
-      for(const dir of ["",...expanded.filter(Boolean)])if(!directories[dir]&&!loadingDirs.includes(dir))void loadDirectory(dir);
+      for(const dir of ["",...expanded.filter(Boolean)]){
+        const data=directories[dir];
+        if(!loadingDirs.includes(dir)&&(!data||byTime&&data.entries?.some(e=>e.mtime===undefined)))void loadDirectory(dir);
+      }
     }
-  },[panel,showTree,ready,expanded,connected,pending]);
+  },[panel,showTree,ready,expanded,connected,pending,byTime,directories]);
   const saveLayout=(tabs=files,selectedPath=path)=>{if(workspace&&ready===workspace.id)localStorage.setItem("pi-desk.layout."+workspace.id,JSON.stringify({tab:"files",paths:tabs.map(f=>f.path).slice(-20),active:selectedPath,view:fileView,expanded}));};
   useEffect(()=>saveLayout(),[workspace?.id,ready,files,active,fileView,expanded]);
   useEffect(()=>{if(request&&request.workspaceId===workspace?.id&&ready===workspace.id){if(!request.path){setFilesOpen(true);setPanel("files");}void open(request.path,request);onRequestHandled?.();}},[request,ready,workspace?.id]);
@@ -1857,8 +1906,8 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   };
   const activeDiff=panel==="file"&&!pending&&file?.showDiff&&file.diff;
   const pdfFrame=file?.pdfUrl&&<iframe className={css["pdf-preview"]} title={t("PDF 文件预览")} src={file.pdfUrl}/>;
-  const previewError=error||(panel==="file"&&(file?.error||(!connected&&!pending&&file?.version===0&&t("SSH 未连接，连接后可浏览远端文件。"))));
-  const tree=(directory:string):ReactNode=><ul className={css["file-tree"]}>{directories[directory]?.entries?.map(entry=><li key={entry.path}><button className={classes(`file-row ${entry.path===path?"file-row-active":""}`)} title={entry.path} data-resource-path={entry.directory?undefined:entry.path} aria-current={entry.path===path?"true":undefined} aria-expanded={entry.directory?expanded.includes(entry.path):undefined} aria-busy={loadingDirs.includes(entry.path)} onClick={()=>{setError("");if(entry.directory){if(!connected&&!expanded.includes(entry.path)&&!directories[entry.path])void loadDirectory(entry.path);setExpanded(value=>value.includes(entry.path)?value.filter(p=>p!==entry.path):[...value,entry.path]);}else void open(entry.path);}}>{entry.directory&&<ChevronRight size={12} className={css["folder-chevron"]}/>} {loadingDirs.includes(entry.path)?<LoaderCircle size={16} className={css.spin}/>:entry.directory?(expanded.includes(entry.path)?<FolderOpen size={16}/>:<Folder size={16}/>):<File size={16}/>}<span>{entry.name}</span></button>{entry.directory&&expanded.includes(entry.path)&&(directories[entry.path]?tree(entry.path):!loadingDirs.includes(entry.path)&&<p className={css["file-tree-note"]}>{t("无法读取目录，请刷新后重试。")}</p>)}</li>)}{directories[directory]?.entries?.length===0&&<li className={css["file-tree-note"]}>{t("空文件夹")}</li>}</ul>;
+  const previewError=panel==="file"?file?.error||(!connected&&!pending&&file?.version===0&&t("SSH 未连接，连接后可浏览远端文件。")):error;
+  const tree=(directory:string):ReactNode=><ul className={css["file-tree"]}>{treeEntries[directory]?.map(entry=><li key={entry.path}><button className={classes(`file-row ${entry.path===path?"file-row-active":""}`)} title={entry.path} data-resource-path={entry.directory?undefined:entry.path} aria-current={entry.path===path?"true":undefined} aria-expanded={entry.directory?expanded.includes(entry.path):undefined} aria-busy={loadingDirs.includes(entry.path)} onClick={()=>{setError("");if(entry.directory){if(!connected&&!expanded.includes(entry.path)&&!directories[entry.path])void loadDirectory(entry.path);setExpanded(value=>value.includes(entry.path)?value.filter(p=>p!==entry.path):[...value,entry.path]);}else void open(entry.path);}}>{entry.directory&&<ChevronRight size={12} className={css["folder-chevron"]}/>} {loadingDirs.includes(entry.path)?<LoaderCircle size={16} className={css.spin}/>:entry.directory?(expanded.includes(entry.path)?<FolderOpen size={16}/>:<Folder size={16}/>):<File size={16}/>}<span>{entry.name}</span></button>{entry.directory&&expanded.includes(entry.path)&&(directories[entry.path]?tree(entry.path):!loadingDirs.includes(entry.path)&&<p className={css["file-tree-note"]}>{t("无法读取目录，请刷新后重试。")}</p>)}</li>)}{treeEntries[directory]?.length===0&&<li className={css["file-tree-note"]}>{t("空文件夹")}</li>}</ul>;
   return <aside ref={inspectorRef} tabIndex={-1} className={css.inspector} aria-label={t("右侧文件与浏览器面板")} onKeyDown={e=>{if(e.key==="Escape"&&panel==="file"&&showTree){e.preventDefault();e.stopPropagation();setShowTree(false);document.getElementById(treeId+"-toggle")?.focus();}}}><div className={css["document-header"]}><div className={css["document-tabs"]} ref={tabList} role="tablist" aria-label={t("工具标签")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const tabs=[...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')],index=tabs.indexOf(e.target as HTMLButtonElement),next=e.key==="Home"?0:e.key==="End"?tabs.length-1:(index+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;tabs[next].click();tabs[next].focus();}}>
     {panel==="start"&&<div className={css.active}><button role="tab" aria-selected="true"><Activity size={16}/><span>{t("开始")}</span></button><IconButton icon={X} label={t("关闭开始页")} onClick={onClose}/></div>}
     {filesOpen&&<div className={panel==="files"?css.active:""}><button role="tab" aria-selected={panel==="files"} tabIndex={panel==="files"?0:-1} onClick={()=>select("")}><Folder size={16}/><span>{t("工作区文件")}</span></button><IconButton icon={X} label={t("关闭工作区文件")} onClick={()=>{setFilesOpen(false);if(panel==="files")setPanel("start");}}/></div>}
@@ -1867,16 +1916,24 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     </div><Menu label={t("打开工具")} className={css["document-add"]} trigger={<Plus size={16}/>}>{app.agentTab&&browserEnabled&&<MenuItem selected={app.followBrowser!==false} onClick={()=>useApp.setState({followBrowser:true,browserRequest:{id:app.agentTab,version:Date.now()}})}>{t("跟随 Agent 浏览器")}</MenuItem>}<MenuItem disabled={!workspace} onClick={()=>select("")}><FolderOpen size={16}/>{t("工作区文件")}</MenuItem>{browserEnabled&&<MenuItem disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={16}/>{t("新建浏览器")}</MenuItem>}</Menu><div className={css["document-actions"]}>{onExpand&&<IconButton icon={Expand} label={full?t("还原右侧面板"):t("最大化右侧面板")} onClick={onExpand}/>} {onClose&&<IconButton icon={PanelRightClose} label={t("收起右侧面板")} onClick={onClose}/>}</div></div>
     {panel==="start"?<section className={css["inspector-start"]} role="tabpanel" aria-label={t("开始")}><div className={css["inspector-start-actions"]}><button disabled={!workspace} onClick={()=>select("")}><FolderOpen size={25}/><span><strong>{t("工作区文件")}</strong><small>{t("浏览会话工作区的文件")}</small></span><ChevronRight size={18}/></button>{browserEnabled&&<button disabled={pending} onClick={()=>void newBrowser()}><LayoutPanelLeft size={25}/><span><strong>{t("新建浏览器")}</strong><small>{t("打开网页，与 Agent 协同操作")}</small></span><Plus size={18}/></button>}</div></section>:browser?<BrowserPanel key={browser.id} tab={browser} onTabs={syncBrowsers} onCapture={onBrowserCapture}/>:!workspace?<Empty icon={FolderOpen} title={t("尚未选择工作区")}/>:<>
     <div className={css["document-path"]}>
-      {panel==="file"&&<IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?t("隐藏目录树"):t("显示目录树")} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>{if(!connected&&!showTree&&!directories[""])void loadDirectory("");setShowTree(!showTree);}}/>}
+      {panel==="file"&&<IconButton id={treeId+"-toggle"} icon={showTree?FolderOpen:Folder} label={showTree?t("隐藏目录树"):t("显示目录树")} aria-expanded={showTree} aria-controls={treeId} className={showTree?css["file-tree-toggle-active"]:undefined} onClick={()=>{
+        if(!showTree){resetDirectories();if(!connected)void loadDirectory("");}
+        setShowTree(!showTree);
+      }}/>}
       <span title={panel==="files"?workspace.path:shownPath}>{panel==="files"?workspace.name:path}</span>{panel==="file"&&path&&(file?.diff?<Button size="sm" variant="ghost" className={css["diff-toggle"]} disabled={pending} onClick={()=>setFiles(tabs=>tabs.map(tab=>tab.id===file.id?{...tab,showDiff:!tab.showDiff}:tab))}>{file.showDiff?t("完整文件"):t("本轮修改")}</Button>:file?.pdfUrl?<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<>PDF<ChevronDown size={10}/></>}>
       <MenuItem selected={!nativePdf} onClick={()=>setNativePdf(false)}>{t("分页预览")}</MenuItem>
       <MenuItem selected={nativePdf} onClick={()=>setNativePdf(true)}>{t("浏览器原生预览")}</MenuItem>
-    </Menu>:<small>{file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>)}<IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path,file);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&!activeDiff&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<OpenWith workspace={workspace} filePath={path}/>}</div>
+    </Menu>:<small>{file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>)}
+      {panel==="files"&&<Menu label={t("文件排序")} align="end" trigger={byTime?<Clock size={16}/>:<List size={16}/>}>
+        <MenuItem selected={!byTime} onClick={()=>sortFiles(false)}><List size={16}/>{t("按名称排序")}</MenuItem>
+        <MenuItem selected={byTime} onClick={()=>sortFiles(true)}><Clock size={16}/>{t("按修改时间排序")}</MenuItem>
+      </Menu>}
+      <IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path,file);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&!activeDiff&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<OpenWith workspace={workspace} filePath={path}/>}</div>
     {panel==="file"&&file&&!pending&&!previewError&&<FindBar key={active+fileView+Boolean(activeDiff)+nativePdf} inspector={inspectorRef} viewer={pdfViewer}/>}
     <div className={css["file-preview-body"]}>{activeDiff?<section className={css["file-content"]} role="tabpanel" aria-label={t("本轮修改")}><Code text={activeDiff} diff/></section>:previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current,file)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.officeUrl?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} url={file.officeUrl} pageRef={file.pageRef}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdfUrl?nativePdf?pdfFrame:<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}>
       <PdfPreview key={file.id+file.version} url={file.pdfUrl} pageRef={file.pageRef} size={file.size!} name={file.name||file.path} onViewer={setPdfViewer}>{pdfFrame}</PdfPreview>
     </Suspense>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
-    {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label={t("目录树")}>{tree("")}</aside>}</div>
+    {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label={t("目录树")}>{error&&!directories[""]?<p className={css["file-tree-note"]} role="alert">{error}</p>:tree("")}</aside>}</div>
     </>}<ResourceMenu host={inspectorRef} workspace={workspace} resolve={event=>{const row=(event.target as Element).closest<HTMLElement>("[data-resource-path]");return row&&workspace?resolveLink(row.dataset.resourcePath!,workspace.path):undefined;}}/></aside>;
 }
 

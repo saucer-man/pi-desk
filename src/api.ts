@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { readFile, readdir, realpath, stat, mkdir, open, writeFile } from "node:fs/promises";
+import { readFile, readdir, realpath, stat, lstat, mkdir, open, writeFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
+import { setImmediate } from "node:timers/promises";
 import { homedir } from "node:os";
 import { resolve, join, basename, relative } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -40,6 +41,42 @@ function snapshotJSON(snapshot: SessionSnapshot & {offset?:number}, offset = sna
 export function json(res: ServerResponse, data: unknown, status = 200) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
   res.end(measureSessionLoad("response.serialize", () => data && typeof data==="object" && "record" in data && "transcript" in data && "messages" in data && Array.isArray(data.messages) ? snapshotJSON(data as SessionSnapshot) : encode(data)));
+}
+// Keep the entire conversation searchable while older tool output and attachments arrive.
+function sendTranscript(req: IncomingMessage, res: ServerResponse, data: Pick<SessionSnapshot,"messages"|"transcript"> | null) {
+  if (!data || req.headers.accept !== "application/x-ndjson" || data.messages.length <= 40) return json(res,data);
+  const {messages} = data;
+  let pending = messages.length, turns = 0;
+  while (pending > messages.length-32 && turns < 8) {
+    if (messages[--pending].role === "user") turns++;
+  }
+  async function* batches() {
+    const preview = messages.map((message,i) => {
+      const {role,entryId,timestamp,content} = message;
+      if (i >= pending || role === "compactionSummary") return message;
+      if (role !== "user" && role !== "assistant") return null;
+      if (role === "assistant" && Array.isArray(content) && !content.some(p=>p.type==="text")) return null;
+      // Preserve text block indices so filling in preceding reasoning doesn't detach a find highlight.
+      const text = Array.isArray(content) && content.some(p=>p.type!=="text")
+        ? content.map(p=>p.type==="text" ? p : {type:"pending"}) : content;
+      return {role,entryId,timestamp,content:text};
+    });
+    yield encode({...data,messages:preview,pending}) + "\n";
+    for (let end=pending; end>0; end-=64) {
+      await setImmediate();
+      const start = Math.max(0,end-64);
+      yield encode(messages.slice(start,end).map((message,i)=>{
+        const sent = preview[start+i];
+        if (!sent) return message;
+        if (sent === message) return {};
+        // Plain text is already on the client. Only mixed content needs replacing.
+        const {role,entryId,timestamp,content,...details} = message;
+        return sent.content === content ? details : {...details,content};
+      })) + "\n";
+    }
+  }
+  res.writeHead(200, {"Content-Type":"application/x-ndjson", "Cache-Control":"no-store"});
+  return measureSessionLoad("response.serialize", () => pipeline(batches(),res));
 }
 async function body(req: IncomingMessage): Promise<Record<string, any>> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("请求必须使用 application/json");
@@ -577,11 +614,11 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       return traceSessionLoad(id, () => measureSessionLoad(preview ? "request.history" : "request.snapshot", async () => {
         if (preview) {
           const data = runtime.history(id);
-          return json(res, history === "1" ? data?.messages ?? null : data);
+          return history === "1" ? json(res,data?.messages ?? null) : sendTranscript(req,res,data);
         }
         const snapshot = await runtime.snapshot(id), prefix = snapshot.transcript;
         const offset = prefix && req.headers["x-pi-desk-transcript"] === prefix.version + ":" + prefix.length ? prefix.length : 0;
-        json(res, offset ? {...snapshot,offset} : snapshot);
+        return offset ? json(res,{...snapshot,offset}) : sendTranscript(req,res,snapshot);
       }));
     }
     if (!action && method === "PATCH") {
@@ -770,7 +807,18 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if(search!==null){json(res,await findFiles(w.path,text(search,200)));return;}
     const path=method==="POST"?await realpath(localPath(w.path,requested)):await fileIn(w.path,requested);const info=await stat(path);
     if(info.isDirectory()&&data?.contextMenu){json(res,{path,entries:[]});return;}
-    if (info.isDirectory()) {if(!inside(w.path,path))throw new Error("工作区外仅支持文件预览，不支持目录浏览");const entries = await readdir(path, { withFileTypes: true }); json(res, { path: relative(w.path, path), entries: entries.filter(e => !e.isSymbolicLink()).map(e => ({ name: e.name, directory: e.isDirectory(), path: relative(w.path, join(path, e.name)) })).sort((a,b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)) }); return; }
+    if (info.isDirectory()) {
+      if(!inside(w.path,path))throw new Error("工作区外仅支持文件预览，不支持目录浏览");
+      const entries=(await readdir(path,{withFileTypes:true})).filter(e=>!e.isSymbolicLink())
+        .map(e=>({name:e.name,directory:e.isDirectory(),path:relative(w.path,join(path,e.name)),mtime:undefined as number|undefined}))
+        .sort((a,b)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name));
+      if(url.searchParams.get("mtime")==="1"){
+        for(let i=0;i<entries.length;i+=64)await Promise.all(entries.slice(i,i+64).map(async entry=>{
+          entry.mtime=await lstat(join(path,entry.name)).then(s=>s.mtimeMs,()=>0);
+        }));
+      }
+      json(res,{path:relative(w.path,path),entries});return;
+    }
     if(!info.isFile())throw new Error("仅支持普通文件预览");
     const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size,canCopy:data?.contextMenu&&localRequest(req)};
     if(data?.contextMenu){json(res,metadata);return;}

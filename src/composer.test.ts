@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {existsSync} from "node:fs";
-import {mkdtemp,realpath,mkdir,writeFile,readFile,unlink,copyFile} from "node:fs/promises";
+import {mkdtemp,realpath,mkdir,writeFile,readFile,unlink,copyFile,utimes} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {basename,join,resolve} from "node:path";
 import {spawn} from "node:child_process";
@@ -64,7 +64,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
     if(request.model==="deepseek-flash")deepseekAuth.push(req.headers.authorization);
     if(last.role==="user" && JSON.stringify(last).includes("hold first writer")){writerStarted.resolve();await writerRelease.promise;}
     const retry=last.role==="user"&&JSON.stringify(last).includes("live-retry-fixture");
-    if(retry&&++retryAttempts===1){res.writeHead(503,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Service temporarily unavailable"}}));return;}
+    if(retry&&++retryAttempts<=2){res.writeHead(503,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:retryAttempts===1?"Connection error.: other side closed (UND_ERR_SOCKET)":"Connection error.: socket disconnected (ECONNRESET)"}}));return;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("live-switch")){startedSwitch();await switchGate;}
     if(last.role!=="tool"&&JSON.stringify(last).includes("question-delegate-child"))await childGate;
     const userPrompt=last.role==="user"?JSON.stringify(last):"";
@@ -751,8 +751,11 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await toggle.click();await preamble.waitFor({state:"hidden"});await finalReply.waitFor();
       await page.reload();await toggle.waitFor();await finalReply.waitFor();
       assert.ok(await preamble.isHidden() && await toolRows.isHidden());
+      assert.equal(await toolRows.count(),0,"closed history defers the tool components");
       await toggle.click();await preamble.waitFor();
       await toolRows.waitFor();assert.equal(await toolRows.count(),1);assert.match(await toolRows.locator("summary").innerText(),/完成/);
+      await toolRows.locator("summary").click();await toggle.click();await toggle.click();
+      assert.ok(await toolRows.evaluate(row=>(row as HTMLDetailsElement).open),"reopening preserves the expanded tool");
     }
     else if(scenario==="delegate"){
       const pending=page.getByRole("region",{name:"待回复",exact:true});
@@ -789,7 +792,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const plugins=await request(`/plugins/${workspace.id}`);assert.ok(plugins.some((plugin:any)=>plugin.id==="builtin:question"&&plugin.enabled));
   await request(`/plugins/${workspace.id}`,{id:"builtin:question",enabled:false});assert.ok(!(await request(`/sessions/${interactive.id}`)).tools.includes("request_user_input"));
   await request(`/plugins/${workspace.id}`,{id:"builtin:question",enabled:true});assert.ok((await request(`/sessions/${interactive.id}`)).tools.includes("request_user_input"));
-  // Repeated retry failures collapse visually; their native entries and final action target survive.
+  // Only the last failure is shown, with its original actions. All attempts remain in the trace.
   const {SessionManager}=await import("@earendil-works/pi-coding-agent"),retryHistory=SessionManager.create(project,join(agent,"sessions"));
   let retryTime=Date.now()-1000;
   const firstRetryUser=retryHistory.appendMessage({role:"user",content:"Repeated connection errors",timestamp:++retryTime});retryHistory.appendSessionInfo("Repeated connection errors");
@@ -804,27 +807,38 @@ test("composer: project file search, references, file paste, reasoning sync and 
   appendFailures(1,"Connection error.",false,[{type:"toolCall",id:"retry-read",name:"read",arguments:{path:"src/app.tsx"}}]);
   retryHistory.appendMessage({role:"toolResult",toolCallId:"retry-read",toolName:"read",content:[{type:"text",text:"retry tool result"}],isError:false,timestamp:++retryTime});
   appendFailures(2,"Connection error.",true);appendFailures(1,"Request timeout.");appendFailures(1,"Connection error.",false,[{type:"text",text:"Partial answer before failure"}]);appendFailures(1);
-  retryHistory.appendCompaction("Retry compaction boundary",interruptedUser,1000);appendFailures(1);
-  const recoveredUser=retryHistory.appendMessage({role:"user",content:"Recovered retry round",timestamp:++retryTime});appendFailures(3,"Connection error.",true);
+  retryHistory.appendCompaction("**Retry compaction boundary**",interruptedUser,1000);appendFailures(1);
+  const recoveredUser=retryHistory.appendMessage({role:"user",content:"Recovered retry round",timestamp:++retryTime});
+  appendFailures(1,"Connection error.",true);appendFailures(1,"429 Too Many Requests");
+  appendFailures(1,"Gateway timeout",true,[{type:"text",text:"Partial reply before retry"}]);
   retryHistory.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,content:[{type:"text",text:"Before reasoning"},thinking,{type:"text",text:"Retry recovered successfully"}],timestamp:++retryTime});
   const failedAgainUser=retryHistory.appendMessage({role:"user",content:"Later failed retry round",timestamp:++retryTime});appendFailures(2);
   const retryPath=retryHistory.getSessionFile()!,retryBytes=await readFile(retryPath,"utf8"),discovered=await request("/discover",{});
   assert.equal(discovered.sessions.find((record:any)=>record.id===retryHistory.getSessionId())?.workspaceId,workspace.id);
   await page.getByTitle("Repeated connection errors",{exact:true}).click();
   const retryConversation=page.getByRole("tabpanel",{name:"对话",exact:true}),firstRetryTurn=retryConversation.locator(`[data-message-id="${firstRetryUser}"]`);
-  await firstRetryTurn.getByText("连续出现 4 次",{exact:false}).waitFor();
-  assert.equal(await firstRetryTurn.locator("article").count(),2);assert.equal(await firstRetryTurn.getByText("已从上下文排除",{exact:true}).count(),0,"the merged error uses the final attempt's context state");
+  await firstRetryTurn.getByText("Connection error.",{exact:true}).waitFor();
+  const summary=retryConversation.locator('[data-message-role="compactionSummary"]');
+  assert.match(await summary.textContent()||"",/\*\*Retry compaction boundary\*\*/);
+  await summary.locator("summary").click();
+  await summary.locator("strong").filter({hasText:"Retry compaction boundary"}).waitFor();
+  await summary.locator("summary").click();
+  assert.equal(await firstRetryTurn.locator("article").count(),2);assert.equal(await firstRetryTurn.getByText("已从上下文排除",{exact:true}).count(),0,"the final attempt keeps its context state");
   const excludedTurn=retryConversation.locator(`[data-message-id="${nextRetryUser}"]`);
   const connectionFailure=excludedTurn.locator("article").filter({hasText:"ECONNRESET"});await connectionFailure.waitFor();
   await excludedTurn.getByLabel(/展开或收起执行过程/).click();
-  await excludedTurn.getByText(streamError,{exact:true}).waitFor();await excludedTurn.getByText("思考过程",{exact:true}).waitFor();
+  assert.equal(await excludedTurn.getByText(streamError,{exact:true}).count(),0);await excludedTurn.getByText("思考过程",{exact:true}).waitFor();
   assert.equal(await excludedTurn.getByText("已从上下文排除",{exact:true}).count(),0,"native exclusions do not label user messages, stream errors or thinking-only replies");
   const interrupted=retryConversation.locator(`[data-message-id="${interruptedUser}"]`);await interrupted.getByLabel(/展开或收起执行过程/).click();
-  assert.equal(await interrupted.getByText("连续出现 2 次",{exact:false}).count(),2,"tool calls split repeated error groups");await interrupted.getByText("Request timeout.",{exact:true}).waitFor();await interrupted.getByText("Partial answer before failure",{exact:true}).waitFor();
-  const recoveredTurn=retryConversation.locator(`[data-message-id="${recoveredUser}"]`);await recoveredTurn.getByText("Retry recovered successfully",{exact:true}).waitFor();assert.equal(await recoveredTurn.getByText("Connection error.",{exact:false}).count(),0);
+  assert.equal(await interrupted.getByText("Connection error.",{exact:true}).count(),1);
+  assert.equal(await interrupted.getByText("Request timeout.",{exact:true}).count(),0);
+  await interrupted.getByText("read",{exact:true}).waitFor();await interrupted.getByText("Partial answer before failure",{exact:true}).waitFor();
+  const recoveredTurn=retryConversation.locator(`[data-message-id="${recoveredUser}"]`),pastErrors=recoveredTurn.getByText(/Connection error\.|429 Too Many Requests|Gateway timeout/);
+  await recoveredTurn.getByText("Retry recovered successfully",{exact:true}).waitFor();
   await recoveredTurn.getByLabel(/展开或收起执行过程/).click();
-  assert.match(await recoveredTurn.innerText(),/Before reasoning[\s\S]*思考过程[\s\S]*Retry recovered successfully/);
-  await retryConversation.locator(`[data-message-id="${failedAgainUser}"]`).getByText("连续出现 2 次",{exact:false}).waitFor();
+  assert.equal(await pastErrors.count(),0);
+  assert.match(await recoveredTurn.innerText(),/Partial reply before retry[\s\S]*Before reasoning[\s\S]*思考过程[\s\S]*Retry recovered successfully/);
+  await retryConversation.locator(`[data-message-id="${failedAgainUser}"]`).getByText("Connection error.",{exact:true}).waitFor();
   const retryFork=page.waitForResponse(r=>r.url().endsWith(`/sessions/${retryHistory.getSessionId()}/fork`));await firstRetryTurn.getByRole("button",{name:"fork",exact:true}).last().click();const retryBranch=await(await retryFork).json();
   assert.equal((await request(`/sessions/${retryBranch.id}`)).messages.at(-1).entryId,lastFailure,"merged actions target the final failed attempt");
   await page.getByTitle("Repeated connection errors",{exact:true}).click();
@@ -834,9 +848,10 @@ test("composer: project file search, references, file paste, reasoning sync and 
     await turn.getByText("已从上下文排除",{exact:true}).waitFor();
   }
   await page.reload();await firstRetryTurn.getByText("已从上下文排除",{exact:true}).waitFor();await recoveredTurn.getByText("已从上下文排除",{exact:true}).waitFor();
-  assert.equal(await firstRetryTurn.getByText("连续出现 3 次",{exact:false}).count(),1,"the manually excluded error is kept separate");
+  assert.equal(await firstRetryTurn.getByText("Connection error.",{exact:true}).count(),1,"excluding the last failure does not reveal earlier attempts");
+  assert.equal(await excludedTurn.getByText(streamError,{exact:true}).count(),0);
   assert.equal(await retryConversation.getByText("已从上下文排除",{exact:true}).count(),2,"each manual action labels one message, including a split thinking/text reply");
-  const retrySnapshot=await request(`/sessions/${retryHistory.getSessionId()}`);assert.equal(retrySnapshot.messages.find((m:any)=>m.entryId===excludedFailure).contextExcluded,true,"hiding the note preserves the actual exclusion");assert.equal(retrySnapshot.messages.filter((m:any)=>m.errorMessage).length,20,"all original errors remain available to the trajectory");assert.equal(await recoveredTurn.getByText("Connection error.",{exact:false}).count(),0,"recovered errors stay hidden after reload");assert.ok((await readFile(retryPath,"utf8")).startsWith(retryBytes),"display merging preserves every original entry");await retryConversation.getByText("上下文已压缩",{exact:true}).waitFor();
+  const retrySnapshot=await request(`/sessions/${retryHistory.getSessionId()}`);assert.equal(retrySnapshot.messages.find((m:any)=>m.entryId===excludedFailure).contextExcluded,true,"hiding the note preserves the actual exclusion");assert.equal(retrySnapshot.messages.filter((m:any)=>m.errorMessage).length,20,"all original errors remain available to the trajectory");assert.equal(await pastErrors.count(),0,"recovered errors stay hidden after reload");assert.ok((await readFile(retryPath,"utf8")).startsWith(retryBytes),"display merging preserves every original entry");await retryConversation.getByText("上下文已压缩",{exact:true}).waitFor();
   const recoveredMessages=retrySnapshot.messages.slice(retrySnapshot.messages.findIndex((m:any)=>m.entryId===recoveredUser)+1,retrySnapshot.messages.findIndex((m:any)=>m.entryId===failedAgainUser)),recoveredErrors=recoveredMessages.filter((m:any)=>m.errorMessage);assert.equal(recoveredErrors.length,3);
   await page.getByRole("tab",{name:"轨迹",exact:true}).click();for(const error of recoveredErrors)await page.locator(`[data-trace-id^="message-${error.entryId}-"]`).waitFor();await page.getByRole("tab",{name:"对话",exact:true}).click();
   await page.screenshot({path:join(temp,"merged-retry-errors.png")});
@@ -930,6 +945,27 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await row.click();await diff.waitFor();
       assert.equal(await pane.getByRole("tab",{name:"app.tsx"}).count(),1);
     }finally{await tab.close();}
+  });
+  await t.test("workspace file order is remembered per conversation",async()=>{
+    const tab=await context.newPage(),older=join(project,"sort-a.txt"),newer=join(project,"sort-z.txt");
+    try{
+      await writeFile(older,"old");await utimes(older,1,1);await writeFile(newer,"new");
+      await tab.addInitScript(()=>localStorage.setItem("pi-desk.inspector","true"));
+      const open=async(id:string)=>{
+        await tab.goto(url+"/?sessionId="+id);
+        await tab.getByRole("button",{name:"打开工具"}).click();await tab.getByRole("menuitem",{name:"工作区文件"}).click();
+      };
+      const rows=tab.getByRole("tabpanel",{name:"工作区文件"}).getByRole("button",{name:/^sort-[az]\.txt$/});
+      const sort=tab.getByRole("button",{name:"文件排序"});
+      const firstFile=(name:string)=>rows.first().getByText(name,{exact:true}).waitFor();
+      await open(session.id);await firstFile("sort-a.txt");
+      await sort.click();await tab.getByRole("menuitemradio",{name:"按修改时间排序"}).click();
+      await firstFile("sort-z.txt");
+      await open(interactive.id);await firstFile("sort-a.txt");
+      await open(session.id);await firstFile("sort-z.txt");
+      await sort.click();assert.equal(await tab.getByRole("menuitemradio",{name:"按修改时间排序"}).getAttribute("aria-checked"),"true");
+      await tab.getByRole("menuitemradio",{name:"按名称排序"}).click();await firstFile("sort-a.txt");
+    }finally{await tab.close();await unlink(older);await unlink(newer);}
   });
   await t.test("file layout restores only the selected preview and keeps a failed tab for retry",async()=>{
     const tab=await context.newPage(),reads:string[]=[];let fail=true;
@@ -1121,19 +1157,26 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const retryRun=await request("/sessions",{workspaceId:workspace.id,mode:"minimal",model:"mock/mock"});
   await page.goto(`${url}/?sessionId=${retryRun.id}`);
   await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
-  const retryStatus=retryConversation.getByRole("status").filter({hasText:"正在重试"});
+  const retryStatus=retryConversation.getByRole("status").filter({hasText:"重试（"});
   await request(`/sessions/${retryRun.id}/prompt`,{text:"live-retry-fixture"});
   try{
-    await retryStatus.waitFor();
+    await retryStatus.filter({hasText:"2/3"}).waitFor();
+    assert.doesNotMatch(await retryConversation.innerText(),/正在处理|UND_ERR_SOCKET|ECONNRESET/);
+    await retryStatus.locator("summary").click();
+    assert.equal(await retryConversation.getByText(/UND_ERR_SOCKET|ECONNRESET/).count(),1);
+    await retryStatus.getByText(/ECONNRESET/).waitFor();
     const recoveredStream=retryConversation.getByText("retry-streaming-fixture",{exact:true});
     await recoveredStream.waitFor();
     await retryStatus.waitFor({state:"detached"});
     const streamingSnapshot=await request(`/sessions/${retryRun.id}`);
     assert.equal(streamingSnapshot.record.status,"running");assert.equal(streamingSnapshot.execution.retry,undefined);
+    assert.equal(streamingSnapshot.messages.filter((m:any)=>m.errorMessage&&m.contextExcluded).length,2);
     await page.reload();await recoveredStream.waitFor();assert.equal(await retryStatus.count(),0);
-    assert.equal(retryAttempts,2);
+    assert.equal(retryAttempts,3);
+    assert.doesNotMatch(await retryConversation.innerText(),/UND_ERR_SOCKET|ECONNRESET/);
   }finally{releaseRetry();}
   await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
+  assert.equal(await retryConversation.getByText(/UND_ERR_SOCKET|ECONNRESET/).count(),0);
   for(const name of ["../escape.txt","a:stream",".."]){const response=await authenticatedFetch(url+`/api/files/${workspace.id}/attach`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({files:[{name,data:"aGk="}]})});assert.equal(response.status,400);}
   await page.getByRole("button",{name:"设置",exact:true}).click();await page.getByRole("navigation",{name:"设置",exact:true}).getByRole("button",{name:"模型管理",exact:true}).click();
   await page.getByRole("button",{name:"编辑 mock/mock",exact:true}).click();const modelDialog=page.getByRole("dialog",{name:"编辑模型",exact:true});
@@ -1152,18 +1195,31 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await tab.addInitScript(()=>{
         Object.assign(window,{piDeskChooseDirectory:()=>{}});
         Object.defineProperty(navigator,"clipboard",{value:{writeText:async(text:string)=>{document.body.dataset.copied=text;}}});
+        // Hold back the detail batches until find has jumped to the oldest reply.
+        const fetch=window.fetch;
+        window.fetch=async (...args)=>{
+          const response=await fetch(...args);
+          if(!String(args[0]).endsWith("?history=preview")||response.headers.get("Content-Type")!=="application/x-ndjson")return response;
+          const body=await response.text(),end=body.indexOf("\n")+1;
+          const encoder=new TextEncoder();
+          return new Response(new ReadableStream({start(controller){
+            controller.enqueue(encoder.encode(body.slice(0,end)));
+            window.addEventListener("resume-history",()=>{controller.enqueue(encoder.encode(body.slice(end)));controller.close();},{once:true});
+          }}),{headers:response.headers});
+        };
       });
       const table='| 项目 | 耗时 | 首帧 | 搜索 | 结果 |\n| --- | --- | --- | --- | --- |\n| **A, "B"** | 12 ms | 1 | 250 | 通过 |';
       const source='const fullText = "long string '+ "x".repeat(200)+'";\n'+"// line\n".repeat(100);
       for(let i=1;i<250;i++){
         history.appendMessage({role:"user",content:"History "+i,timestamp:++retryTime});
-        history.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,timestamp:++retryTime,content:[{type:"text",text:"```ts\nconst fullText = "+i+";\n```"}]});
+        history.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,timestamp:++retryTime,content:[...(i===1?[thinking]:[]),{type:"text",text:"```ts\nconst fullText = "+i+";\n```"}]});
       }
       history.appendMessage({role:"user",content:"Markdown checks",timestamp:++retryTime});
       await tab.screenshot({path:join(project,"md-preview.png"),clip:{x:0,y:0,width:24,height:24}});
       const sample="![预览示例](md-preview.png) ![丢失图片](missing.png) [普通链接](md-preview.png) `#014F99`";
       history.appendMessage({...baseReply,stopReason:"stop",errorMessage:undefined,timestamp:++retryTime,content:[{type:"text",text:sample+"\n\n"+table+"\n\n```ts\n"+source+"```"}]});
       await request("/discover",{});
+      const loaded=tab.waitForResponse(url+"/api/sessions/"+history.getSessionId());
       await tab.goto(url+"/?sessionId="+history.getSessionId());
       const view=tab.locator("[data-transcript]"),block=view.locator("figure[data-code-block]").last(),code=block.locator("code");
       await tab.waitForFunction(()=>CSS.highlights.get("hljs-keyword")?.size);
@@ -1185,8 +1241,17 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await tab.keyboard.press("Enter");
       assert.equal(await status.innerText(),"1 / 250");
       await view.getByText("const fullText = 1;",{exact:true}).waitFor();
+      const firstTurn=view.locator('[data-message-role="user"]').first(),detail=firstTurn.locator("details").filter({hasText:thinking.thinking});
+      assert.equal((await loaded).request().headers()["x-pi-desk-transcript"]?.endsWith(":500"),true);
+      assert.equal(await detail.count(),0);
+      await tab.evaluate(()=>window.dispatchEvent(new Event("resume-history")));
+      await detail.waitFor({state:"attached"});
+      assert.equal(await status.innerText(),"1 / 250");
       assert.equal(await tab.evaluate(()=>String(CSS.highlights.get("find-current")?.values().next().value)),"const fullText");
       await tab.keyboard.press("Escape");
+      await firstTurn.getByLabel(/展开或收起执行过程/).click();
+      await detail.locator("summary").click();
+      await detail.getByText(thinking.thinking,{exact:true}).waitFor();
       const copy=async(name:string,expected:string)=>{
         await view.getByRole("button",{name,exact:true}).last().click();
         assert.equal(await tab.evaluate(()=>document.body.dataset.copied),expected);
