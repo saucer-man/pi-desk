@@ -25,6 +25,10 @@ interface GoalState {
 	status: GoalStatus;
 	iteration: number;
 	tokenBudget?: number;
+	deadline?: number;
+	maxTurns?: number;
+	retries?: number;
+	retryAt?: number;
 	tokensUsed: number;
 	noProgressTurns: number;
 	startedAt: number;
@@ -58,6 +62,10 @@ const BlockedParams = Type.Object({
 	reason: Type.String({ description: "The recurring blocker that requires user or external action." }),
 	evidence: Type.String({ description: "Concrete evidence that the same blocker recurred for at least three consecutive goal turns." }),
 });
+
+function toolResult(text: string) {
+	return { content: [{ type: "text" as const, text }], details: undefined };
+}
 
 function newGoalID(): string {
 	return `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -101,6 +109,7 @@ function continuationMarker(goal: GoalState): string {
 
 export default function (pi: ExtensionAPI) {
 	let goal: GoalState | undefined;
+	let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 	let yielded = false;
 	// Tracks the run started by before_agent_start so agent_end attributes
 	// usage and progress to the goal only for goal-owned continuations.
@@ -130,8 +139,20 @@ export default function (pi: ExtensionAPI) {
 		];
 	}
 
-	function updateWidget(ctx: ExtensionContext): void {
+	function exhausted(current: GoalState): boolean {
+		return (current.deadline !== undefined && Date.now() >= current.deadline) ||
+			(current.maxTurns !== undefined && current.iteration >= current.maxTurns) ||
+			(current.tokenBudget !== undefined && current.tokensUsed >= current.tokenBudget);
+	}
+
+	function updateWidget(ctx: ExtensionContext, autoStart = false): void {
 		ctx.ui.setWidget(WIDGET_KEY, goal ? widgetLines(goal) : undefined);
+		ctx.ui.setWidget("pi-desk-long-goal", goal?.deadline ? [
+			goal.id, String(goal.deadline), String(goal.maxTurns), String(goal.retryAt ?? 0), String(autoStart),
+		] : undefined);
+		const eligible = goal && (goal.status === "active" || goal.status === "paused" || goal.retryAt) &&
+			goal.iteration < (goal.maxTurns ?? MAX_AUTO_TURNS) && goal.noProgressTurns < MAX_NO_PROGRESS_TURNS && !exhausted(goal);
+		ctx.ui.setWidget("pi-desk-goal-resume", goal && eligible ? [goal.id, String(goal.iteration)] : undefined);
 	}
 
 	function notify(ctx: ExtensionContext, message: string, level = "info"): void {
@@ -139,11 +160,14 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function stopNotice(ctx: ExtensionContext, current: GoalState, detail: string): void {
-		notify(ctx, `Goal ${current.status.replace("_", " ")}: ${detail}. Use /goal resume to continue or /goal clear to remove it.`, "warning");
+		if (current.retryAt) return;
+		const next = current.status === "budget_limited" ? "Set a new goal or use /goal clear." : "Use /goal resume to continue or /goal clear to remove it.";
+		notify(ctx, `Goal ${current.status.replace("_", " ")}: ${detail}. ${next}`, "warning");
 	}
 
 	function transition(ctx: ExtensionContext, status: GoalStatus, detail: string): boolean {
 		if (!goal || goal.status === status) return false;
+		if (status !== "usage_limited") delete goal.retryAt;
 		goal.status = status;
 		goal.updatedAt = Date.now();
 		persistState();
@@ -187,15 +211,20 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function reconstructState(ctx: ExtensionContext): void {
-		const last = ctx.sessionManager
-			.getBranch()
-			.filter((entry: { type: string; customType?: string }) => entry.type === "custom" && entry.customType === ENTRY_TYPE)
-			.pop() as { data?: GoalState } | undefined;
+		const branch = ctx.sessionManager.getBranch();
+		const index = branch.findLastIndex(entry => entry.type === "custom" && entry.customType === ENTRY_TYPE);
+		const last = branch[index] as { data?: GoalState } | undefined;
 		goal = last?.data ? { ...last.data } : undefined;
 		if (goal && goal.status === "active") {
-			// An active goal restored from disk was interrupted by the restart;
-			// require an explicit resume so a stale session cannot resume spending.
+			// A crash may leave completed model calls after the last settled goal turn.
+			for (const entry of branch.slice(index + 1)) {
+				if (entry.type === "message" && entry.message.role === "assistant") goal.tokensUsed += entry.message.usage?.totalTokens ?? 0;
+			}
 			goal.status = "paused";
+		}
+		if (goal?.deadline && goal.status !== "complete" && exhausted(goal)) {
+			goal.status = "budget_limited";
+			delete goal.retryAt;
 		}
 	}
 
@@ -208,7 +237,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("goal", {
 		description: "Show, set, replace, pause, resume, or clear the session goal",
-		handler: (args, ctx) => {
+		handler: async (args, ctx) => {
 			if (!claim()) return;
 			const command = args.trim();
 			if (!command) {
@@ -224,24 +253,36 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (command === "pause") {
-				if (!goal || goal.status !== "active") {
+				if (!goal || (goal.status !== "active" && !goal.retryAt)) {
 					notify(ctx, goal ? `Goal is ${goal.status}; nothing to pause.` : "No active goal to pause.", "warning");
 					return;
 				}
-				transition(ctx, "paused", "paused by user");
+				if (goal.deadline && ownedRunGoalID === goal.id && goal.status === "active") ctx.abort();
+				else transition(ctx, "paused", "paused by user");
 				return;
 			}
-			if (command === "resume") {
+			const answers = command.startsWith("resume-answer ") ? command.slice(14) : "";
+			if (command === "resume" || command === "resume-auto" || answers) {
 				if (!goal || !RESUMABLE.includes(goal.status)) {
 					notify(ctx, goal ? `Goal is ${goal.status}; only paused, blocked, or limited goals can resume.` : "No goal to resume.", "warning");
 					return;
 				}
+				if (exhausted(goal)) {
+					transition(ctx, "budget_limited", "budget exhausted");
+					return;
+				}
+				delete goal.retryAt;
 				goal.status = "active";
-				goal.noProgressTurns = 0;
+				if (command !== "resume-auto") {
+					goal.noProgressTurns = 0;
+					if (goal.retries !== undefined) goal.retries = 0;
+				}
 				goal.updatedAt = Date.now();
 				persistState();
 				updateWidget(ctx);
-				sendGoalPrompt(ctx, "The user explicitly resumed the paused /goal. Recheck current state and continue working toward this goal:", true);
+				sendGoalPrompt(ctx, answers || (command === "resume-auto"
+					? "Recheck progress and continue this goal. Repeat only safe reads. Verify external effects before acting."
+					: "The user explicitly resumed the paused /goal. Recheck current state and continue working toward this goal:"), true);
 				return;
 			}
 			if (command === "clear") {
@@ -255,7 +296,13 @@ export default function (pi: ExtensionAPI) {
 				notify(ctx, "Goal cleared.");
 				return;
 			}
-			const parsed = goalFromArgs(command);
+			// The long task form uses the same submission and deduplication path as /goal.
+			const config = /^long (\d{1,9}) (\d{1,5}) (\d{1,4}) ([01]) ([01])\s+([\s\S]+)$/.exec(command);
+			const parsed = goalFromArgs(config ? "replace " + config[6] : command);
+			if (config && (!+config[1] || !+config[2] || +config[2] > 20160 || !+config[3])) {
+				notify(ctx, "Invalid long task budget.", "error");
+				return;
+			}
 			if (!parsed.text) {
 				notify(ctx, `Goal not set: ${parsed.error}. Usage: /goal <objective> | replace <objective> | pause | resume | clear`, "warning");
 				return;
@@ -265,14 +312,15 @@ export default function (pi: ExtensionAPI) {
 				text: parsed.text,
 				status: "active",
 				iteration: 0,
-				...(goal?.tokenBudget !== undefined ? { tokenBudget: goal.tokenBudget } : {}),
+				...(config && { tokenBudget: +config[1], deadline: Date.now() + +config[2] * 60000,
+					maxTurns: +config[3], retries: config[4] === "1" ? 0 : undefined }),
 				tokensUsed: 0,
 				noProgressTurns: 0,
 				startedAt: Date.now(),
 				updatedAt: Date.now(),
 			};
 			persistState();
-			updateWidget(ctx);
+			updateWidget(ctx, config?.[5] === "1");
 			sendGoalPrompt(ctx, "Goal mode is active. Complete this goal fully:");
 		},
 	});
@@ -284,21 +332,21 @@ export default function (pi: ExtensionAPI) {
 			"Mark the active /goal complete only when every requirement is verified with evidence. Never call it for partial progress, blockers, or unverified work; tool visibility alone does not activate goal mode.",
 		parameters: CompleteParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			if (!claim()) return { content: [{ type: "text" as const, text: "Goal tools are provided by another extension." }] };
+			if (!claim()) return toolResult("Goal tools are provided by another extension.");
 			const summary = params.summary.trim();
 			const requestedID = params.goal_id.trim();
 			if (!goal || goal.status !== "active") {
 				notify(ctx, "Goal completion rejected: no active goal.", "warning");
-				return { content: [{ type: "text" as const, text: "Goal completion rejected: no active goal." }] };
+				return toolResult("Goal completion rejected: no active goal.");
 			}
 			if (requestedID !== goal.id) {
 				notify(ctx, "Goal completion rejected: goal_id does not match the current goal (stale turn).", "warning");
-				return { content: [{ type: "text" as const, text: "Goal completion rejected: the goal_id does not match the current goal. Re-read the active goal context and retry only if the goal is fully complete." }] };
+				return toolResult("Goal completion rejected: the goal_id does not match the current goal. Re-read the active goal context and retry only if the goal is fully complete.");
 			}
 			const unfinishedTodos = unfinishedTodoCount(ctx);
 			if (unfinishedTodos > 0) {
 				notify(ctx, `Goal completion rejected: ${unfinishedTodos} Todo item(s) remain unfinished.`, "warning");
-				return { content: [{ type: "text" as const, text: `Goal completion rejected: finish the remaining ${unfinishedTodos} Todo item(s) before completing the goal.` }] };
+				return toolResult(`Goal completion rejected: finish the remaining ${unfinishedTodos} Todo item(s) before completing the goal.`);
 			}
 			goal.status = "complete";
 			goal.iteration += 1;
@@ -307,7 +355,7 @@ export default function (pi: ExtensionAPI) {
 			persistState();
 			updateWidget(ctx);
 			notify(ctx, `Goal complete after ${goal.iteration} iteration(s).`);
-			return { content: [{ type: "text" as const, text: `Goal marked complete. Final token usage: ${goal.tokensUsed}.${summary ? ` Summary: ${summary}` : ""}` }] };
+			return toolResult(`Goal marked complete. Token usage so far: ${goal.tokensUsed}.${summary ? ` Summary: ${summary}` : ""}`);
 		},
 	});
 
@@ -318,15 +366,15 @@ export default function (pi: ExtensionAPI) {
 			"Mark the active /goal blocked only at a true impasse: the same blocker recurred for at least three consecutive goal turns and only user or external action can resolve it. Never use it for hard, slow, or unclear-but-recoverable work.",
 		parameters: BlockedParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			if (!claim()) return { content: [{ type: "text" as const, text: "Goal tools are provided by another extension." }] };
+			if (!claim()) return toolResult("Goal tools are provided by another extension.");
 			const reason = params.reason.trim().slice(0, MAX_REASON);
 			if (!goal || goal.status !== "active") {
 				notify(ctx, "Goal blocked rejected: no active goal.", "warning");
-				return { content: [{ type: "text" as const, text: "Goal blocked rejected: no active goal." }] };
+				return toolResult("Goal blocked rejected: no active goal.");
 			}
 			if (params.goal_id.trim() !== goal.id) {
 				notify(ctx, "Goal blocked rejected: goal_id does not match the current goal (stale turn).", "warning");
-				return { content: [{ type: "text" as const, text: "Goal blocked rejected: the goal_id does not match the current goal." }] };
+				return toolResult("Goal blocked rejected: the goal_id does not match the current goal.");
 			}
 			if (transition(ctx, "blocked", reason || "agent reported a recurring blocker")) {
 				goal.iteration += 1;
@@ -335,7 +383,7 @@ export default function (pi: ExtensionAPI) {
 				persistState();
 				updateWidget(ctx);
 			}
-			return { content: [{ type: "text" as const, text: `Goal marked blocked. Reason: ${reason || "unspecified"}. The user can run /goal resume after unblocking.` }] };
+			return toolResult(`Goal marked blocked. Reason: ${reason || "unspecified"}. The user can run /goal resume after unblocking.`);
 		},
 	});
 
@@ -351,12 +399,13 @@ export default function (pi: ExtensionAPI) {
 		updateWidget(ctx);
 	});
 
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		clearTimeout(deadlineTimer);
 		if (!("prompt" in event)) return;
 		if (!claim()) return;
-		const markerIndex = event.prompt.indexOf(CONTINUATION_MARKER_PREFIX);
-		if (goal && goal.status === "active" && markerIndex !== -1) {
+		if (goal && goal.status === "active" && event.prompt.includes(continuationMarker(goal))) {
 			resetRunTracking(goal.id);
+			if (goal.deadline) deadlineTimer = setTimeout(() => ctx.abort(), Math.max(0, goal.deadline - Date.now() + 1));
 		} else {
 			resetRunTracking(undefined);
 		}
@@ -364,16 +413,27 @@ export default function (pi: ExtensionAPI) {
 
 	// Accumulate per assistant message so mid-run goal_complete/goal_blocked
 	// calls see the run's usage so far; agent_end only closes retries.
-	pi.on("message_end", async (event) => {
+	pi.on("message_end", async (event, ctx) => {
 		if (!ownedRunGoalID || !goal || goal.id !== ownedRunGoalID) return;
 		const message = event.message;
 		if (message?.role !== "assistant") return;
+		// The SDK can request a final response after a goal tool has closed the goal.
+		if (goal.deadline && (goal.status === "complete" || goal.status === "blocked")) {
+			goal.tokensUsed += message.usage?.totalTokens ?? 0;
+			persistState();
+			updateWidget(ctx);
+			return;
+		}
 		runTokensUsed += message.usage?.totalTokens ?? 0;
-		if (message.stopReason === "toolUse") runUsedTools = true;
+		if (message.stopReason === "toolUse") {
+			runUsedTools = true;
+			if (goal.tokenBudget && goal.tokensUsed + runTokensUsed >= goal.tokenBudget) ctx.abort();
+		}
 		runFinalStop = { stopReason: message.stopReason, errorMessage: message.errorMessage };
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
+		clearTimeout(deadlineTimer);
 		// Capture the finished run's totals before resetting the tracker.
 		const goalID = ownedRunGoalID;
 		const runTokens = runTokensUsed;
@@ -386,29 +446,37 @@ export default function (pi: ExtensionAPI) {
 		goal.iteration += 1;
 		goal.updatedAt = Date.now();
 
+		if (exhausted(goal)) {
+			transition(ctx, "budget_limited", "token, time or turn budget exhausted");
+			return;
+		}
 		if (event.aborted || finalStop.stopReason === "aborted") {
 			transition(ctx, "paused", "stopped by user");
 			return;
 		}
 		if (finalStop.stopReason === "error") {
 			const message = finalStop.errorMessage ?? "";
-			if (/usage.{0,12}limit|rate.{0,12}limit|quota|429|credit/i.test(message)) {
+			if (/usage.{0,12}limit|rate.{0,12}limit|too many requests|quota|429|credit/i.test(message)) {
+				if (goal.retries !== undefined && goal.retries < 3 && goal.deadline &&
+					/429|rate.{0,12}limit|too many requests/i.test(message) && !/quota|billing|credit/i.test(message)) {
+					const delay = /(?:retry[- ]after|try again in)[: ]+(\d+(?:\.\d+)?)\s*(ms|s|m|h)?/i.exec(message);
+					const seconds = delay ? Number(delay[1]) * ({ms:0.001,m:60,h:3600}[delay[2]?.toLowerCase()] ?? 1) : 0;
+					const wake = Date.now() + 1000 * Math.max(seconds, 60 * 2 ** goal.retries++);
+					if (wake < goal.deadline) goal.retryAt = wake;
+				}
 				transition(ctx, "usage_limited", message);
 			} else {
 				transition(ctx, "blocked", message || "agent ended with an error");
 			}
 			return;
 		}
-		if (goal.tokenBudget !== undefined && goal.tokensUsed >= goal.tokenBudget) {
-			transition(ctx, "budget_limited", `token budget ${goal.tokenBudget} exhausted`);
-			return;
-		}
+		if (goal.retries !== undefined) goal.retries = 0;
 		goal.noProgressTurns = runTools ? 0 : goal.noProgressTurns + 1;
 		if (goal.noProgressTurns >= MAX_NO_PROGRESS_TURNS) {
 			transition(ctx, "paused", `no tool progress for ${goal.noProgressTurns} consecutive goal turns`);
 			return;
 		}
-		if (goal.iteration >= MAX_AUTO_TURNS) {
+		if (!goal.maxTurns && goal.iteration >= MAX_AUTO_TURNS) {
 			transition(ctx, "paused", `reached the ${MAX_AUTO_TURNS} automatic continuation limit`);
 			return;
 		}

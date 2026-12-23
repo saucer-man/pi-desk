@@ -16,8 +16,8 @@ import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { Store, agentDir, deskDir, sessionRoot, subagentSessionPrefix, safeError, inside, binaryPreview } from "./storage.ts";
-import { agentModes, modeIncludes } from "./types.ts";
-import type { AgentMode, ResourceSelection, Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole, Workspace } from "./types.ts";
+import { agentModes, canResumeGoal, modeIncludes } from "./types.ts";
+import type { AgentMode, ResourceSelection, Mode, SessionRecord, SessionSnapshot, ServerEvent, TraceEntry, RunMetrics, Submission, UiRequest, ChatMessage, PendingPrompt, DraftImage, ExecutionState, ModelProbeLog, ConversationRole, Workspace } from "./types.ts";
 import { cleanupWorktree, subagentTool } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, embeddedPlugins, modeMcpFactory, modelDraft, modelDefaults, modelCapabilities, withRequiredThinking } from "./resources.ts";
 import { Scheduler } from "./schedules.ts";
@@ -130,7 +130,7 @@ interface Live {
   session: AgentSession; loader: DefaultResourceLoader; metrics: RunMetrics;
   lastUsed: number;
   evicting?: Promise<void>;
-  submission?: { id: string; files?: PendingPrompt["files"]; received: (message: ChatMessage) => void };
+  submission?: { claim: Submission; files?: PendingPrompt["files"]; received: (message: ChatMessage) => void };
   refreshRole: () => void;
   refreshPrompts: () => Promise<void>;
   runId: string; started: number; turnStarted: number; firstDelta?: number;
@@ -138,6 +138,7 @@ interface Live {
   tools: Map<string, { started: number; trace: TraceEntry; waits?:Map<string,number> }>;
   diagnostics:SessionDiagnostics;
   directWait?:number;
+  longRun?:boolean;
   widgets: Record<string, string[]>;
   workingMessage?: string;
   progressTimer?: ReturnType<typeof setTimeout>;
@@ -412,7 +413,7 @@ export class Runtime {
       if (live) { await this.release(live, "quit"); this.live.delete(record.id); }
       this.sessionOwners.delete(sessionKey(record.sessionPath));
       // Keep unsent input when its native conversation was removed elsewhere.
-      if (record.draft || record.draftImages?.length || record.pending?.length) record.sessionPath = undefined;
+      if (record.outcome === "interrupted" || record.draft || record.draftImages?.length || record.pending?.length) record.sessionPath = undefined;
       else this.store.state.sessions = this.store.state.sessions.filter(r => r.id !== record.id);
     }
     if (changed) this.changed();
@@ -697,6 +698,8 @@ export class Runtime {
     const countRequest = (model: { provider: string; id: string }) => {
       if (!modelRuntime.getPhysicalModel(model.provider, model.id)) return;
       record.modelRequests = (record.modelRequests || 0) + 1;
+      // The SDK has written the first user message, but the file watcher may not have run yet.
+      record.sessionPath ??= manager.getSessionFile();
       this.trace(id, "model_request", "模型调用", { provider: model.provider, model: model.id }); this.store.save();
       this.progress(id);
     };
@@ -778,12 +781,15 @@ export class Runtime {
   private onEvent(record: SessionRecord, live: Live, event: AgentSessionEvent) {
     live.lastUsed = Date.now();
     const now = performance.now();
+    const submission = event.type === "message_start" && event.message.role === "user" ? live.submission : undefined;
+    if (submission) submission.claim.state = "accepted";
     if (event.type === "message_start" || event.type === "message_end") { record.updatedAt = new Date().toISOString(); this.changed(record); }
     if (event.type === "queue_update") {
       const remaining = { steer: [...event.steering], followUp: [...event.followUp] };
       record.pending = (record.pending || []).filter(p => { if (p.paused || !p.queuedText) return true; const queue = remaining[p.behavior]; const index = queue.indexOf(p.queuedText); if (index < 0) return false; queue.splice(index, 1); return true; });
       this.changed(record);
     }
+    if (event.type === "agent_start") live.longRun = !!record.longGoal && live.widgets["pi-desk-goal"]?.[1]==="status:active";
     if (event.type === "agent_start" && record.status !== "running") { record.status = "running"; live.started = now; live.runId = randomUUID(); live.metrics = { startedAt: new Date().toISOString() }; this.changed(record); }
     if (event.type === "turn_start") { live.turnStarted = now; live.firstDelta = undefined; live.lastDelta = undefined; this.trace(record.id, "model", "模型轮次开始"); }
     if ((event.type === "message_start" || event.type === "message_update") && event.message.role === "assistant") {
@@ -822,7 +828,12 @@ export class Runtime {
       this.changed(record);
     }
     if(event.type==="agent_start"&&live.directWait){live.directWait=0;this.progress(record.id);}
-    if (event.type === "tool_execution_start") { const trace = this.trace(record.id, "tool_start", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }); live.tools.set(event.toolCallId, { started: now, trace }); }
+    if (event.type === "tool_execution_start") {
+      const safe = ["read","grep","find","ls"].includes(event.toolName) &&
+        live.session.getAllTools().some(tool=>tool.name===event.toolName && tool.sourceInfo.source==="builtin");
+      const trace = this.trace(record.id, "tool_start", event.toolName, { toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId, safe });
+      live.tools.set(event.toolCallId, { started: now, trace });
+    }
     if ((event.type==="tool_execution_start"||event.type==="tool_execution_update"&&event.toolName==="codemode")&&live.diagnostics.servers.size) {
       const tool=live.tools.get(event.toolCallId);
       if(tool){
@@ -856,7 +867,11 @@ export class Runtime {
       record.outcome = record.error ? "failed" : event.aborted ? "cancelled" : record.outcome ?? "completed";
       live.metrics.endedAt = new Date().toISOString(); live.metrics.durationMs = live.started ? now - live.started : undefined;
       if(record.parentId)record.lastRun=live.metrics;
-      record.unread = true; record.updatedAt = live.metrics.endedAt; this.trace(record.id, "settled", event.aborted ? "运行已停止" : "运行结束", live.metrics); this.changed(record); this.progress(record.id);
+      const status = live.widgets["pi-desk-goal"]?.[1];
+      const label = live.longRun && status==="status:complete" ? "长期任务已完成" :
+        live.longRun && status!=="status:active" ? "长期任务需要处理" : record.error ? "任务运行失败" : event.aborted ? "运行已停止" : "运行结束";
+      record.unread = true; record.updatedAt = live.metrics.endedAt;
+      this.trace(record.id, "settled", label, {...live.metrics, ...(live.longRun && (status==="status:active" || record.longGoal?.retryAt) && {silent:true})}); this.changed(record); this.progress(record.id);
     }
     if(event.type!=="message_update"){
       live.fileVersion = sessionVersion(live.session.sessionManager.getSessionFile());
@@ -865,12 +880,11 @@ export class Runtime {
     if (record.parentId && (event.type === "tool_execution_start" || event.type === "tool_execution_end" || event.type === "agent_settled")) {
       this.emit({ type: "subagent_progress", sessionId: record.id, data: this.subagentProgress(record) });
     }
-    const submission = event.type === "message_start" && event.message.role === "user" ? live.submission : undefined;
     if (submission && event.type === "message_start") {
       live.submission = undefined;
       submission.received(event.message as ChatMessage);
     }
-    this.emit({ type: "event", sessionId: record.id, data: submission ? { ...event, clientId: submission.id } : event });
+    this.emit({ type: "event", sessionId: record.id, data: submission ? { ...event, clientId: submission.claim.id } : event });
   }
   subagentProgress(record: SessionRecord): string | undefined {
     if (!record.parentId || record.status !== "running") return;
@@ -1131,7 +1145,8 @@ export class Runtime {
       for(const call of tools.values())waitingSince??=call.waits?.get(status.name);
       return {...status,waitingSince};
     });
-    return { record, messages, transcript, stats: own, aggregate, metrics, timings:live.diagnostics.timings, mcp, execution: { streaming, runningTools: [...tools.keys()], retry: record.status === "running" ? retry : undefined }, widgets: live.widgets, thinkingLevels: session.getAvailableThinkingLevels(), systemPrompt,
+    return { record, messages, transcript, stats: own, aggregate, metrics,
+      interruptedTools:record.outcome==="interrupted" ? this.interruptedTools(live) : undefined, timings:live.diagnostics.timings, mcp, execution: { streaming, runningTools: [...tools.keys()], retry: record.status === "running" ? retry : undefined }, widgets: live.widgets, thinkingLevels: session.getAvailableThinkingLevels(), systemPrompt,
       tools: activeTools, model: session.model && `${session.model.provider}/${session.model.id}`, thinking: session.thinkingLevel,
       resources: {
         skills: loader.getSkills().skills.map(s => ({ name: s.name, description: s.description })),
@@ -1172,19 +1187,117 @@ export class Runtime {
     const workspace=this.remote.workspaceFor(id);if(workspace)await this.remote.connect(workspace);
     return live;
   }
-  async goalAction(id: string, operation: "pause" | "resume" | "clear") {
+  private interruptedTools(live: Live) {
+    const pending = new Map<string,{name:string;detail:string;safe:boolean}>();
+    const branch = live.session.sessionManager.getBranch();
+    const start = branch.findLastIndex(e=>e.type==="custom" && e.customType==="pi-desk-event" && (e.data as TraceEntry)?.type==="run_start");
+    for (const entry of branch.slice(Math.max(0,start))) {
+      if (entry.type==="message") {
+        const m = entry.message;
+        if (m.role==="assistant") for (const part of m.content) if (part.type==="toolCall") {
+          const args=part.arguments??{};
+          pending.set(part.id,{name:part.name,detail:String(args.path??args.command??args.pattern??"").slice(0,180),safe:false});
+        }
+        if (m.role==="toolResult" && !m.isError) pending.delete(m.toolCallId);
+      }
+      if (entry.type!=="custom" || entry.customType!=="pi-desk-event") continue;
+      const trace=entry.data as TraceEntry, data=trace?.data as {toolCallId?:string;safe?:boolean};
+      if (trace?.type==="tool_start" && data?.toolCallId) {
+        pending.set(data.toolCallId,{name:trace.label,detail:pending.get(data.toolCallId)?.detail??"",safe:data.safe===true});
+      }
+      if (trace?.type==="tool_end" && data?.toolCallId) pending.delete(data.toolCallId);
+    }
+    return [...pending.values()];
+  }
+
+  resumeGoals() {
+    for (const record of this.store.state.sessions) {
+      if (record.autoResumeGoal && record.outcome==="interrupted") this.resumeBackground(record,"auto");
+    }
+  }
+
+  resumeBackground(record:SessionRecord, operation:"auto"|"retry") {
+    if (record.parentId || record.archived || record.resuming || record.approvals?.length || record.status==="running") return;
+    record.resuming=true;
+    void this.recover(record,operation).catch(error=>{
+      record.error=safeError(error);
+      if (operation==="retry" && this.live.has(record.id)) this.trace(record.id,"attention","长期任务需要处理");
+    }).finally(()=>{
+      if(operation==="retry" && record.longGoal?.retryAt && record.longGoal.retryAt<=Date.now()) delete record.longGoal.retryAt;
+      delete record.resuming;this.changed(record);
+    });
+  }
+
+  async recover(record:SessionRecord, operation:"resume"|"dismiss"|"auto"|"retry", verified=false, answers?:Record<string,unknown>) {
+    const {id}=record, retry=operation==="retry", automatic=retry || operation==="auto";
+    const interrupted=()=>!this.closing && !record.parentId && (retry ?
+      record.outcome==="failed" && !!record.longGoal?.retryAt && record.longGoal.retryAt<=Date.now() :
+      record.status==="paused" && record.outcome==="interrupted");
+    if (!interrupted()) return false;
+    if (operation==="dismiss") {
+      record.outcome="cancelled";delete record.error;delete record.autoResumeGoal;delete record.approvals;this.changed(record);return true;
+    }
+    if (record.archived || !this.store.state.workspaces.some(w=>w.id===record.workspaceId && !w.hidden && !w.archived)) throw Error("请先恢复工作区和会话");
+    if (!record.sessionPath) throw Error("缺少原会话记录，请手动确认任务");
+    const live=await this.preparePrompt(id);
+    if (!interrupted() || !live.session.isIdle) return false;
+    const user=live.session.messages.findLast(m=>m.role==="user");
+    if (!record.sessionPath || !sessionVersion(record.sessionPath) || !user) throw Error("缺少原会话记录，请手动确认任务");
+    if ((automatic || !verified) && this.interruptedTools(live).some(tool=>!tool.safe)) {
+      if (operation==="auto") return false;
+      throw Error("请先核对中断操作的执行结果");
+    }
+    const [goalId,iteration]=live.widgets["pi-desk-goal-resume"]??[];
+    const goal=canResumeGoal(live.widgets["pi-desk-goal"],user.content,goalId);
+    if (goal && live.widgets["pi-desk-goal"]?.[1]==="status:budget_limited") throw Error("预算已用尽");
+    const decisions=record.approvals?.map(request=>{
+      const answer=answers?.[request.id];
+      if (automatic || (request.type==="confirm" ? answer!==true : typeof answer!=="string" || !answer.trim() || answer.length>10000))
+        throw Error("请先处理待确认事项");
+      return {question:request.title, message:request.message, answer};
+    });
+    const reply=decisions?.length ? "用户已答复中断前的提问。请先核对当前状态，原操作如需授权必须重新请求确认。答复记录："+JSON.stringify(decisions) : "";
+    if (retry) {
+      if (!goal || !goalId || record.longGoal?.id!==goalId || record.longGoal.deadline<=Date.now() ||
+          Number(live.widgets["pi-desk-long-goal"]?.[3])!==record.longGoal.retryAt) throw Error("目标已变更或到期，请手动确认");
+    } else if (operation==="auto") {
+      const policy=record.autoResumeGoal;
+      if (!goal || !policy || !goalId || policy.id!==goalId || policy.attempted===iteration) throw Error("目标已变更、达到限制或本轮已自动恢复，请手动确认");
+      // Persist the attempt with run_start so a crash in this turn cannot cause a restart loop.
+      policy.attempted=iteration;
+    }
+    if (goal) await this.goalAction(id,automatic?"resume-auto":"resume",live,reply);
+    else {
+      const prompt="上次任务因服务退出而中断。请结合会话历史、TODO 和工作区实际状态，先核实进度，再继续未完成的任务。可重新读取文件和搜索。对于结果不明确的写入、命令或外部操作，先核实实际结果，避免重复执行。如果无法判断原任务或无法安全继续，请向我说明。";
+      void this.runPrompt(record,live,prompt+reply,undefined,"followUp",undefined,true)
+        .catch(error=>this.emit({type:"notice",sessionId:id,data:{type:"error",message:safeError(error)}}));
+    }
+    return true;
+  }
+
+  async goalAction(id: string, operation: "pause" | "resume" | "resume-auto" | "clear" | "enableAutoResume" | "disableAutoResume", prepared?: Live, reply="") {
     const record = this.store.record(id);
     if (record.archived) throw new Error("请先恢复归档会话");
-    const live = await (operation === "resume" ? this.preparePrompt(id) : this.get(id));
+    if (operation==="resume" && !prepared && record.outcome==="interrupted") throw Error("请通过任务恢复继续此目标");
+    const live = prepared ?? await (operation === "resume" ? this.preparePrompt(id) : this.get(id));
     const runner = live.session.extensionRunner;
     const path = embeddedPlugins.find(plugin => plugin.name === "pi-desk-goal")?.path;
     const command = runner.getRegisteredCommands().find(command => command.name === "goal" && command.sourceInfo.path === path);
     if (!command || !live.widgets["pi-desk-goal"]?.length) throw new Error("当前会话没有可操作的目标");
-    if (operation !== "resume") {
+    if (operation==="enableAutoResume" || operation==="disableAutoResume") {
+      const goalId=live.widgets["pi-desk-goal-resume"]?.[0];
+      if (operation==="enableAutoResume" && (!goalId || record.parentId)) throw Error("当前目标不支持自动恢复");
+      record.autoResumeGoal=operation==="enableAutoResume"?{id:goalId}:undefined;
+      this.changed(record);return;
+    }
+    if (operation !== "resume" && operation !== "resume-auto") {
       await command.handler(operation, runner.createCommandContext());
+      this.changed(record);
       return;
     }
-    void this.runPrompt(record, live, `/${command.invocationName} resume`, undefined, "steer", undefined, true)
+    if (record.longGoal && (record.longGoal.deadline<=Date.now() || live.widgets["pi-desk-goal"]?.[1]==="status:budget_limited")) throw Error("预算已用尽");
+    if (!live.session.isIdle || record.status==="running") throw Error("请等待当前运行结束");
+    void this.runPrompt(record, live, `/${command.invocationName} ${reply ? "resume-answer "+reply : operation}`, undefined, "steer", undefined, true)
       .catch(error => this.emit({ type: "notice", sessionId: id, data: { type: "error", message: safeError(error) } }));
   }
 
@@ -1197,26 +1310,36 @@ export class Runtime {
 
   async runPrompt(record: SessionRecord, live: Live, text: string, images: ImageContent[] | undefined, behavior: "steer" | "followUp", signal?: AbortSignal, preserveDraft=false, submission?: Live["submission"]) {
     const { id } = record;
+    if (this.closing) throw Error("服务正在退出");
     if (this.live.get(id) !== live || live.resourcesStale && live.session.isIdle && record.status !== "running") throw Error("会话资源已更改，请重试");
     signal?.throwIfAborted();
     if (record.archived) throw new Error("请先恢复归档会话");
     if (!text.trim() && !images?.length) throw new Error("请输入消息或添加图片");
+    const claim = submission?.claim;
+    const remember = () => {
+      if (claim) record.recentSubmissions = [...(record.recentSubmissions ?? []).slice(-19), claim];
+    };
     if (live.session.isStreaming || record.status === "running") {
-      if (behavior === "followUp") {
-        (record.pending ??= []).push({ id: submission?.id ?? randomUUID(), text, files:submission?.files??(record.draft===text?record.draftFiles:undefined), images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, paused: false });
-        record.updatedAt = new Date().toISOString(); this.changed(record); return;
+      const item: PendingPrompt = { id: claim?.id ?? randomUUID(), text, files:submission?.files??(record.draft===text?record.draftFiles:undefined), images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, paused: false };
+      remember();
+      if (behavior === "steer") {
+        if (claim) this.store.save();
+        await submitPrompt(live.session, text, images, "steer");
+        item.queuedText = live.session.getSteeringMessages().at(-1);
+        record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1;
       }
-      await submitPrompt(live.session, text, images, "steer");
-      const queuedText = (behavior === "steer" ? live.session.getSteeringMessages() : live.session.getFollowUpMessages()).at(-1);
-      if (queuedText) (record.pending ??= []).push({ id: randomUUID(), text, files:record.draft===text?record.draftFiles:undefined, images: this.store.cacheImages((images || []).map(i => ({ ...i, id: randomUUID(), name: "队列图片" }))), behavior, queuedText, paused: false });
-      record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1; record.updatedAt = new Date().toISOString(); this.changed(record); return;
+      if (claim) claim.state = "accepted";
+      if (behavior === "followUp" || item.queuedText) (record.pending ??= []).push(item);
+      record.updatedAt = new Date().toISOString(); this.changed(record); return;
     }
     live.refreshRole();
     live.workingMessage = undefined; live.retry = undefined;
     record.userTurns = (record.userTurns ?? live.session.getSessionStats().userMessages) + 1;
+    if (record.longGoal) delete record.longGoal.retryAt;
+    delete record.approvals;
     record.status = "running"; record.outcome = undefined; record.error = undefined;
     if (!preserveDraft && (record.draft || record.draftImages?.length)) { record.draft = ""; record.draftFiles = []; record.draftImages = []; record.draftVersion = (record.draftVersion ?? 0) + 1; } record.updatedAt = new Date().toISOString();
-    if (record.title === "新会话") { record.title = text.trim().slice(0, 64) || "图片任务"; live.session.setSessionName(record.title); }
+    if (record.title === "新会话") { record.title = text.trim().replace(/^\/goal long \d+ \d+ \d+ [01] [01] /,"").slice(0, 64) || "图片任务"; live.session.setSessionName(record.title); }
     live.runId = randomUUID(); live.started = performance.now(); live.generationMs = 0; live.output = 0;
     live.metrics = { startedAt: new Date().toISOString() };
     if(record.parentId)record.lastRun=live.metrics;
@@ -1224,9 +1347,9 @@ export class Runtime {
       live.directWait=Date.now();
       if(live.diagnostics.servers.size)this.progress(id);
     }
-    this.trace(id, "run_start", "任务开始"); this.changed(record);
+    this.trace(id, "run_start", "任务开始"); remember(); this.changed(record);
     live.submission = submission;
-    try { await submitPrompt(live.session, text, images); await live.session.waitForIdle(); }
+    try { await submitPrompt(live.session, text, images); if (claim) claim.state = "accepted"; await live.session.waitForIdle(); }
     catch (error) { record.status = this.stopping.has(id) ? "paused" : "error"; record.outcome = record.status === "paused" ? "cancelled" : "failed"; record.error = safeError(error); this.trace(id, "error", record.error); throw error; }
     finally {
       if (live.submission === submission) live.submission = undefined;
@@ -1243,7 +1366,7 @@ export class Runtime {
     if(this.stopping.has(id))return;
     this.stopping.add(id);
     for (const controller of this.delegations.get(id) ?? []) controller.abort();
-    try { for (const child of this.store.state.sessions.filter(r => r.parentId === id && r.status === "running")) await this.stop(child.id); await this.live.get(id)?.session.abort(); const record = this.store.record(id); record.status = "paused"; record.outcome = "cancelled"; for (const pending of record.pending || []) pending.paused = true; this.changed(record); }
+    try { for (const child of this.store.state.sessions.filter(r => r.parentId === id && r.status === "running")) await this.stop(child.id); await this.live.get(id)?.session.abort(); const record = this.store.record(id); record.status = "paused"; record.outcome = "cancelled"; delete record.autoResumeGoal; delete record.approvals; if(record.longGoal)delete record.longGoal.retryAt; for (const pending of record.pending || []) pending.paused = true; this.changed(record); }
     finally { this.stopping.delete(id); }
   }
   async change(id: string, options: { model?: string; thinking?: string; mode?: Mode }) {
@@ -1457,13 +1580,25 @@ export class Runtime {
     if (this.closing) return undefined;
     signal?.throwIfAborted(); const id = randomUUID();
     return new Promise(resolve => {
-      const complete = (value: unknown) => { signal?.removeEventListener("abort", abort); this.requests.delete(id); this.emit({ type: "ui_done", data: { id } }); resolve(value); };
+      const record=request.sessionId && !request.oauth && ["confirm","question"].includes(request.type) ? this.store.record(request.sessionId) : undefined;
+      const complete = (value: unknown) => {
+        if (!this.closing && record?.approvals) {
+          record.approvals=record.approvals.filter(r=>r.id!==id);
+          if (!record.approvals.length) delete record.approvals;
+          this.store.save();
+        }
+        signal?.removeEventListener("abort", abort); this.requests.delete(id); this.emit({ type: "ui_done", data: { id } }); resolve(value); };
       const abort = () => complete(undefined);
-      const full = { ...request, id }; this.requests.set(id, { request: full, resolve: complete }); signal?.addEventListener("abort", abort, { once: true }); this.emit({ type: "ui", data: full });
+      const full = { ...request, id };
+      if (record?.status==="running" && this.live.has(record.id)) {
+        if (!record.parentId) { (record.approvals??=[]).push(full); this.store.save(); }
+        this.trace(record.id,"attention","任务等待确认");
+      }
+      this.requests.set(id, { request: full, resolve: complete }); signal?.addEventListener("abort", abort, { once: true }); this.emit({ type: "ui", data: full });
     });
   }
   private ui(sessionId: string): ExtensionUIContext {
-    const ask = (type: string, title: string, extra = {}, opts?: { signal?: AbortSignal }) => this.ask({ sessionId, type, title, ...extra }, opts?.signal);
+    const ask = (type: string, title: string, extra = {}, opts?: { signal?: AbortSignal }) => this.ask({ sessionId, type, title, ...extra }, opts?.signal ?? this.live.get(sessionId)?.session.agent.signal);
     const setStatus = (key: string, text: string | undefined) => {
       this.emit({ type: "status", sessionId, data: { key, text } });
       if (key !== "working") return;
@@ -1487,7 +1622,28 @@ export class Runtime {
         this.emit({type:"notice",sessionId,data:{message,type}});
       },
       setStatus,
-      setWidget: (key, value) => { const live = this.live.get(sessionId); if (!live) return; if (Array.isArray(value)) live.widgets[key] = value; else if (!value) delete live.widgets[key]; this.emit({ type: "widget", sessionId, data: { key, lines: live.widgets[key] || [] } }); },
+      setWidget: (key, value) => {
+        const live = this.live.get(sessionId); if (!live) return;
+        if (Array.isArray(value)) live.widgets[key] = value; else if (!value) delete live.widgets[key];
+        if (key==="pi-desk-long-goal") {
+          const record=this.store.record(sessionId);
+          const [id,deadline,turns,retryAt,start]=live.widgets[key]??[];
+          if (!id) delete record.longGoal;
+          else {
+            const waiting=record.status==="running" || (record.longGoal?.id===id && record.longGoal.retryAt===Number(retryAt)) ? Number(retryAt) : undefined;
+            record.longGoal={id,deadline:Number(deadline),maxTurns:Number(turns),retryAt:waiting || undefined};
+            if (start==="true" && !record.parentId && record.status==="running") record.autoResumeGoal={id};
+          }
+        }
+        if (key==="pi-desk-goal-resume") {
+          const record=this.store.record(sessionId);
+          const paused=!this.closing && record.status==="running" && live.widgets["pi-desk-goal"]?.[1]==="status:paused";
+          if (record.autoResumeGoal && (paused || record.autoResumeGoal.id!==live.widgets[key]?.[0])) {
+            delete record.autoResumeGoal;this.changed(record);
+          }
+        }
+        this.emit({ type: "widget", sessionId, data: { key, lines: live.widgets[key] || [] } });
+      },
       setWorkingMessage: message => setStatus("working", message),
       editor: async (title, prefill) => await ask("input", title, { message: prefill }) as string | undefined,
       onTerminalInput: () => () => {}, setWorkingVisible() {}, setWorkingIndicator() {}, setHiddenThinkingLabel() {}, setFooter() {}, setHeader() {}, setTitle() {}, custom: unsupported,
@@ -1509,5 +1665,20 @@ export class Runtime {
     }
     finally { clearTimeout(timer);live.session.dispose(); }
   }
-  async shutdown() { this.closing = true; clearInterval(this.idleTimer); for (const group of this.delegations.values()) for (const controller of group) controller.abort(); this.scheduler.close(); await this.remote.close(); await this.browser.close(); for (const controller of this.authControllers.values()) controller.abort(); for (const pending of this.requests.values()) pending.resolve(undefined); await Promise.allSettled([...this.live.values()].map(l => this.release(l, "quit"))); for (const record of this.store.state.sessions) if (record.status === "running") record.status = "paused"; await this.scheduler.drain(); await Promise.allSettled([...this.proxyAgents.values()].map(agent=>agent.destroy())); this.store.save(); }
+  async shutdown() {
+    this.closing = true; clearInterval(this.idleTimer);
+    const running = this.store.state.sessions.filter(r=>r.status==="running" && !this.stopping.has(r.id));
+    for (const group of this.delegations.values()) for (const controller of group) controller.abort();
+    this.scheduler.close(); await this.remote.close(); await this.browser.close();
+    for (const controller of this.authControllers.values()) controller.abort();
+    for (const pending of this.requests.values()) pending.resolve(undefined);
+    await Promise.allSettled([...this.live.values()].map(l => this.release(l, "quit")));
+    await this.scheduler.drain();
+    for (const record of running) {
+      if (!record.approvals?.length && (record.outcome==="completed" || record.outcome==="truncated")) continue;
+      record.status="paused";record.outcome="interrupted";record.unread=true;
+      for(const item of record.pending ?? []) item.paused=true;
+    }
+    await Promise.allSettled([...this.proxyAgents.values()].map(agent=>agent.destroy())); this.store.save();
+  }
 }

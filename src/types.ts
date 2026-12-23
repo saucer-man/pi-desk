@@ -40,7 +40,8 @@ export interface DraftFile { offset: number; path: string }
 export interface DraftImage { type: "image"; id: string; name: string; mimeType: string; cacheKey?: string; data?: string; missing?: boolean }
 export interface BrowserCapture { url: string; selector: string; image: string }
 export interface PendingPrompt { id: string; text: string; files?: DraftFile[]; images: DraftImage[]; behavior: "steer" | "followUp"; paused: boolean; queuedText?: string }
-export type RunOutcome = "completed" | "truncated" | "cancelled" | "failed";
+export type RunOutcome = "completed" | "truncated" | "cancelled" | "failed" | "interrupted";
+export interface Submission { id: string; state: "claimed" | "accepted" }
 export interface SessionRecord {
   id: string; title: string; workspaceId: string; cwd: string; mode: Mode;
   status: Status; outcome?: RunOutcome; sessionPath?: string; listingVersion?: string; parentId?: string; depth: number;
@@ -49,6 +50,13 @@ export interface SessionRecord {
   error?: string; readOnly?: boolean; model?: string; thinking?: string; instructions?: string; roleId?: string;
   remoteHistory?: {sourcePath:string;sha256:string;importedAt:string};
   modelRequests?: number; modelRequestsEstimated?: boolean;
+  recentSubmissions?: Submission[];
+  autoResumeGoal?: { id: string; attempted?: string };
+  resuming?: boolean;
+  longGoal?: { id: string; deadline: number; maxTurns: number; retryAt?: number };
+  approvals?: UiRequest[];
+  retryId?: string;
+  delegation?: { mode: "single" | "parallel" | "chain"; index: number; total: number };
   userTurns?: number; lastStats?: Stats; lastRun?: RunMetrics;
   parentToolCallId?: string;
   worktree?: { root: string; path?: string; branch: string; baseHead: string; baseBranch: string; commit?: string; integrationBase?: string; integratedCommit?: string; integrated?: boolean };
@@ -67,7 +75,14 @@ export interface ExecutionState { streaming?: { timestamp: number; thinkingIndex
 export interface SlashCommandInfo { name: string; description?: string }
 export interface LoadTiming { phase:string; ms:number; plugin?:string }
 export interface McpStatus { name:string; state:"connecting"|"connected"|"failed"|"needs-auth"|"disconnected"; startedAt:number; durationMs?:number; tools:number; error?:string; waitingSince?:number }
+export function canResumeGoal(lines?: string[], input?: ChatMessage["content"], goalId?: string) {
+  if (!/^status:(paused|blocked|usage_limited|budget_limited)$/.test(lines?.[1] ?? "")) return false;
+  // A previously paused goal may coexist with a later, unrelated task.
+  const marker = "<!-- pi-desk-goal:" + (goalId ? goalId + ":" : "");
+  return input===undefined || (typeof input==="string" ? input.includes(marker) : input.some(p=>p.text?.includes(marker)));
+}
 export interface SessionSnapshot {
+  interruptedTools?: { name: string; detail: string; safe: boolean }[];
   timings?: LoadTiming[]; mcp?: McpStatus[];
   transcript?: { version: string; length: number };
   record: SessionRecord; messages: ChatMessage[]; stats: Stats; metrics: RunMetrics; execution?: ExecutionState;
@@ -82,7 +97,7 @@ export interface ModelInfo { id: string; provider: string; name: string; sdkMatc
 export interface ModelProbeLog { at:string; kind:"info"|"request"|"response"|"output"|"result"|"error"; data:unknown }
 export interface OAuthState { provider: string; url?: string; message?: string; userCode?: string; status: "waiting" | "complete" | "error" | "cancelled" }
 export interface UiRequest { id: string; sessionId?: string; type: string; title: string; message?: string; options?: string[]; url?: string; oauth?: { provider: string; kind: string; placeholder?: string; labels?: string[] } }
-export interface ScheduledTask { id:string;name:string;prompt:string;workspaceId:string;model:string;thinking?:string;mode:Mode;frequency:"once"|"daily"|"weekly";time?:string;weekday?:number;runAt?:string;enabled:boolean;nextRunAt?:string;lastRunAt?:string;lastSessionId?:string;lastStatus?:"running"|"idle"|"paused"|"error"|"skipped"|"truncated";lastError?:string;lastSlot?:string;createdAt:string;updatedAt:string }
+export interface ScheduledTask { id:string;name:string;prompt:string;workspaceId:string;model:string;thinking?:string;mode:Mode;frequency:"once"|"daily"|"weekly";time?:string;weekday?:number;runAt?:string;enabled:boolean;nextRunAt?:string;lastRunAt?:string;lastSessionId?:string;lastStatus?:"running"|"idle"|"paused"|"error"|"skipped"|"truncated";lastError?:string;lastSlot?:string;missedSlot?:string;createdAt:string;updatedAt:string }
 export interface ProxyConfig { global?: string; providers?:Record<string,string|null> }
 export interface State { sshLegacyImported?:boolean; schedules?: ScheduledTask[]; version: 1; workspaces: Workspace[]; sessions: SessionRecord[]; preferences: { lastWorkspaceDirectory?: string; language?: "zh-CN" | "en"; windowsNotifications?: boolean; theme: "light" | "dark" | "system"; maxRetries?: number; disabledSkills?: string[]; pluginOverrides?:Record<string,boolean>; proxy?: ProxyConfig; modelSelection?:Record<string,string[]>; roles?: ConversationRole[]; defaultRoleId?: string; modes?: AgentMode[]; defaultModeId?: Mode }; migratedFrom?: string }
 export interface ServerEvent { type: string; sessionId?: string; data?: unknown }

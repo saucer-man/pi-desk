@@ -5,7 +5,7 @@ import type { BrowserCapture, DraftFile, DraftImage, State, SessionSnapshot, Ses
 export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal, prefix?:SessionSnapshot["transcript"]): Promise<T> {
   const headers:HeadersInit|undefined = prefix ? {"X-Pi-Desk-Transcript":prefix.version+":"+prefix.length} : data === undefined ? undefined : { "Content-Type": "application/json" };
   const res = await fetch("/api" + path, { method, signal, headers, body: data === undefined ? undefined : JSON.stringify(data) });
-  const body = await res.json(); if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`),{status:res.status}); return body;
+  const body = await res.json(); if (!res.ok) throw Object.assign(new Error(body.error ? t(body.error) : `HTTP ${res.status}`),{status:res.status,uncertain:body.uncertain}); return body;
 }
 export interface Catalog { globalDefault?:string; defaultProvider?: string; defaultModel?: string; models: ModelInfo[]; allModels?: ModelInfo[]; selection?:Record<string,string[]>; providers: { id: string; name: string; configured: boolean; oauth: boolean; apiKey: boolean; builtinApiKey?: boolean; builtinKeyStored?:boolean; authType?:"api_key"|"oauth" }[]; warning?: string; agentDir: string }
 export const CODE_THEMES = [["github-light","GitHub Light"],["github-dark","GitHub Dark"],["vitesse-light","Vitesse Light"],["vitesse-dark","Vitesse Dark"],["minimal-light","Minimal Light"],["minimal-dark","Minimal Dark"],["github-hc-light","GitHub HC Light"],["github-hc-dark","GitHub HC Dark"],["catppuccin-latte","Catppuccin Latte"],["catppuccin-mocha","Catppuccin Mocha"]] as const;
@@ -247,7 +247,7 @@ let state: AppState = ({
     }
     if (event.type === "trace" && event.sessionId) {
       const trace = event.data as TraceEntry; const id = event.sessionId;
-      if(trace.type==="settled"&&!notified.has(trace.id)){
+      if((trace.type==="settled" || trace.type==="attention") && !(trace.data as {silent?:boolean})?.silent && !notified.has(trace.id)){
         notified.add(trace.id);if(notified.size>500)notified.delete(notified.values().next().value!);
         const record=get().state?.sessions.find(r=>r.id===id);
         if(record&&(document.visibilityState!=="visible"||id!==get().activeId||(window.piDeskWindows&&!document.hasFocus()))){

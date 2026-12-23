@@ -95,8 +95,9 @@ export class Store {
         try { const composer = JSON.parse(old?.composerJson || "{}"); record.draftImages = this.cacheImages(composer.attachments || []); record.pending = (composer.pending || []).map((p: any) => ({ id: p.id || randomUUID(), text: String(p.text || ""), images: this.cacheImages(p.images || []), behavior: "followUp", paused: true })); }
         catch { record.draftImages = []; record.error = "旧附件元数据无法恢复，原始状态与图片已保留。"; }
       }
+      delete record.resuming;
       for (const pending of record.pending || []) pending.paused = true;
-      if (record.status === "running") { record.status = "paused"; record.error = "服务已重启，任务已暂停。发送消息继续。"; }
+      if (record.status === "running") { record.status = "paused"; record.outcome = "interrupted"; record.unread = true; }
     }
     for(const workspace of this.state.workspaces){workspace.trusted=true;if(workspace.remote?.error?.includes("信任"))workspace.remote.error=undefined;}
     this.save();

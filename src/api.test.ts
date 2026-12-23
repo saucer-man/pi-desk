@@ -418,7 +418,11 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   const temp=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-durability-"))),project=join(temp,"project"),agent=join(temp,"agent"),desk=join(temp,"desk");
   await mkdir(project);await mkdir(agent);
   let requests=0;
-  const model=createServer(async(req,res)=>{for await(const _ of req){}requests++;res.writeHead(200,{"Content-Type":"text/event-stream"});
+  const blocked=Promise.withResolvers<void>();
+  let hold=false;
+  const model=createServer(async(req,res)=>{for await(const _ of req){}requests++;
+    if(hold){blocked.resolve();return;}
+    res.writeHead(200,{"Content-Type":"text/event-stream"});
     for(const chunk of [{choices:[{index:0,delta:{role:"assistant",content:"persisted reply"},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:"stop"}]},{choices:[],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13}}])res.write(`data: ${JSON.stringify({id:"durable",object:"chat.completion.chunk",created:1,model:"mock",...chunk})}\n\n`);
     res.end("data: [DONE]\n\n");});
   model.listen(0,"127.0.0.1");await once(model,"listening");
@@ -439,7 +443,9 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   };
   await start();assert.equal((await request("/state")).preferences.maxRetries??3,3);await request("/preferences",{maxRetries:2});
   const workspace=await request("/workspaces",{path:project}),session=await request("/sessions",{workspaceId:workspace.id,mode:"minimal"});
-  await request(`/sessions/${session.id}/prompt?wait=1`,{text:"original durable prompt"});
+  const prompt=`/sessions/${session.id}/prompt`, original={text:"original durable prompt",clientId:"original"};
+  await request(prompt+"?wait=1",original);
+  assert.equal((await request(prompt,original)).duplicate,true);
   const reply=(await request(`/sessions/${session.id}`)).messages.find((message:any)=>message.role==="assistant");
   await request(`/sessions/${session.id}/message`,{operation:"edit",entryId:reply.entryId,text:"edited durable reply"});
   const image=Buffer.from("durable attachment fixture").toString("base64");
@@ -478,14 +484,47 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   assert.match(snapshot.systemPrompt,/REBOUND_PROJECT_CONTEXT/);
   assert.equal(composer.text,"durable unsent draft");assert.equal(composer.images[0].data,image);assert.equal(composer.pending[0].text,"durable paused queue");assert.equal(composer.pending[0].paused,true);
   assert.equal(snapshot.stats.tokens.output,3);assert.ok(snapshot.messages.some((message:any)=>JSON.stringify(message.content).includes("edited durable reply")));assert.equal(requests,1,"restart does not replay held prompts");
+  assert.equal((await request(prompt,original)).duplicate,true);
+  hold=true;
+  const submission={...original,clientId:"another",preserveDraft:true};
+  const receipts=await Promise.allSettled([request(prompt,submission),request(prompt,submission)]);
+  await blocked.promise;
+  assert.equal(receipts.filter(r=>r.status==="fulfilled"&&!r.value.duplicate).length,1);
+  const queued={text:"queued once",clientId:"queue"};
+  await request(prompt,queued);
+  assert.equal((await request(prompt,queued)).duplicate,true);
+  assert.equal(requests,2);
   await request(`/sessions/${session.id}`,{draft:"saved after crash recovery"},"PATCH");
   assert.equal(JSON.parse(await readFile(join(desk,"state.json"),"utf8")).sessions.find((item:any)=>item.id===session.id).draft,"saved after crash recovery");
   const stopped=once(child!,"exit");child!.kill("SIGKILL");await stopped;await start(true);
   const interrupted=once(child!,"exit");await assert.rejects(request(`/sessions/${session.id}`,{draft:"interrupted draft fixture"},"PATCH"));await interrupted;
   assert.equal(JSON.parse(await readFile(join(desk,"state.json"),"utf8")).sessions.find((item:any)=>item.id===session.id).draft,"saved after crash recovery","a partial temporary write must not replace acknowledged data");
   const temporary=await readFile(join(desk,"state.json.tmp"),"utf8");assert.throws(()=>JSON.parse(temporary),SyntaxError);
-  await start();const recovered=await request(`/sessions/${session.id}/composer`);
+  // A crash between claiming an ID and the SDK writing its first user message.
+  const disk=JSON.parse(await readFile(join(desk,"state.json"),"utf8"));
+  Object.assign(disk.sessions.find((r:any)=>r.id===defaults.id),{status:"running",recentSubmissions:[{id:"unconfirmed",state:"claimed"}]});
+  await writeFile(join(desk,"state.json"),JSON.stringify(disk));
+  await start();
+  const uncertain=await authenticatedFetch(origin+`/api/sessions/${defaults.id}/prompt`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({clientId:"unconfirmed",text:"do not replay"})});
+  assert.equal(uncertain.status,409);assert.equal((await uncertain.json()).uncertain,true);
+  await assert.rejects(request(`/sessions/${defaults.id}/recover`,{operation:"resume"}),/缺少原会话/);
+  await request(`/sessions/${defaults.id}/recover`,{operation:"dismiss"});
+  assert.equal((await request("/state")).sessions.find((r:any)=>r.id===defaults.id).outcome,"cancelled");
+  const recovered=await request(`/sessions/${session.id}/composer`);
   assert.equal(recovered.text,"saved after crash recovery");assert.equal(recovered.images[0].data,image);assert.equal(recovered.pending[0].text,"durable paused queue");
+  assert.equal(recovered.pending.length,2);assert.ok(recovered.pending.every((item:any)=>item.paused));
+  assert.equal((await request(prompt,submission)).duplicate,true);
+  const readRecord=async()=>(await request("/state")).sessions.find((r:any)=>r.id===session.id);
+  assert.equal((await readRecord()).outcome,"interrupted");
+  hold=false;
+  const resume=()=>request(`/sessions/${session.id}/recover`,{operation:"resume"});
+  const resumed=await Promise.allSettled([resume(),resume()]);
+  assert.equal(resumed.filter(r=>r.status==="fulfilled").length,1);
+  for(let i=0;i<200 && (await readRecord()).status==="running";i++)await new Promise(resolve=>setTimeout(resolve,25));
+  const done=await readRecord();
+  assert.equal(done.outcome,"completed");assert.equal(done.draft,recovered.text);
+  assert.equal(done.pending.length,2);assert.equal(requests,3);
+  assert.equal((await request(`/sessions/${session.id}/composer`)).images[0].data,image);
 });
 
 test("production HTTP: local origin boundary, default-enabled workspace, SSE reconnect, background task, PTY", { timeout: 120000 }, async t => {

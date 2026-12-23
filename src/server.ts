@@ -124,6 +124,7 @@ const closeTerminals = attachTerminals(server, runtime, req => {
 server.listen({ port, host, ipv6Only: isIPv6(host) }, () => {
   const bound = server.address() as AddressInfo;
   port = bound.port;
+  runtime.resumeGoals();
   if (desktop) {
     const origin = "http://" + authority(bound.address);
     if (process.connected) process.send?.({ origin, cookie: sessionCookie(origin) });

@@ -23,8 +23,9 @@ export class Scheduler {
     for (const task of tasks) {
       if (task.lastStatus === "running") { task.lastStatus="paused";task.lastError="服务重启，执行已中断，未自动重放"; }
       if (task.enabled && (!task.nextRunAt || Date.parse(task.nextRunAt) <= Date.now())) {
+        if (task.nextRunAt && task.nextRunAt !== task.lastSlot) task.missedSlot ??= task.nextRunAt;
         task.nextRunAt=nextRun(task); if (!task.nextRunAt) task.enabled=false;
-        task.lastStatus="skipped";task.lastError="停机期间的计划未补跑，请按需手动运行";
+        if (task.lastStatus !== "paused") { task.lastStatus="skipped";task.lastError=undefined; }
       }
     }
     runtime.store.save();this.timer=setInterval(()=>this.tick(),1000);this.timer.unref();
@@ -45,19 +46,29 @@ export class Scheduler {
     const next=nextRun(value);if(value.enabled&&!next)throw new Error("单次运行时间必须晚于当前时间");
     const now=new Date().toISOString();
     const task:ScheduledTask={id:previous?.id||randomUUID(),name:value.name.trim(),prompt:value.prompt,workspaceId:value.workspaceId,model:value.model,thinking:value.thinking,mode:value.mode,frequency:value.frequency,time:value.time,weekday:value.weekday,runAt:value.runAt,enabled:value.enabled,nextRunAt:value.enabled?next:undefined,createdAt:previous?.createdAt||now,updatedAt:now,lastRunAt:previous?.lastRunAt,lastSessionId:previous?.lastSessionId,lastStatus:previous?.lastStatus,lastError:previous?.lastError,lastSlot:previous?.lastSlot};
+    const definition = ["workspaceId","prompt","mode","model","thinking","frequency","time","weekday","runAt"] as const;
+    if (previous && definition.some(key=>previous[key]!==task[key])) delete previous.missedSlot;
     if (previous) Object.assign(previous,task);else this.runtime.store.state.schedules!.push(task);this.runtime.changed();return task;
   }
   find(id:string) { const task=this.runtime.store.state.schedules!.find(t=>t.id===id);if(!task)throw new Error("定时任务不存在");return task; }
   remove(id:string) { this.find(id);if(this.pending.has(id))throw new Error("任务运行中，停止后再删除");this.runtime.store.state.schedules=this.runtime.store.state.schedules!.filter(t=>t.id!==id);this.runtime.changed(); }
-  tick(now=Date.now()) { if(this.closing)return;for(const task of this.runtime.store.state.schedules!)if(task.enabled&&task.nextRunAt&&Date.parse(task.nextRunAt)<=now&&!this.pending.has(task.id))void this.run(task.id,false,now).catch(error=>this.runtime.emit({type:"notice",data:{message:safeError(error)}})); }
-  run(id:string,manual=true,now=Date.now()) {
+  tick(now=Date.now()) {
+    if(this.closing)return;
+    for(const record of this.runtime.store.state.sessions) {
+      if(record.longGoal?.retryAt && record.longGoal.retryAt<=now) this.runtime.resumeBackground(record,"retry");
+    }
+    for(const task of this.runtime.store.state.schedules!)if(task.enabled&&task.nextRunAt&&Date.parse(task.nextRunAt)<=now&&!this.pending.has(task.id))void this.run(task.id,task.nextRunAt,now).catch(error=>this.runtime.emit({type:"notice",data:{message:safeError(error)}})); }
+  run(id:string,slot?:string,now=Date.now()) {
     const task=this.find(id);if(this.closing||this.pending.has(id))throw new Error("任务已在运行或服务正在退出");
-    const job=this.execute(task,manual,now);this.pending.set(id,job);void job.then(()=>this.pending.delete(id),()=>this.pending.delete(id));return job;
+    const scheduled = slot!==undefined && slot===task.nextRunAt;
+    if (slot!==undefined && !scheduled && slot!==task.missedSlot) throw Error("该计划已处理，请刷新");
+    const job=this.execute(task,scheduled,now,slot);this.pending.set(id,job);void job.then(()=>this.pending.delete(id),()=>this.pending.delete(id));return job;
   }
-  private async execute(task:ScheduledTask,manual:boolean,now:number) {
-    const slot=manual?new Date(now).toISOString():task.nextRunAt!;if(!manual&&task.lastSlot===slot)return;
+  private async execute(task:ScheduledTask,scheduled:boolean,now:number,slot=new Date(now).toISOString()) {
+    if (scheduled && task.lastSlot===slot) return;
+    if (slot===task.missedSlot) task.missedSlot=undefined;
     task.lastSlot=slot;task.lastRunAt=new Date(now).toISOString();task.lastStatus="running";task.lastError=undefined;task.lastSessionId=undefined;
-    if(!manual){task.nextRunAt=nextRun(task,now);if(!task.nextRunAt)task.enabled=false;}
+    if(scheduled){task.nextRunAt=nextRun(task,now);if(!task.nextRunAt)task.enabled=false;}
     // Persist the claimed slot before any SDK work, so a restart cannot replay side effects.
     this.runtime.changed();
     try {
@@ -69,6 +80,7 @@ export class Scheduler {
       const snapshot=await this.runtime.snapshot(record.id);
       const error=snapshot.messages.at(-1)?.errorMessage;if(error)throw new Error(error);
       task.lastStatus=snapshot.record.outcome==="truncated"?"truncated":snapshot.record.status==="paused"?"paused":snapshot.record.status==="error"?"error":"idle";task.lastError=snapshot.record.error;
+      if (scheduled && task.lastStatus==="idle") task.missedSlot=undefined;
     } catch(error) {const record=this.runtime.store.state.sessions.find(r=>r.id===task.lastSessionId);task.lastStatus=this.closing||record?.status==="paused"?"paused":"error";task.lastError=safeError(error);if(record&&record.status!=="paused"){record.status=task.lastStatus==="paused"?"paused":"error";record.error=task.lastError;record.unread=true;}}
     finally {task.updatedAt=new Date().toISOString();this.runtime.changed();}
   }

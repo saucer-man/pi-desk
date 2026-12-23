@@ -13,7 +13,7 @@ import { Runtime, defaultPreamble, LLAMA_PROVIDER_ID, DEFAULT_LLAMA_SERVER_URL }
 import { openExternal } from "./browser.ts";
 import { versions, sdkVersion, latestRelease } from "./maintenance.ts";
 import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
-import { git, delegate } from "./subagents.ts";
+import { git, delegate, retrySubagent } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, modelCapabilities, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
 import { agentModes, maxRequestBytes, type ChatMessage, type ServerEvent, type SessionSnapshot, type Workspace } from "./types.ts";
 import { sshIdentity } from "./remote.ts";
@@ -269,7 +269,15 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if(!id&&method==="POST"){json(res,await runtime.scheduler.save(await body(req)));return;}
     if(id&&method==="PATCH"){json(res,await runtime.scheduler.save(await body(req),id));return;}
     if(id&&method==="DELETE"){runtime.scheduler.remove(id);json(res,{ok:true});return;}
-    if(id&&action==="run"&&method==="POST"){void runtime.scheduler.run(id).catch(()=>{});json(res,{accepted:true},202);return;}
+    if(id && (action==="run" || action==="dismiss") && method==="POST") {
+      const {missedSlot} = Number(req.headers["content-length"]) || req.headers["transfer-encoding"] ? await body(req) : {};
+      const task = runtime.scheduler.find(id);
+      if ((action==="dismiss" || missedSlot!==undefined) && (!task.missedSlot || missedSlot!==task.missedSlot)) {
+        json(res,{error:"该计划已处理，请刷新"},409);return;
+      }
+      if (action==="dismiss") { task.missedSlot=undefined;runtime.changed();json(res,{ok:true});return; }
+      void runtime.scheduler.run(id,missedSlot).catch(()=>{});json(res,{accepted:true},202);return;
+    }
     if(id&&action==="stop"&&method==="POST"){const task=runtime.scheduler.find(id);if(task.lastSessionId&&task.lastStatus==="running"){await runtime.stop(task.lastSessionId);}json(res,{ok:true});return;}
   }
   if (path === "/api/state" && method === "GET") { json(res, runtime.store.state); return; }
@@ -376,7 +384,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     } else throw new Error("未知认证操作");
     const catalog = await runtime.models(); runtime.emit({ type: "models", data: catalog }); json(res, catalog); return;
   }
-  if (resource === "ui" && id && method === "POST") { const data = await body(req); const pending = runtime.requests.get(id); if (!pending) throw new Error("请求已结束"); if(pending.request.type==="question"&&data.value!==undefined&&(typeof data.value!=="string"||!data.value.trim()||data.value.length>10000))throw new Error("请填写有效回答（最多 10000 字符）"); pending.resolve(data.value); json(res, { ok: true }); return; }
+  if (resource === "ui" && id && method === "POST") { const data = await body(req); const pending = runtime.requests.get(id); if (!pending) throw new Error("请求已结束"); if(pending.request.type==="confirm"&&data.value!==undefined&&typeof data.value!=="boolean")throw Error("无效的审批结果"); if(pending.request.type==="question"&&data.value!==undefined&&(typeof data.value!=="string"||!data.value.trim()||data.value.length>10000))throw new Error("请填写有效回答（最多 10000 字符）"); pending.resolve(data.value); json(res, { ok: true }); return; }
   if (path === "/api/preferences" && method === "GET") { json(res, {language:runtime.store.state.preferences.language ?? "zh-CN"}); return; }
   if (path === "/api/preferences" && method === "POST") {
     const data = await body(req);
@@ -604,24 +612,43 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if (data.archived !== undefined) { if (record.status === "running") throw new Error("运行中的会话不能归档"); record.archived = Boolean(data.archived); }
       runtime.changed(record); json(res, record); return;
     }
+    if (action === "recover" && method === "POST") {
+      const {operation,verified,answers}=await body(req);
+      if (operation!=="resume" && operation!=="dismiss") throw Error("无效的恢复操作");
+      if (!await runtime.recover(record,operation,verified===true,answers)) { json(res,{error:"任务已处理，请刷新"},409);return; }
+      json(res,operation==="resume"?{accepted:true}:{ok:true},operation==="resume"?202:200);return;
+    }
     if (action === "goal" && method === "POST") {
       const { operation } = await body(req);
-      if (operation !== "pause" && operation !== "resume" && operation !== "clear") throw new Error("无效的目标操作");
+      if (!["pause","resume","clear","enableAutoResume","disableAutoResume"].includes(operation)) throw new Error("无效的目标操作");
       await runtime.goalAction(id, operation);
       json(res, { ok: true }); return;
     }
     if (action === "prompt" && method === "POST") {
       const data = await body(req); const value = text(data.text, 1024 * 1024); const images = data.images;
       if (images !== undefined && (!Array.isArray(images) || images.length > 20 || images.some((i: any) => i.type !== "image" || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(i.mimeType) || typeof i.data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(i.data)))) throw new Error("图片附件格式不受支持");
-      const live = await runtime.preparePrompt(id); if (!value.trim() && !images?.length) throw new Error("请输入消息或添加图片"); if (record.archived) throw new Error("请先恢复归档会话");
+      const clientId = data.clientId === undefined ? undefined : text(data.clientId, 100);
+      const duplicate = () => {
+        if (!clientId) return false;
+        const queued = !!record.pending?.some(item=>item.id===clientId);
+        const claim = record.recentSubmissions?.find(item=>item.id===clientId);
+        if (!queued && !claim) return false;
+        if (!queued && claim?.state==="claimed") json(res,{accepted:false,duplicate:true,uncertain:true,error:"无法确认消息是否已执行，请先检查会话记录。"},409);
+        else json(res,{accepted:true,duplicate:true,queued},202);
+        return true;
+      };
+      if (duplicate()) return;
+      const live = await runtime.preparePrompt(id);
+      // A concurrent request may have claimed this ID during preparation.
+      if (duplicate()) return;
+      if (!value.trim() && !images?.length) throw new Error("请输入消息或添加图片"); if (record.archived) throw new Error("请先恢复归档会话");
       const running = live.session.isStreaming || record.status === "running";
       validateDraftFiles(data.files,value);
       const preserveDraft = data.preserveDraft === true;
-      const clientId = data.clientId === undefined ? undefined : text(data.clientId, 100);
       let received: ((message: ChatMessage) => void) | undefined;
       const receipt = clientId ? new Promise<ChatMessage>(resolve => { received = resolve; }) : undefined;
       const run = runtime.runPrompt(record, live, value, images, running && data.behavior === "steer" ? "steer" : "followUp", undefined, preserveDraft,
-        clientId && received ? { id: clientId, received, files:data.files } : undefined);
+        clientId && received ? { claim:{id:clientId,state:"claimed"}, received, files:data.files } : undefined);
       let message: ChatMessage | undefined;
       if (running || url.searchParams.get("wait")==="1") await run;
       else {
@@ -635,6 +662,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     if (action === "stop" && method === "POST") { await runtime.stop(id); json(res, { ok: true }); return; }
     if (action === "traces" && method === "GET") { json(res, runtime.traces(id)); return; }
     if (action === "reload" && method === "POST") { json(res, await runtime.reload(id)); return; }
+    if (action === "retry" && method === "POST") { json(res, await retrySubagent(runtime,record,(await body(req)).verified===true)); return; }
     if (action === "delegate" && method === "POST") { json(res, await delegate(runtime, record, await body(req))); return; }
     if (action === "message" && method === "POST") { const data=await body(req); if(!["edit","resend","delete","exclude"].includes(data.operation)) throw new Error("无效消息操作"); json(res,await runtime.mutateMessage(id,text(data.entryId,100),data.operation,data.text===undefined?undefined:text(data.text,1024*1024))); return; }
     if (action === "fork" && method === "POST") { const data = await body(req); json(res, await runtime.fork(id, data.entryId)); return; }

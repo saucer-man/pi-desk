@@ -99,7 +99,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     return result;
   } });
   t.after(() => hook.deregister());
-  const { Runtime } = await import("./runtime.ts"); const { delegate, git } = await import("./subagents.ts");
+  const { Runtime } = await import("./runtime.ts"); const { delegate, git, retrySubagent } = await import("./subagents.ts");
   const { Store, sessionRoot } = await import("./storage.ts");
   const legacyDir = join(temp, "legacy"); await mkdir(join(legacyDir, "composer-images"), { recursive: true });
   const legacyPath = join(legacyDir, "state.json");
@@ -247,7 +247,9 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     const path = runtime.live.get(minimal.id)?.session.sessionManager.getSessionFile();
     assert.ok(path);
     await access(path);
-    assert.equal(minimal.sessionPath, undefined);
+    assert.equal(minimal.sessionPath, path);
+    const running = JSON.parse(await readFile(runtime.store.path, "utf8"));
+    assert.equal(running.sessions.find((r:{id:string})=>r.id===minimal.id).sessionPath,path,"a crash before discovery must not orphan the first turn");
     await runtime.discover([relative(sessionRoot, path)]);
     const saved: typeof runtime.store.state = JSON.parse(await readFile(runtime.store.path, "utf8"));
     assert.deepEqual(saved.sessions.filter(record => record.sessionPath === path).map(record => record.id), [minimal.id]);
@@ -564,6 +566,14 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
       {task:"failed chain step",access:"read"},{task:"must not see failed output",access:"read"}
     ]});
     assert.deepEqual(chain.map(item=>item.status),["error","skipped"]);
+    const failed=runtime.store.record(chain[0].id);
+    const retry=retrySubagent(runtime,failed);
+    await assert.rejects(retrySubagent(runtime,failed),/无法重试/);
+    const retried=runtime.store.record((await retry).id!);
+    assert.equal(retried.readOnly,true);
+    assert.equal(retried.parentId,roleParent.id);
+    assert.equal(seenUsers.filter(s=>s==="failed chain step").length,2);
+    assert.equal(failed.retryId,retried.id);
     assert.ok(!seenUsers.includes("must not see failed output"));
     const parallel = await delegate(runtime,roleParent,{mode:"parallel",tasks:[
       {task:"missing model",model:"missing/model",access:"read"},{task:"slow successful sibling",access:"read"}
@@ -873,6 +883,12 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     const r=runtime.create("project","standard"); await runtime.prompt(r.id,"seed goal history"); (await runtime.get(r.id)).session.sessionManager.appendCustomEntry("pi-desk-goal",goalState(name,extra)); await runtime.reload(r.id); await runtime.prompt(r.id,"/goal resume"); await (await runtime.get(r.id)).session.waitForIdle();
     assert.equal(lastGoal(r.id).status,expected, name); if(name==="no-progress-fixture")assert.equal(lastGoal(r.id).noProgressTurns,3); if(name==="budget-fixture")assert.ok(lastGoal(r.id).tokensUsed>=1);
   }
+  const completed=runtime.create("project","standard");
+  await runtime.prompt(completed.id,"/goal long 500 60 10 1 1 complete-fixture");
+  assert.equal(lastGoal(completed.id).status,"complete");
+  assert.equal(lastGoal(completed.id).tokensUsed,24,"include the SDK response after goal_complete");
+  assert.equal(completed.autoResumeGoal,undefined);
+  assert.equal(runtime.traces(completed.id).at(-1)?.label,"长期任务已完成");
   const restartGoal=runtime.create("project","standard"); await runtime.prompt(restartGoal.id,"seed restart history"); (await runtime.get(restartGoal.id)).session.sessionManager.appendCustomEntry("pi-desk-goal",goalState("restart-fixture",{status:"active"}));
   const requestsBefore=restartGoal.modelRequests; await runtime.reload(restartGoal.id); assert.match(JSON.stringify((await runtime.snapshot(restartGoal.id)).widgets),/paused/);assert.equal(restartGoal.modelRequests,requestsBefore);
   const stoppedGoal=runtime.create("project","standard"); await runtime.prompt(stoppedGoal.id,"seed stop history"); (await runtime.get(stoppedGoal.id)).session.sessionManager.appendCustomEntry("pi-desk-goal",goalState("slow goal")); await runtime.reload(stoppedGoal.id);
@@ -887,6 +903,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     assert.deepEqual(result.map(step=>step.status),["truncated","skipped"]);
     assert.match(result[0].result,/未完成/);
     assert.equal(runtime.store.record(result[0].id).outcome,"truncated");
+    assert.deepEqual(runtime.store.record(result[0].id).delegation,{mode:"chain",index:0,total:2});
     assert.ok(!seenUsers.some(prompt=>prompt.includes("never consume truncated output")));
   });
   const chain=await delegate(runtime,parent,{mode:"chain",tasks:[{task:"chain first",access:"read"},{task:"chain second",access:"read"}]}); assert.equal(chain.length,2); assert.ok(seenUsers.some(user=>user.startsWith("chain second")&&user.includes("SDK verified")));
@@ -1013,6 +1030,8 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     const fork=await runtime.fork(writer.id);
     await writeFile(join(writer.cwd,"fork-only.txt"),"checkout-only sentinel");
     await runtime.prompt(fork.id,"read fixture path fork-only.txt");
+    const read=runtime.traces(fork.id).findLast(e=>e.type==="tool_start"&&e.label==="read");
+    assert.equal((read?.data as {safe?:boolean})?.safe,true);
     assert.match(JSON.stringify(JSON.parse(seenContexts.at(-1)!).at(-1).content),/checkout-only sentinel/);
     await runtime.remove(fork.id,false);
     const dirtyPath=join(writer.cwd,"keep-local.txt");await writeFile(dirtyPath,"keep");

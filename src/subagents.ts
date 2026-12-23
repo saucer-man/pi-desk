@@ -116,20 +116,37 @@ async function applyWorktree(runtime: Runtime, parent: SessionRecord, id: string
   return { id, commit, result: commits.length ? "变更已整合" : "子任务没有文件变更" };
 }
 
-export async function delegate(runtime: Runtime, parent: SessionRecord, input: Input, signal?: AbortSignal, toolCallId?:string) {
+export async function retrySubagent(runtime: Runtime, child: SessionRecord, verified=false) {
+  if (!child.parentId || child.retryId || child.resuming || !["failed","truncated","interrupted"].includes(child.outcome??"")) throw Error("当前子任务无法重试");
+  const parent=runtime.store.record(child.parentId);
+  if (parent.archived || child.archived || parent.status==="running" || runtime.delegations.has(parent.id)) throw Error("请先恢复会话并等待任务结束");
+  if (!child.readOnly && !verified) throw Error("请先核对中断操作的执行结果");
+  child.resuming=true;
+  try {
+    const content=(await runtime.snapshot(child.id)).messages.find(m=>m.role==="user")?.content;
+    const task=typeof content==="string"?content:content?.filter(p=>p.type==="text").map(p=>p.text).join("\n");
+    if (!task || task.startsWith("/")) throw Error("缺少可重试的原始任务");
+    await delegate(runtime,parent,{tasks:[{task,roleId:child.roleId??"default",mode:child.mode,model:child.model,access:child.readOnly?"read":"write"}]},undefined,child.parentToolCallId,child);
+    return {id:child.retryId};
+  } finally {
+    delete child.resuming;runtime.changed(child);
+  }
+}
+
+export async function delegate(runtime: Runtime, parent: SessionRecord, input: Input, signal?: AbortSignal, toolCallId?:string, retry?:SessionRecord) {
   const controller = new AbortController();
   const group = runtime.delegations.get(parent.id) ?? new Set<AbortController>();
   runtime.delegations.set(parent.id, group);
   group.add(controller);
   try {
-    return await runDelegation(runtime, parent, input, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, toolCallId);
+    return await runDelegation(runtime, parent, input, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, toolCallId, retry);
   } finally {
     group.delete(controller);
     if (!group.size) runtime.delegations.delete(parent.id);
   }
 }
 
-async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Input, signal: AbortSignal, toolCallId?: string) {
+async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Input, signal: AbortSignal, toolCallId?: string, retry?:SessionRecord) {
   const live = await runtime.get(parent.id);
   signal.throwIfAborted();
   if (!live.session.getAllTools().some(tool => tool.name === "subagent")) {
@@ -148,10 +165,10 @@ async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Inp
   if (hasUnknownField(input, delegateSchema.properties) || input.tasks?.some(task => hasUnknownField(task, taskSchema.properties))) throw Error("子任务包含不支持的参数");
   if (parent.depth >= 2) throw new Error("子 agent 最多嵌套两层");
   if (input.mode !== undefined && !["single","parallel","chain"].includes(input.mode)) throw Error("无效委派模式");
-  const tasks = (input.tasks || (input.task ? [{ task: input.task, role: input.role, roleId: input.roleId, access: input.access }] : [])).map((task: Task) => {
+  const tasks = (input.tasks || (input.task ? [{ task: input.task, role: input.role, roleId: input.roleId, access: input.access }] : [])).map((task: Task,index) => {
     const choice = task.role ?? task.roleId;
     const roleId = choice === undefined ? parent.roleId ?? "default" : runtime.resolveRoleId(choice) ?? "default";
-    return { ...task, roleId };
+    return { ...task, roleId, index };
   });
   if (!tasks.length || tasks.some(t => !t.task.trim())) throw new Error("至少需要一个非空子任务");
   const workspace=runtime.remote.workspaceFor(parent.id);
@@ -161,7 +178,8 @@ async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Inp
     if (task.access !== undefined && task.access !== "read" && task.access !== "write") throw Error("无效子任务访问权限");
     if (task.mode !== undefined) runtime.resolveMode(task.mode);
   }
-  const run = async (task: Task, id: string, signal:AbortSignal, previous = "") => {
+  const batch = toolCallId ?? randomUUID();
+  const run = async (task: typeof tasks[number], id: string, signal:AbortSignal, previous = "") => {
     signal?.throwIfAborted();
     runtime.resolveRoleId(task.roleId);
     const readOnly = Boolean(parent.readOnly || task.access === "read");
@@ -191,7 +209,8 @@ async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Inp
     let child: SessionRecord;
     try {
       signal?.throwIfAborted(); runtime.resolveRoleId(roleId);
-      child = runtime.create(parent.workspaceId, task.mode ?? parent.mode, { id, cwd, roleId, parentId: parent.id, parentToolCallId:toolCallId, depth: parent.depth + 1, title: `${label} · ${task.task.slice(0, 55)}`, readOnly, model: task.model || parent.model, instructions, worktree });
+      child = runtime.create(parent.workspaceId, task.mode ?? parent.mode, { id, cwd, roleId, parentId: parent.id, parentToolCallId:batch,
+        delegation:{mode:input.mode??"single",index:task.index,total:tasks.length}, depth: parent.depth + 1, title: `${label} · ${task.task.slice(0, 55)}`, readOnly, model: task.model || parent.model, instructions, worktree });
     }
     catch (error) {
       if (worktree) {
@@ -200,7 +219,8 @@ async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Inp
       }
       throw error;
     }
-    runtime.trace(parent.id, "subagent_start", "委派子任务", { id });
+    if (retry) { retry.retryId=id; runtime.changed(retry); }
+    runtime.trace(parent.id, "subagent_start", retry?"重试子任务":"委派子任务", { id, retryOf:retry?.id });
     const execute = async () => {
       const abort = () => { void runtime.stop(id); }; signal?.addEventListener("abort", abort, { once: true });
       try {
@@ -232,7 +252,7 @@ async function runDelegation(runtime: Runtime, parent: SessionRecord, input: Inp
     }
     return execute();
   };
-  const executeTask = async (task: Task, previous = "") => {
+  const executeTask = async (task: typeof tasks[number], previous = "") => {
     const id = randomUUID(),controller=new AbortController(),group=new Set([controller]);
     runtime.delegations.set(id,group);
     const childSignal=AbortSignal.any([signal,controller.signal]);

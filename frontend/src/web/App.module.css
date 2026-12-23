@@ -446,6 +446,17 @@ button.settings-list-row{width:100%;padding-right:16px;border:0;background:trans
 .pending-questions small, .subagent-entry > small { color:var(--dsw-alias-label-secondary); font-size:var(--fs-xs); }
 .pending-label { flex-shrink:0; font-size:var(--fs-xs); font-weight:500; color:var(--dsw-alias-label-secondary); }
 .subagent-entry { min-width:0; text-align:left; }
+.recovery-dialog { overflow-wrap:anywhere; }
+.recovery-dialog>label.recovery-question { flex-wrap:wrap; }
+.recovery-question input { flex-basis:100%; }
+.recovery-dialog>p { margin:8px 0; }
+.recovery-dialog>label { display:flex; align-items:center; gap:6px; margin-top:12px; }
+.task-tree { flex:none; max-height:38dvh; overflow:auto; border-bottom:1px solid var(--dsw-alias-border-l3); padding:10px 16px; font-size:var(--fs-sm); }
+.task-tree summary { cursor:pointer; font-weight:500; overflow-wrap:anywhere; }
+.task-branch { border-inline-start:1px solid var(--dsw-alias-border-l3); margin:6px 0 4px 8px; padding-inline-start:12px; }
+.task-branch>small { color:var(--dsw-alias-label-secondary); }
+.task-branch .subagent-call { margin:0; }
+.task-branch .subagent-call>button { padding-inline:4px; border-radius:var(--dsw-radius-md); }
 .child-strip button { max-width:100%; }
 .tool-status{margin:4px auto;max-width:var(--content-width);padding-inline:8px}
 .tool-status .running-indicator,.mcp-server .running-indicator{grid-column:1/-1;padding:2px 0}
@@ -478,6 +489,8 @@ button.settings-list-row{width:100%;padding-right:16px;border:0;background:trans
 @media(pointer:coarse) { .browser-toolbar button[aria-pressed] { min-width:44px; min-height:44px; } }
 
 .session-goal,.todo-list { max-width:var(--content-width); margin:0 auto 8px;  border-radius:var(--dsw-radius-lg); background:var(--dsw-alias-bg-layer-1); font-size:var(--fs-sm); }
+.goal-budgets { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+.goal-budgets input { min-width:0; width:100%; }
 .session-goal>header,.todo-list>summary { display:flex; align-items:center; gap:8px; min-height:36px; padding:6px 14px; font-weight:500; }
 .session-goal .goal-status { margin-inline-start:auto; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); font-weight:400; }
 .session-goal .goal-menu { justify-content:center; width:32px; min-height:32px; padding:0; }

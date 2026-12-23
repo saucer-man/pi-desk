@@ -182,7 +182,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await secondTurn.getByText("等待发送",{exact:true}).waitFor();
       await tab.keyboard.type("new ");
       const submitted=tab.waitForRequest("**/api/sessions/*/prompt");
-      creation.resolve();await submitted;
+      creation.resolve();const originalId=(await submitted).postDataJSON().clientId;
       await tab.keyboard.type("draft");
       await turns.getByText("发送失败",{exact:true}).waitFor();
       await secondTurn.getByText("回答已收到",{exact:true}).waitFor();
@@ -192,7 +192,9 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await tab.route("**/api/sessions/*/prompt",async route=>{
         const response=await route.fetch();await receipt.promise;await new Promise(resolve=>setTimeout(resolve,2000));await route.fulfill({response});
       },{times:1});
+      const retryRequest=tab.waitForRequest("**/api/sessions/*/prompt");
       await turns.getByRole("button",{name:"重试"}).click();
+      assert.equal((await retryRequest).postDataJSON().clientId,originalId);
       await turns.getByText("回答已收到",{exact:true}).waitFor();
       assert.equal(await turns.count(),1,"the server echo replaces the local message even while the HTTP receipt is held");
       const confirmed=tab.waitForResponse(r=>r.url().endsWith("/prompt")&&r.status()===202);
@@ -1037,6 +1039,15 @@ test("composer: project file search, references, file paste, reasoning sync and 
     assert.deepEqual(steps.map((step:any)=>step.status),["truncated","skipped"]);
     assert.match(steps[0].result,/剩余条目尚待检查/);
     await inspectChild(steps[0].id,"达到输出上限","truncated-child");
+    const tab=await context.newPage();
+    try {
+      await tab.goto(url+"/?sessionId="+parent.id);
+      await tab.getByRole("tab",{name:"轨迹"}).click();
+      const tree=tab.locator("details").filter({hasText:"子任务图"});
+      await tree.getByText("1 项未启动").waitFor();
+      await tree.getByRole("button",{name:/查看子任务.*输出截断/}).click();
+      await tab.getByRole("complementary",{name:"子 Agent 对话"}).getByText(/剩余条目尚待检查/).waitFor();
+    } finally {await tab.close();}
   });
   await t.test("stopping HTTP delegation cancels a queued non-Git writer",async()=>{
     const parent=await request("/sessions",{workspaceId:workspace.id,mode:"standard"});

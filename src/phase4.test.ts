@@ -9,8 +9,8 @@ import type {Runtime} from "./runtime.ts";
 import type {ScheduledTask} from "./types.ts";
 
 test("scheduled SDK tasks: exact model, slot claims, restart recovery",{timeout:120000},async t=>{
-  const root=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-phase4-"))),agent=join(root,"agent"),project=join(root,"project");await mkdir(agent);await mkdir(project);process.env.PI_CODING_AGENT_DIR=agent;process.env.PI_DESK_DIR=join(root,"desk");let requests=0;
-  const model=createServer(async(req,res)=>{if(req.url==="/site"){res.setHeader("Content-Type","text/html");res.end('<title>Managed browser fixture</title><label>Name<input aria-label="Name"></label><button onclick="this.nextElementSibling.textContent=String.fromCharCode(99,108,105,99,107,101,100)">Apply</button><p>ready</p>');return;}if(req.method==="GET"){res.writeHead(404).end();return;}const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString());requests++;const text=JSON.stringify(body.messages.at(-1));if(text.includes("slow-fixture")){await new Promise<void>(resolve=>res.once("close",resolve));return;}res.writeHead(200,{"Content-Type":"text/event-stream"});res.end('data: '+JSON.stringify({id:"schedule-fixture",object:"chat.completion.chunk",choices:[{index:0,delta:{role:"assistant",content:"schedule complete"},finish_reason:"stop"}]})+'\n\ndata: '+JSON.stringify({choices:[],usage:{prompt_tokens:5,completion_tokens:2,total_tokens:7}})+'\n\ndata: [DONE]\n\n');});model.listen(0,"127.0.0.1");await once(model,"listening");
+  const root=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-phase4-"))),agent=join(root,"agent"),project=join(root,"project");await mkdir(agent);await mkdir(project);process.env.PI_CODING_AGENT_DIR=agent;process.env.PI_DESK_DIR=join(root,"desk");let requests=0, limited=true;
+  const model=createServer(async(req,res)=>{if(req.url==="/site"){res.setHeader("Content-Type","text/html");res.end('<title>Managed browser fixture</title><label>Name<input aria-label="Name"></label><button onclick="this.nextElementSibling.textContent=String.fromCharCode(99,108,105,99,107,101,100)">Apply</button><p>ready</p>');return;}if(req.method==="GET"){res.writeHead(404).end();return;}const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString());requests++;const text=JSON.stringify(body.messages.at(-1));if(limited && text.includes("rate-fixture")){res.writeHead(429,{"Content-Type":"application/json"});res.end(JSON.stringify({error:{message:"Rate limit. Retry-After: 90"}}));return;}if(text.includes("slow-fixture")){await new Promise<void>(resolve=>res.once("close",resolve));return;}res.writeHead(200,{"Content-Type":"text/event-stream"});res.end('data: '+JSON.stringify({id:"schedule-fixture",object:"chat.completion.chunk",choices:[{index:0,delta:{role:"assistant",content:"schedule complete"},finish_reason:"stop"}]})+'\n\ndata: '+JSON.stringify({choices:[],usage:{prompt_tokens:5,completion_tokens:2,total_tokens:7}})+'\n\ndata: [DONE]\n\n');});model.listen(0,"127.0.0.1");await once(model,"listening");
   await writeFile(join(agent,"models.json"),JSON.stringify({providers:{mock:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as {port:number}).port}/v1`,apiKey:"DIAGNOSTIC_SECRET_KEY",models:[{id:"mock",contextWindow:100000,maxTokens:1000}]}}}));await writeFile(join(agent,"settings.json"),JSON.stringify({defaultProvider:"mock",defaultModel:"mock",retry:{enabled:false},compaction:{enabled:false}}));
   t.after(()=>{model.close();model.closeAllConnections();});const {Runtime}=await import("./runtime.ts");const {nextRun}=await import("./schedules.ts");const runtime=new Runtime();let recovered:InstanceType<typeof Runtime>|undefined;t.after(async()=>{await recovered?.shutdown();await runtime.shutdown();model.close();model.closeAllConnections();});runtime.store.state.workspaces.push({id:"fixture",name:"SECRET_WORKSPACE_NAME",path:project,trusted:true});runtime.changed();
   const after=new Date(2026,10,4,10,0).getTime();assert.equal(new Date(nextRun({frequency:"daily",time:"09:00"},after)!).getDate(),5);assert.equal(new Date(nextRun({frequency:"weekly",time:"11:00",weekday:3},after)!).getDay(),3);assert.equal(nextRun({frequency:"once",runAt:new Date(after-1).toISOString()},after),undefined);
@@ -32,6 +32,106 @@ test("scheduled SDK tasks: exact model, slot claims, restart recovery",{timeout:
   await runtime.browser.command({action:"pointer",id:tabId,x:90,y:18});await runtime.browser.command({action:"keyboard",id:tabId,key:"Control+a"});await runtime.browser.command({action:"keyboard",id:tabId,text:"中文输入"});await runtime.browser.command({action:"keyboard",id:tabId,key:"Tab"});await runtime.browser.command({action:"keyboard",id:tabId,key:"Enter"});assert.match(JSON.stringify(await runtime.browser.command({action:"read",id:tabId})),/中文输入/);
   await assert.rejects(runtime.browser.command({action:"view",id:tabId,width:0,height:640}),/尺寸无效/);await assert.rejects(runtime.browser.command({action:"pointer",id:tabId,x:NaN,y:0}),/坐标无效/);await assert.rejects(runtime.browser.command({action:"keyboard",id:tabId,text:"blocked"},"browser-owner"),/仅供浏览器面板/);await runtime.browser.close();assert.equal((await runtime.browser.status()).running,false);
   task.lastStatus="running";task.enabled=true;task.frequency="daily";task.time="09:00";task.nextRunAt=new Date(Date.now()+3600000).toISOString();const missed=await runtime.scheduler.save({...template,name:"missed"});missed.nextRunAt=new Date(Date.now()-5000).toISOString();missed.runAt=missed.nextRunAt;runtime.changed();runtime.scheduler.close();await runtime.shutdown();recovered=new Runtime();const restored=recovered.store.state.schedules!.find(s=>s.id===task.id)!;assert.equal(restored.lastStatus,"paused");assert.equal(restored.enabled,true);assert.equal(recovered.store.state.schedules!.find(s=>s.id===missed.id)!.lastStatus,"skipped");assert.equal(recovered.store.state.schedules!.find(s=>s.id===missed.id)!.enabled,false);await new Promise(resolve=>setTimeout(resolve,1200));assert.equal(requests,3);
+  const firstSlot=new Date(Date.now()-3*86400000).toISOString();
+  restored.nextRunAt=firstSlot;restored.prompt="daily";
+  await recovered.shutdown();recovered=new Runtime();
+  assert.equal(recovered.scheduler.find(task.id).missedSlot,firstSlot);
+  recovered.scheduler.find(task.id).nextRunAt=new Date(Date.now()-86400000).toISOString();
+  await recovered.shutdown();recovered=new Runtime();
+  const daily=recovered.scheduler.find(task.id),next=daily.nextRunAt;
+  assert.equal(daily.missedSlot,firstSlot);
+  await recovered.scheduler.run(task.id,daily.missedSlot);
+  assert.equal(daily.nextRunAt,next);assert.equal(daily.missedSlot,undefined);
+  assert.equal(daily.lastSlot,firstSlot);assert.equal(daily.enabled,true);
+  const onceMissed=recovered.scheduler.find(missed.id);
+  assert.equal(onceMissed.missedSlot,missed.runAt);
+  await recovered.scheduler.run(missed.id,onceMissed.missedSlot);
+  assert.equal(onceMissed.missedSlot,undefined);assert.equal(onceMissed.enabled,false);
+  assert.throws(()=>recovered!.scheduler.run(missed.id,missed.runAt),/已处理/);
+  assert.equal(requests,5);
+  const slowRecord=recovered.create("fixture","minimal");
+  const running=recovered.prompt(slowRecord.id,"slow-fixture").catch(()=>{});
+  await wait(()=>requests===6);
+  const goal=recovered.create("fixture","standard");
+  const goalRun=recovered.prompt(goal.id,"/goal slow-fixture").catch(()=>{});
+  await wait(()=>requests===7);
+  await recovered.goalAction(goal.id,"enableAutoResume");
+  assert.ok(goal.autoResumeGoal?.id);
+  await recovered.shutdown();await Promise.all([running,goalRun]);
+  assert.equal(slowRecord.status,"paused");assert.equal(slowRecord.outcome,"interrupted");
+  assert.equal(recovered.store.record(record.id).outcome,"cancelled");
+  recovered=new Runtime();
+  const interruptedGoal=recovered.store.record(goal.id);
+  assert.equal(interruptedGoal.outcome,"interrupted");
+  recovered.resumeGoals();recovered.resumeGoals();
+  await wait(()=>requests===8);
+  assert.equal(interruptedGoal.status,"running");
+  assert.equal(recovered.store.record(slowRecord.id).outcome,"interrupted");
+  await recovered.stop(goal.id);
+  assert.equal(interruptedGoal.outcome,"cancelled");
+  assert.equal(interruptedGoal.autoResumeGoal,undefined);
+  const pending=recovered.store.record(slowRecord.id);
+  await recovered.get(pending.id);
+  recovered.trace(pending.id,"tool_start","read",{toolCallId:"r",safe:true});
+  recovered.trace(pending.id,"tool_start","bash",{toolCallId:"b"});
+  assert.deepEqual((await recovered.snapshot(pending.id)).interruptedTools?.map(t=>[t.name,t.safe]),[["read",true],["bash",false]]);
+  await assert.rejects(recovered.recover(pending,"resume"),/核对/);
+  assert.equal(requests,8);
+  recovered.trace(pending.id,"tool_end","bash",{toolCallId:"b"});
+  assert.equal((await recovered.snapshot(pending.id)).interruptedTools?.length,1);
+
+  const budget=recovered.create("fixture","standard");
+  await recovered.prompt(budget.id,"/goal long 5 720 100 1 1 check tokens");
+  assert.equal((await recovered.snapshot(budget.id)).widgets["pi-desk-goal"][1],"status:budget_limited");
+  assert.equal(budget.modelRequests,1);
+  await assert.rejects(recovered.goalAction(budget.id,"resume"),/预算/);
+  await recovered.prompt(budget.id,"/goal long 1000 60 2 0 0 check turns");
+  assert.deepEqual((await recovered.snapshot(budget.id)).widgets["pi-desk-goal"].slice(1,3),["status:budget_limited","iteration:2"]);
+
+  const settled=recovered.traces(budget.id).filter(e=>e.type==="settled");
+  assert.equal(settled.at(-1)?.label,"长期任务需要处理");
+  assert.equal((settled.at(-2)?.data as {silent?:boolean})?.silent,true);
+  const start=Date.now();
+  (await recovered.get(budget.id)).session.sessionManager.appendCustomEntry("pi-desk-goal",{
+    id:"short",text:"slow-fixture",iteration:0,tokensUsed:0,noProgressTurns:0,status:"paused",startedAt:start,deadline:start+1500,maxTurns:2
+  });
+  await recovered.reload(budget.id);
+  await recovered.prompt(budget.id,"/goal resume");
+  assert.equal((await recovered.snapshot(budget.id)).widgets["pi-desk-goal"][1],"status:budget_limited");
+  assert.equal(budget.modelRequests,4);
+  const rate=recovered.create("fixture","standard");
+  await recovered.prompt(rate.id,"/goal long 1000 60 5 1 0 rate-fixture");
+  const wake=rate.longGoal?.retryAt;
+  assert.ok(wake && wake>Date.now()+80000,JSON.stringify(rate));
+  const waiting=recovered.create("fixture","standard");
+  await recovered.prompt(waiting.id,"/goal long 1000 60 5 1 0 rate-fixture");
+  await recovered.goalAction(waiting.id,"pause");assert.equal(waiting.longGoal?.retryAt,undefined);
+  const approval=recovered.create("fixture","standard");
+  const approvalRun=recovered.prompt(approval.id,"/goal long 1000 60 5 1 1 slow-fixture").catch(()=>{});
+  await wait(()=>!!approval.modelRequests);
+  const answer=recovered.ask({type:"confirm",sessionId:approval.id,title:"Approve operation?"});
+  const secret=recovered.ask({type:"secret",sessionId:approval.id,title:"Secret"});
+  assert.equal(approval.approvals?.length,1);
+  await recovered.shutdown();await Promise.all([approvalRun,answer,secret]);
+  recovered=new Runtime();recovered.resumeGoals();
+  const restoredApproval=recovered.store.record(approval.id);
+  assert.equal(restoredApproval.approvals?.length,1);
+  assert.equal(restoredApproval.resuming,undefined);
+  await assert.rejects(recovered.recover(restoredApproval,"resume",true),/待确认/);
+  await recovered.recover(restoredApproval,"dismiss");
+  assert.equal(restoredApproval.approvals,undefined);
+  const throttled=recovered.store.record(rate.id);
+  assert.equal(throttled.longGoal?.retryAt,wake);
+  limited=false;
+  const now=Date.now;
+  const clock=t.mock.method(Date,"now",()=>now()+91000);
+  try {
+    recovered.scheduler.tick();recovered.scheduler.tick();
+    await wait(()=>!throttled.resuming && throttled.status==="idle");
+    assert.equal(throttled.modelRequests,4);
+    assert.equal(throttled.longGoal?.retryAt,undefined);
+    assert.equal(recovered.store.record(waiting.id).modelRequests,1);
+  } finally {clock.mock.restore();}
 });
 
 test("remote schedules run in the local SDK, keep exact parameters and never replay failures",async()=>{

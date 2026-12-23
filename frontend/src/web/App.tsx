@@ -13,7 +13,7 @@ import { version as piVersion } from "../../../node_modules/@earendil-works/pi-c
 import { renderMarkdown, stableMarkdownPrefix, resolveLink, markdownText, tableMarkdown, type LinkTarget } from "./lib/links";
 import type { SheetPreview } from "./excel.worker";
 import { api, connect, useApp, CODE_THEMES, type Catalog, type LocalSubmission } from "./store";
-import { agentModes, modeIncludes, maxRequestBytes } from "../../../src/types";
+import { agentModes, canResumeGoal, modeIncludes, maxRequestBytes } from "../../../src/types";
 import type { AgentMode, ModeCatalog, BrowserCapture, ConversationRole, ExecutionState, ModelConfig, ManagedProvider, ManagedModel, ChatMessage, Content, DraftFile, DraftImage, Mode, PendingPrompt, SessionRecord, SessionConfiguration, TraceEntry, UiRequest, Workspace, ScheduledTask, McpCatalog, McpDefinition, McpSummary, McpDebugResult, PluginSummary, ModelProbeLog } from "../../../src/types";
 
 type ComposerCapture = NonNullable<ReturnType<typeof useApp.getState>["browserCapture"]>;
@@ -532,7 +532,8 @@ export default function App() {
     } else openWorkspace(id);
   };
   const pinned=sessions.filter(r=>r.pinned);const unpinned=sessions.filter(r=>!r.pinned);
-  const row=(r:SessionRecord):ReactNode=><div key={r.id} className={classes(`session-row ${r.id===app.activeId?"selected":""}`)}><button className={css["session-open"]} title={r.title} aria-current={r.id===app.activeId?"page":undefined} onClick={()=>void select(r.id)}>{r.status==="running"&&<LoaderCircle size={12} className={css.spin}/>}<span>{r.title}</span>{pendingQuestions.some(q=>q.root.id===r.id)&&<strong className={css["pending-label"]}>{t("待回复")}</strong>}{r.unread&&<span className={css["unread-dot"]} role="img" aria-label={t("未读")}/>}{r.pinned&&<Pin size={12} className={css["session-pin"]}/>}<small>{relativeTime(r.updatedAt)}</small></button><Menu contextMenu label={t("更多操作：{0}", r.title)} className={css["session-more"]} trigger={<MoreHorizontal size={16}/>}>
+  const missed=app.state?.schedules?.filter(task=>task.missedSlot).length;
+  const row=(r:SessionRecord):ReactNode=><div key={r.id} className={classes(`session-row ${r.id===app.activeId?"selected":""}`)}><button className={css["session-open"]} title={r.title} aria-current={r.id===app.activeId?"page":undefined} onClick={()=>void select(r.id)}>{r.status==="running"&&<LoaderCircle size={12} className={css.spin}/>}<span>{r.title}</span>{r.outcome==="interrupted"&&<strong className={css["pending-label"]}>{t("已中断")}</strong>}{pendingQuestions.some(q=>q.root.id===r.id)&&<strong className={css["pending-label"]}>{t("待回复")}</strong>}{r.unread&&<span className={css["unread-dot"]} role="img" aria-label={t("未读")}/>}{r.pinned&&<Pin size={12} className={css["session-pin"]}/>}<small>{relativeTime(r.updatedAt)}</small></button><Menu contextMenu label={t("更多操作：{0}", r.title)} className={css["session-more"]} trigger={<MoreHorizontal size={16}/>}>
     <MenuItem onClick={()=>patchSession(r,{pinned:!r.pinned})}><Pin size={16}/>{r.pinned?t("取消置顶"):t("置顶会话")}</MenuItem>
     <MenuItem onClick={()=>rename(r)}><Edit size={16}/>{t("重命名")}</MenuItem>
     <MenuItem disabled={!r.sessionPath} onClick={()=>void api<SessionRecord>(`/sessions/${r.id}/fork`,{}).then(fork=>select(fork.id)).catch(app.fail)}><GitFork size={16}/>{t("分叉会话")}</MenuItem>
@@ -558,7 +559,7 @@ export default function App() {
     {window.piDeskChooseDirectory&&<FindBar/>}
     {viewport<=800&&<div aria-hidden className={css["sidebar-backdrop"]} onMouseDown={e=>e.preventDefault()}/>}
     <aside id="session-sidebar" ref={sidebar} role={drawer?"dialog":undefined} aria-modal={drawer||undefined} className={css.sidebar} aria-label={t("会话导航")}><div className={css.brand}><img src={brandLogo} alt="" width={32} height={32}/><strong>Pi Desk</strong><IconButton icon={LayoutPanelLeft} label={t("收起侧边栏")} onClick={closeSidebar} onKeyDown={e=>{if(!drawer&&e.key==="Escape"){e.preventDefault();closeSidebar();}}}/></div>
-    <nav className={css["global-nav"]} aria-label={t("应用")}><button onClick={()=>void createSession()}><MessageSquare size={18}/>{t("新建任务")}</button><button onClick={()=>setSchedules(true)}><Clock size={18}/>{t("定时任务")}</button></nav>
+    <nav className={css["global-nav"]} aria-label={t("应用")}><button onClick={()=>void createSession()}><MessageSquare size={18}/>{t("新建任务")}</button><button onClick={()=>setSchedules(true)}><Clock size={18}/>{t("定时任务")}{!!missed&&<Badge>{missed}</Badge>}</button></nav>
     <div className={css["session-list"]}>
       {pendingQuestions.length > 0 && <section className={css["pending-questions"]} aria-label={t("待回复")}>
         <div className={css["workspace-heading"]}><span>{t("待回复 ·")} {pendingQuestions.length}</span></div>
@@ -580,7 +581,9 @@ export default function App() {
     <SettingsFooter open={settings} onOpenChange={value=>value?openSettings():setSettings(false)} tab={settingsTab} setTab={setSettingsTab}/></aside>
     <ResizeHandle label={t("调整左侧栏宽度")} value={leftWidth} min={200} max={sidebarMax} onChange={setSidebarWidth} className="sidebar-separator"/>
     <main className={css["main-shell"]}>
-    <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) var(--separator-width) ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label={t("展开侧边栏")} id="sidebar-toggle" aria-controls="session-sidebar" aria-expanded={viewport<=800?navOpen:!collapsed} className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(viewport<=800&&!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||t("新会话")}</button><div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?t("关闭右侧面板"):t("打开右侧面板")} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label={t("会话视图")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>{t("对话")}</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>{t("轨迹")}</button></div></header>
+    <div className={classes(`workbench-panels ${inspector&&wide?"has-inspector":""} ${panelFull&&inspector&&wide?"panel-expanded":""}`)} style={inspector&&wide?{gridTemplateColumns:panelFull?"minmax(0,1fr)":`minmax(0,1fr) var(--separator-width) ${rightWidth}px`}:undefined}><div className={css["center-panel"]}><header className={css["conversation-header"]}><div className={css["title-row"]}><IconButton icon={LayoutPanelLeft} label={t("展开侧边栏")} id="sidebar-toggle" aria-controls="session-sidebar" aria-expanded={viewport<=800?navOpen:!collapsed} className={css["nav-toggle"]} onClick={()=>{setCollapsed(false);setNavOpen(viewport<=800&&!navOpen);}}/><button className={css["header-title"]} onClick={()=>active&&window.dispatchEvent(new Event("pi-session-title"))}>{active?.title||workspace?.name||t("新会话")}</button>
+      {active?.outcome==="interrupted"&&!active.parentId&&!active.resuming&&<RecoveryDialog key={`recovery-${active.id}`} record={active}/>}
+      <div className={css["header-actions"]}><OpenWith workspace={workspace} record={active}/><IconButton icon={inspector?PanelRightClose:PanelRightOpen} label={inspector?t("关闭右侧面板"):t("打开右侧面板")} aria-expanded={inspector} onClick={()=>{if(inspector)closeInspector();else setInspector(true);}}/></div></div><div className={css["view-tabs"]} role="tablist" aria-label={t("会话视图")} onKeyDown={e=>{if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)||(e.target as HTMLElement).getAttribute("role")!=="tab")return;e.preventDefault();const page=e.key==="Home"?"workbench":e.key==="End"?"trajectory":app.page==="workbench"?"trajectory":"workbench";app.setPage(page);document.getElementById("tab-"+page)?.focus();}}><button role="tab" id="tab-workbench" aria-controls="panel-workbench" tabIndex={app.page==="workbench"?0:-1} aria-selected={app.page==="workbench"} className={app.page==="workbench"?css.active:""} onClick={()=>app.setPage("workbench")}>{t("对话")}</button><button role="tab" id="tab-trajectory" aria-controls="panel-trajectory" tabIndex={app.page==="trajectory"?0:-1} aria-selected={app.page==="trajectory"} className={app.page==="trajectory"?css.active:""} onClick={()=>app.setPage("trajectory")}>{t("轨迹")}</button></div></header>
     {app.error&&<div className={css["error-banner"]} role="alert"><span>{app.error}</span><IconButton icon={X} label={t("关闭提示")} onClick={()=>useApp.setState({error:""})}/></div>}
 <Conversation questionTarget={questionTarget} workspace={workspace} onAddWorkspace={openWorkspaceDialog} onSettings={()=>openSettings("models")} historyLimit={sessionLimits[workspace?.id||""]||10} onHistoryLimitChange={limit=>{if(workspace)changeSessionLimit(workspace.id,limit);}}/>{app.page==="trajectory"&&<Trajectory/>}</div>{inspector&&wide&&<><ResizeHandle label={t("调整右侧面板宽度")} value={rightWidth} min={280} max={panelMax} direction={-1} onChange={setPanelWidth}/>{app.subagentId?<SubagentPanel onClose={closeInspector}/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector} full={panelFull} onExpand={()=>setPanelFull(!panelFull)}/>}</>}</div></main>
     <Dialog open={inspector&&!wide} onOpenChange={open=>{if(!open)closeInspector();}}><DialogContent className={classes("mobile-inspector")}><DialogHeader><DialogTitle>{app.subagentId?t("子 Agent 对话"):t("文件与浏览器")}</DialogTitle><DialogDescription>{app.subagentId?t("查看子任务的对话与执行进度。"):t("查看工作区文件和浏览器标签。")}</DialogDescription></DialogHeader>{app.subagentId?<SubagentPanel/>:<Inspector onBrowserCapture={attachBrowserCapture} workspace={workspace} request={fileRequest} onRequestHandled={()=>setFileRequest(undefined)} onClose={closeInspector}/>}</DialogContent></Dialog>
@@ -684,6 +687,56 @@ const sessionCommands = [
   { name:"todo", label:t("查看待办"), type:t("会话指令"), description:t("查看当前任务的待办清单") },
 ];
 
+function RecoveryDialog({record}:{record:SessionRecord}) {
+  const app=useApp(), snapshot=app.snapshot?.record.id===record.id ? app.snapshot : undefined;
+  const tools=snapshot?.interruptedTools??[], user=snapshot?.messages.findLast(m=>m.role==="user");
+  const ready=!!user?.entryId&&!!record.sessionPath;
+  const goal=canResumeGoal(snapshot?.widgets["pi-desk-goal"],user?.content,snapshot?.widgets["pi-desk-goal-resume"]?.[0]);
+  const exhausted=goal && (snapshot?.widgets["pi-desk-goal"]?.[1]==="status:budget_limited" || !!record.longGoal && record.longGoal.deadline<=Date.now());
+  const [open,setOpen]=useState(true),[pending,setPending]=useState(false),[error,setError]=useState("");
+  const [verified,setVerified]=useState(false);
+  const [answers,setAnswers]=useState<Record<string,string|boolean>>({});
+  const awaiting=record.approvals?.some(r=>!String(answers[r.id]||"").trim());
+  const close=()=>{setOpen(false);setVerified(false);setError("");setAnswers({});};
+  const review=tools.some(tool=>!tool.safe);
+  const recover=async(operation:"resume"|"dismiss")=>{
+    setPending(true);setError("");
+    try { await api(`/sessions/${record.id}/recover`,{operation,verified,answers}); }
+    catch(e) { setError((e as Error).message); }
+    finally { setPending(false); }
+  };
+  return <>
+    <Button size="sm" variant="outline" onClick={()=>setOpen(true)}><RotateCcw size={14}/>{t("任务恢复")}</Button>
+    <Dialog open={open} onOpenChange={value=>{if(!pending&&!value)close();}}>
+      <DialogContent className={css["recovery-dialog"]} onKeyDown={e=>{if(e.key==="Escape"&&!pending&&!e.nativeEvent.isComposing){e.preventDefault();close();}}}>
+        <DialogHeader><DialogTitle>{t("任务恢复")}</DialogTitle>
+          <DialogDescription>{t("上次任务因服务退出而中断")} · {relativeTime(record.updatedAt)}</DialogDescription>
+        </DialogHeader>
+        <strong>{record.title}</strong>
+        {!!record.pending?.length&&<p>{t("{0} 条待发送消息将保持暂停",record.pending.length)}</p>}
+        {!!record.approvals?.length&&<p>{t("答复将随恢复消息发送。需要授权的操作会重新请求确认。")}</p>}
+        {record.approvals?.map(r=><label key={r.id} className={r.type==="question"?css["recovery-question"]:undefined}>
+          {r.type==="confirm"&&<input type="checkbox" checked={answers[r.id]===true} onChange={e=>setAnswers({...answers,[r.id]:e.target.checked})}/>}
+          {r.title} {r.message}
+          {r.type==="question"&&<><Input aria-label={r.title} maxLength={10000} placeholder={t("你的回答")} value={String(answers[r.id]??"")} onChange={e=>setAnswers({...answers,[r.id]:e.target.value})}/>
+            {r.options?.map(option=><Button key={option} size="sm" variant="ghost" onClick={()=>setAnswers({...answers,[r.id]:option})}>{option}</Button>)}</>}
+        </label>)}
+        {tools.map((tool,i)=><p key={i}><Badge>{tool.safe?t("可重新读取"):t("需核对")}</Badge> <code>{tool.name} {tool.detail}</code></p>)}
+        {review&&<label><input type="checkbox" checked={verified} onChange={e=>setVerified(e.target.checked)}/> {t("我已核对上述操作的执行结果")}</label>}
+        {exhausted&&<p>{t("预算已用尽")}</p>}
+        {!ready&&!app.loading&&<p>{t("缺少原会话记录，请手动确认任务")}</p>}
+        {(error||record.error)&&<p role="alert" className={css["inline-error"]}>{error||t(record.error!)}</p>}
+        <DialogFooter>
+          <Button variant="ghost" disabled={pending} onClick={()=>void recover("dismiss")}>{record.approvals?.length?t("拒绝并停止"):t("忽略")}</Button>
+          <Button variant="ghost" disabled={pending} onClick={()=>{close();app.setPage("trajectory");}}>{t("查看轨迹")}</Button>
+          <Button variant="outline" disabled={pending} onClick={close}>{t("稍后处理")}</Button>
+          <Button disabled={pending||record.archived||!ready||exhausted||awaiting||review&&!verified} onClick={()=>void recover("resume")}>{goal?t("继续目标"):t("继续任务")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </>;
+}
+
 const goalStatuses = new Map([
   ["active", t("进行中")],
   ["paused", t("已暂停")],
@@ -693,27 +746,55 @@ const goalStatuses = new Map([
   ["complete", t("已完成")],
 ]);
 
-function GoalCard({lines,sessionId,archived}:{lines:string[];sessionId:string;archived?:boolean}) {
+function LongGoalDialog({draft,onStart,onClose}:{draft:string;onStart:(command:string)=>void;onClose:()=>void}) {
+  return <Dialog open onOpenChange={open=>{if(!open)onClose();}}><DialogContent className={css["recovery-dialog"]}>
+    <DialogHeader><DialogTitle>{t("长期任务")}</DialogTitle><DialogDescription>{t("等待时间计入时限。每次模型响应后核算主会话 Token，达到任一上限即停止。")}</DialogDescription></DialogHeader>
+    <form className={css["schedule-form"]} onSubmit={e=>{
+      e.preventDefault();
+      const data=new FormData(e.currentTarget), objective=String(data.get("objective")).trim();
+      if(objective)onStart(`/goal long ${Number(data.get("tokens"))} ${Number(data.get("minutes"))} ${Number(data.get("turns"))} ${+data.has("retry")} ${+data.has("auto")} ${objective}`);
+    }}>
+      <label className={css["field-label"]}>{t("任务目标")}<Textarea required rows={3} name="objective" maxLength={4000} defaultValue={draft}/></label>
+      <div className={css["goal-budgets"]}>
+        <label className={css["field-label"]}>{t("Token 上限")}<Input required type="number" name="tokens" min={1} max={999999999} defaultValue={500000}/></label>
+        <label className={css["field-label"]}>{t("时限（分钟）")}<Input required type="number" name="minutes" min={1} max={20160} defaultValue={720}/></label>
+        <label className={css["field-label"]}>{t("最大轮数")}<Input required type="number" name="turns" min={1} max={9999} defaultValue={100}/></label>
+      </div>
+      <label><input type="checkbox" name="auto"/> {t("重启后自动继续此目标")}</label>
+      <label><input type="checkbox" name="retry"/> {t("限流后等待重试（最多连续 3 次）")}</label>
+      <DialogFooter><Button variant="outline" onClick={onClose}>{t("取消")}</Button><Button type="submit">{t("开始任务")}</Button></DialogFooter>
+    </form>
+  </DialogContent></Dialog>;
+}
+
+function GoalCard({lines,record,eligible}:{lines:string[];record:SessionRecord;eligible:boolean}) {
+  const {id:sessionId,archived,autoResumeGoal}=record;
+  const interrupted=record.outcome==="interrupted";
   const [pending,setPending] = useState(false);
   // The widget places the heading, status, iteration and token usage before the objective.
   const objective = lines.slice(4).join("\n");
   if (!objective) return null;
   const status = lines[1].slice("status:".length);
-  const canResume = ["paused","blocked","usage_limited","budget_limited"].includes(status);
-  const changeGoal = async (operation:"pause"|"resume"|"clear") => {
+  const task=record.longGoal;
+  const canResume = !interrupted && canResumeGoal(lines) && status!=="budget_limited" && (!task||task.deadline>Date.now());
+  const changeGoal = async (operation:"pause"|"resume"|"clear"|"enableAutoResume"|"disableAutoResume") => {
     setPending(true);
     try { await api(`/sessions/${sessionId}/goal`, {operation}); }
     catch (error) { const app = useApp.getState(); if (app.activeId===sessionId) app.fail(error); }
     finally { setPending(false); }
   };
   return <section className={css["session-goal"]} aria-label={t("会话目标")}>
-    <header><Sparkles size={14}/><span>{t("目标")}</span><Badge className={css["goal-status"]} role="status"><span className={css["sr-only"]}>{t("目标状态：")}</span><span>{goalStatuses.get(status) ?? status}</span></Badge>
+    <header><Sparkles size={14}/><span>{task?t("长期任务"):t("目标")}</span><Badge className={css["goal-status"]} role="status"><span className={css["sr-only"]}>{t("目标状态：")}</span><span>{task?.retryAt?t("等待限流解除"):goalStatuses.get(status) ?? status}</span></Badge>
+      {autoResumeGoal&&<small>{t("重启后自动继续")}</small>}
       <Menu label={t("目标操作")} className={css["goal-menu"]} trigger={<MoreHorizontal size={16}/>} buttonProps={{disabled:archived,"aria-busy":pending}}>
-        {status==="active"&&<MenuItem disabled={pending} onClick={()=>void changeGoal("pause")}>{t("暂停目标")}</MenuItem>}
+        {(eligible||autoResumeGoal)&&<MenuItem disabled={pending} onClick={()=>void changeGoal(autoResumeGoal?"disableAutoResume":"enableAutoResume")}>{autoResumeGoal?t("关闭重启后自动继续"):t("重启后自动继续此目标")}</MenuItem>}
+        {(status==="active"||task?.retryAt)&&<MenuItem disabled={pending} onClick={()=>void changeGoal("pause")}>{t("暂停目标")}</MenuItem>}
         {canResume&&<MenuItem disabled={pending} onClick={()=>void changeGoal("resume")}>{t("继续目标")}</MenuItem>}
         <MenuItem disabled={pending} onClick={()=>void changeGoal("clear")}>{t("清除目标")}</MenuItem>
       </Menu>
     </header>
+    {task&&<p><small>{t("{0}/{1} 轮",lines[2].slice(10),task.maxTurns)} · {lines[3].slice(7)} tok · {t("截止 {0}",new Date(task.deadline).toLocaleString())}
+      {task.retryAt&&<> · {t("下次重试 {0}",new Date(task.retryAt).toLocaleString())}</>}</small></p>}
     <p>{objective}</p>
   </section>;
 }
@@ -1054,18 +1135,19 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
     const providersWithoutAuth = new Set(providers.filter(p=>!p.configured).map(p=>p.id));
     return (allModels || []).filter(m=>providersWithoutAuth.has(m.provider) && selection?.[m.provider]?.includes(m.id));
   },[app.catalog]);
-  const send = async (retry?:LocalSubmission) => {
+  const [longTask,setLongTask]=useState(false);
+  const send = async (retry?:LocalSubmission, command?:string) => {
     if (!workspace) { onAddWorkspace(); return; } if (modelUnavailable || conflict || record && composerReady!==record.id) return; if (sending || changingRole) return;
-    const {text,images:attachments,files}=retry?.draft??{text:draftRef.current,images:currentImages.current,files:draftFiles};
+    const {text,images:attachments,files}=retry?.draft??{text:command??draftRef.current,images:currentImages.current,files:draftFiles};
     if(!text.trim()&&!attachments.length || attachments.some(i=>!i.data&&i.cacheKey&&!i.missing))return;
     if (attachments.some(i => i.missing || !i.data)) { app.fail(t("图片附件已丢失，请移除缺失图片后再发送。草稿文本已保留。")); return; }
-    const clientId = localId();
     const message: ChatMessage = {role:"user", timestamp:Date.now(), content:[{type:"text", text}, ...attachments]};
     let targetId = app.activeId;
     const stillHere = () => useApp.getState().activeId === targetId && useApp.getState().workspaceId === workspace.id;
     const waiting=targetId?sendTails.current.has(targetId):creating.current.has(workspace.id);
-    const outgoing:LocalSubmission={id:clientId,waiting,workspaceId:workspace.id,sessionId:targetId,message,draft:{text,images:attachments,files}};
     const restored=app.submissions.find(s=>s.sessionId===targetId && s.workspaceId===workspace.id && s.restoredRevision===draftEdits.current && draftKey(s.draft)===draftKey({text:draft,images,files:draftFiles}));
+    const clientId = retry?.id ?? restored?.id ?? localId();
+    const outgoing:LocalSubmission={id:clientId,waiting,workspaceId:workspace.id,sessionId:targetId,message,draft:{text,images:attachments,files}};
     if(record)readingPositions.current.delete(record.id);
     cancelAnimationFrame(returnFrame.current);returnFrame.current=0;follow.current=true;
     enteringMessage.current=clientId;
@@ -1098,11 +1180,16 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
         const error=await saved;if(error)throw error;
         if(waiting)useApp.setState(s=>({submissions:s.submissions.map(item=>item.id===clientId?{...item,waiting:false}:item)}));
         if(draftBuffers.get(targetId)?.conflict)throw Error(t("其他窗口已更改草稿，本窗口的编辑已保留。"));
-        return api<{message?:ChatMessage;queuedItem?:PendingPrompt}>(`/sessions/${targetId}/prompt`,{clientId,text,files,preserveDraft:true,images:attachments.map(({type,data,mimeType})=>({type,data,mimeType})),behavior:"followUp"});
+        return api<{message?:ChatMessage;queuedItem?:PendingPrompt;duplicate?:boolean}>(`/sessions/${targetId}/prompt`,{clientId,text,files,preserveDraft:true,images:attachments.map(({type,data,mimeType})=>({type,data,mimeType})),behavior:"followUp"});
       })();
       sendTails.current.set(targetId,delivery);
       const receipt=await delivery.finally(()=>{if(sendTails.current.get(targetId)===delivery)sendTails.current.delete(targetId);});
       const current=useApp.getState();
+      if (receipt.duplicate) {
+        useApp.setState(s=>({submissions:s.submissions.filter(item=>item.id!==clientId)}));
+        if (stillHere()) await current.refresh().catch(current.fail);
+        return;
+      }
       if (current.submissions.some(s=>s.id===clientId)) {
         if (receipt.message && stillHere()) current.receive({type:"event",sessionId:targetId,data:{type:"message_start",clientId,message:receipt.message}});
         else if (receipt.queuedItem && current.state) {
@@ -1111,6 +1198,10 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
         } else useApp.setState(s=>({submissions:s.submissions.filter(item=>item.id!==clientId)}));
       }
     } catch (error) {
+      if ((error as {uncertain?:boolean}).uncertain) {
+        useApp.setState(s=>({submissions:s.submissions.filter(item=>item.id!==clientId)}));
+        app.fail(error);return;
+      }
       if(useApp.getState().submissions.some(s=>s.id===clientId)){
         const restore=(!retry || retry===restored) && stillHere() && revision===draftEdits.current && !draftRef.current && !currentImages.current.length;
         if(restore){setText(text,files);setImages(attachments);}
@@ -1154,6 +1245,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
   const thinkingLevel=savedThinking&&thinkingLevels.includes(savedThinking)?savedThinking:selectedModel?.thinking||"off";
   const tasks = Math.max(record?.userTurns || 0, snapshot?.stats.userMessages || 0);
   const {messages,rounds,calls,results}=useTranscript(snapshot?.messages??app.history);
+  const goalLines = snapshot?.widgets["pi-desk-goal"];
   const incomingDraft=record && composerReady!==record.id && pendingNew.current!==record.id ? draftBuffers.get(record.id)?.value??{text:record.draft||"",files:record.draftFiles} : undefined;
   const localMessages=app.submissions.filter(s=>s.workspaceId===workspace?.id && (s.sessionId===app.activeId || !app.activeId && s.sessionId===pendingNew.current));
   const outgoing=localMessages.at(-1);
@@ -1178,7 +1270,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
           ));
           return {message,reply,activity:activity||!reply};
         });
-        const status=!finished?t("正在处理"):last?.stopReason==="aborted"||record?.status==="paused"&&index===rounds.length-1?t("已暂停"):(last?.stopReason==="length"||index===rounds.length-1&&record?.outcome==="truncated")?t("达到输出上限"):last?.errorMessage||record?.status==="error"&&index===rounds.length-1?t("需要处理"):t("已完成");
+        const status=!finished?t("正在处理"):record?.outcome==="interrupted"&&index===rounds.length-1?t("已中断"):last?.stopReason==="aborted"||record?.status==="paused"&&index===rounds.length-1?t("已暂停"):(last?.stopReason==="length"||index===rounds.length-1&&record?.outcome==="truncated")?t("达到输出上限"):last?.errorMessage||record?.status==="error"&&index===rounds.length-1?t("需要处理"):t("已完成");
         const start=(round[0].role==="user"?round[0]:messages.slice(0,messages.indexOf(round[0])).findLast(m=>m.role==="user"))?.timestamp,end=last?.completedAt??(last?.timestamp!==undefined&&last.durationMs!==undefined?last.timestamp+last.durationMs:undefined);
         const elapsed=index===rounds.length-1&&snapshot?.metrics.durationMs!==undefined&&end!==undefined&&Date.parse(snapshot.metrics.endedAt||"")>=end?snapshot.metrics.durationMs:start!==undefined&&end!==undefined&&end>=start?end-start:undefined;
         const duration=elapsed===undefined?"":elapsed<60000?t("{0} 秒", Math.max(1,Math.round(elapsed/1000))):t("{0} 分 {1} 秒", Math.floor(elapsed/60000), Math.floor(elapsed%60000/1000));
@@ -1236,7 +1328,8 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
           : <Button size="sm" variant="outline" onClick={onSettings}>{t("模型设置")}</Button>}
       </div>}
     <PendingTools names={snapshot?.resources.pendingTools}/>
-    {record&&<GoalCard key={`goal-${record.id}`} sessionId={record.id} archived={record.archived} lines={snapshot?.widgets["pi-desk-goal"] ?? []}/>}
+    {longTask&&<LongGoalDialog draft={draft} onClose={()=>setLongTask(false)} onStart={command=>{setLongTask(false);void send(undefined,command);}}/>}
+    {record&&<GoalCard key={`goal-${record.id}`} record={record} lines={goalLines??[]} eligible={!!snapshot?.widgets["pi-desk-goal-resume"]?.length}/>}
     <TodoList key={`todo-${record?.id}`} lines={snapshot?.widgets["pi-desk-todo"] ?? []}/>
     {Boolean(record?.pending?.length) && <section className={css["queued-inputs"]} aria-label={t("待发送队列")}><div className={css["queue-heading"]}><Workflow size={12}/><span>{t("待发送 ·")} {record!.pending!.length}</span></div><div className={css["queue-items"]}>{record!.pending!.map((item,index)=><div className={css["queued-input"]} key={item.id} data-dragging={queueDrag?.id===item.id||undefined} data-drop-position={queueDrag?.targetId===item.id&&queueDrag.id!==item.id?(record!.pending!.findIndex(p=>p.id===queueDrag.id)<index?"after":"before"):undefined}
         onDragOver={e=>{if(!queueDrag||sending)return;e.preventDefault();e.dataTransfer.dropEffect="move";if(queueDrag.targetId!==item.id)setQueueDrag({...queueDrag,targetId:item.id});}}
@@ -1245,7 +1338,7 @@ function Conversation({ questionTarget, workspace, onAddWorkspace, onSettings, h
       {images.length > 0 && <div className={classes("attachment-list")}>{images.map((image,i) => <div key={image.id}>{image.missing ? <span className={classes("inline-error")}>{t("图片丢失：")}{image.name}</span> : image.data ? <ImagePreview src={`data:${image.mimeType};base64,${image.data}`} alt={image.name} /> : <span role="status">{image.name} · {t("加载中")}</span>}<IconButton icon={X} label={t("移除 {0}", image.name)} onClick={() => setImages(images.filter((_,j) => i !== j))} /></div>)}</div>}
       {conflict&&<div className={css["draft-conflict"]} role="alert"><span>{t("其他窗口已更改草稿，本窗口的编辑已保留。")}</span><div><Button size="sm" onClick={()=>void resolveDraft(true)}>{t("保存此窗口草稿")}</Button><Button size="sm" variant="outline" onClick={()=>void resolveDraft(false)}>{t("使用最新草稿")}</Button></div></div>}
       <Editor key={editorMount.current.key} workspaceId={workspace?.id} fileRequest={fileRequest} insertFiles={insertFiles} value={incomingDraft?incomingDraft.text:draft} files={incomingDraft?incomingDraft.files:draftFiles} disabled={sending||Boolean(record&&composerReady!==record.id&&pendingNew.current!==record.id)} commands={commands} onChange={setText} onSend={()=>void send()} onFiles={addFiles} onError={app.fail} placeholder={busy?t("补充说明或创建下一条任务，@ 引用文件…"):t("发消息或创建任务，@ 引用文件，/ 调用指令")}/>
-      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label={t("添加文件或调用指令")} trigger={<Plus size={18}/>}><MenuItem disabled={sending} onClick={()=>attach.current?.click()}><Paperclip size={16}/>{t("添加文件或图片")}</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>{t("引用项目文件")}</MenuItem><MenuSeparator/><MenuLabel>{t("调用指令")}</MenuLabel>{(prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{commands.some(command=>command.name==="goal")&&<MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>{t("设置目标 /goal")}</MenuItem>}{commands.some(command=>command.name==="todo")&&<MenuItem onClick={()=>setText("/todo")}><List size={16}/>{t("待办 /todo")}</MenuItem>}</Menu></div><div className={classes("composer-options")}><Menu label={t("选择模型")} buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||t("选择模型")}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">{t("保存中")}</small>}<ChevronDown size={12}/></>}><Menu label={t("模型")} buttonProps={{disabled:changing||sending}} trigger={<><span>{t("模型")}</span><span className={css["model-menu-value"]}>{selectedModel?.name||t("未选择")}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{unauthenticatedModels.map(m=><MenuItem key={`${m.provider}/${m.id}`} disabled>{m.name}<small>{m.provider} {t("· 未认证")}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>{app.modelsLoading?t("正在加载模型…"):app.modelsError?t("模型加载失败"):t("尚无可用模型")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>{t("模型设置")}</MenuItem></Menu><Menu label={t("推理等级")} buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length,"aria-busy":thinkingLoading||changing}} trigger={<><span>{t("推理等级")}</span><span className={css["model-menu-value"]}>{thinkingLoading?t("加载中"):thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?t("加载失败"):t("不可用")}</span>{changing&&<small role="status">{t("保存中")}</small>}<ChevronRight size={14}/></>}>{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==(record?savedThinking:thinkingLevel)){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden multiple onChange={e=>{insertFiles.current?.(Array.from(e.target.files||[]));e.target.value="";}}/>{(busy||childRecords.length>0)&&<button className={classes("send-button stop-button")} aria-label={t("停止运行及所有子任务")} onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?t("加入发送队列"):t("发送任务")} disabled={sending||changingRole||conflict||modelUnavailable||images.some(i=>!i.data&&i.cacheKey&&!i.missing)||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
+      <div className={classes("composer-controls")}><div className={classes("composer-leading")}><Menu label={t("添加文件或调用指令")} trigger={<Plus size={18}/>}><MenuItem disabled={sending} onClick={()=>attach.current?.click()}><Paperclip size={16}/>{t("添加文件或图片")}</MenuItem><MenuItem disabled={!workspace||sending} onClick={()=>setFileRequest(value=>value+1)}><FolderOpen size={16}/>{t("引用项目文件")}</MenuItem><MenuSeparator/><MenuLabel>{t("调用指令")}</MenuLabel>{(prompts||[]).map(prompt=><MenuItem key={prompt.name} onClick={()=>setText("/"+prompt.name+" ")}>/{prompt.name}</MenuItem>)}{commands.some(command=>command.name==="goal")&&<><MenuItem disabled={busy||sending||changingRole||modelUnavailable||conflict||!workspace||!!images.length||!!draftFiles?.length||record?.outcome==="interrupted"||!!goalLines?.length} onClick={()=>setLongTask(true)}><Sparkles size={16}/>{t("长期任务")}</MenuItem><MenuItem onClick={()=>setText("/goal ")}><Sparkles size={16}/>{t("设置目标 /goal")}</MenuItem></>}{commands.some(command=>command.name==="todo")&&<MenuItem onClick={()=>setText("/todo")}><List size={16}/>{t("待办 /todo")}</MenuItem>}</Menu></div><div className={classes("composer-options")}><Menu label={t("选择模型")} buttonProps={{"aria-busy":changing}} trigger={<><span>{selectedModel?.name||t("选择模型")}</span>{!thinkingLoading&&thinkingLevels.length>0&&thinkingLevel!=="off"&&<small>{thinkingLabel(thinkingLevel)}</small>}{changing&&<small role="status">{t("保存中")}</small>}<ChevronDown size={12}/></>}><Menu label={t("模型")} buttonProps={{disabled:changing||sending}} trigger={<><span>{t("模型")}</span><span className={css["model-menu-value"]}>{selectedModel?.name||t("未选择")}</span><ChevronRight size={14}/></>}>{app.catalog?.models.map(m=><MenuItem key={`${m.provider}/${m.id}`} selected={selectedModelId===`${m.provider}/${m.id}`} disabled={changing||sending} onClick={()=>{const value=`${m.provider}/${m.id}`;if(value!==selectedModelId){if(record)void change({model:value});else setModel(value);}}}>{m.name}<small>{m.provider}</small></MenuItem>)}{unauthenticatedModels.map(m=><MenuItem key={`${m.provider}/${m.id}`} disabled>{m.name}<small>{m.provider} {t("· 未认证")}</small></MenuItem>)}{!app.catalog?.models.length&&<MenuLabel>{app.modelsLoading?t("正在加载模型…"):app.modelsError?t("模型加载失败"):t("尚无可用模型")}</MenuLabel>}<MenuSeparator/><MenuItem onClick={onSettings}><Settings2 size={14}/>{t("模型设置")}</MenuItem></Menu><Menu label={t("推理等级")} buttonProps={{disabled:thinkingLoading||sending||!thinkingLevels.length,"aria-busy":thinkingLoading||changing}} trigger={<><span>{t("推理等级")}</span><span className={css["model-menu-value"]}>{thinkingLoading?t("加载中"):thinkingLevels.length?thinkingLabel(thinkingLevel):app.modelsError?t("加载失败"):t("不可用")}</span>{changing&&<small role="status">{t("保存中")}</small>}<ChevronRight size={14}/></>}>{thinkingLevels.map(level=><MenuItem key={level} selected={thinkingLevel===level} disabled={changing||sending} onClick={()=>{if(level!==(record?savedThinking:thinkingLevel)){if(record)void change({thinking:level});else setThinking(level);}}}>{thinkingLabel(level)}</MenuItem>)}</Menu></Menu><input type="file" ref={attach} hidden multiple onChange={e=>{insertFiles.current?.(Array.from(e.target.files||[]));e.target.value="";}}/>{(busy||childRecords.length>0)&&<button className={classes("send-button stop-button")} aria-label={t("停止运行及所有子任务")} onClick={()=>record&&void api(`/sessions/${record.id}/stop`,{}).catch(app.fail)}><Square size={16}/></button>}{(!busy||draft.trim()||images.length>0)&&<button className={classes("send-button")} aria-label={busy?t("加入发送队列"):t("发送任务")} disabled={sending||changingRole||conflict||modelUnavailable||images.some(i=>!i.data&&i.cacheKey&&!i.missing)||!draft.trim()&&!images.length} onClick={()=>void send()}>{sending?<LoaderCircle size={18} className={classes("spin")}/>:<ArrowUp size={22}/>}</button>}</div></div>
     </div>
       {record && (snapshot||app.loading) && <Stats key={record.id} snapshot={snapshot} tasks={tasks} />}
     </div>
@@ -1312,7 +1405,7 @@ function FileChanges({messages,cwd}:{messages:ChatMessage[];cwd?:string}) {
 }
 function openSubagent(id:string) {if(useApp.getState().subagentId!==id)useApp.setState({subagentId:id,subagentSnapshot:undefined,browserRequest:undefined,followBrowser:useApp.getState().agentTab?false:undefined});}
 function childStatus(child:SessionRecord) {
-  return child.outcome==="cancelled"?t("已取消"):child.outcome==="truncated"?t("达到输出上限"):child.status==="idle"&&!child.outcome&&!child.sessionPath?t("等待执行"):{running:t("执行中"),idle:t("已完成"),paused:t("已暂停"),error:t("失败")}[child.status];
+  return child.outcome==="interrupted"?t("已中断"):child.outcome==="cancelled"?t("已取消"):child.outcome==="truncated"?t("达到输出上限"):child.status==="idle"&&!child.outcome&&!child.sessionPath?t("等待执行"):{running:t("执行中"),idle:t("已完成"),paused:t("已暂停"),error:t("失败")}[child.status];
 }
 function ChildUsage({child,stats=child.lastStats}:{child:SessionRecord;stats?:SessionRecord["lastStats"]}){
   const run=child.lastRun;
@@ -1383,8 +1476,18 @@ function SubagentPanel({onClose}:{onClose?:()=>void}) {
   useEffect(()=>{if(follow.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;},[snapshot]);
   useEffect(()=>{if(record?.unread&&document.visibilityState==="visible")void api(`/sessions/${id}/read`,{}).catch(app.fail);},[id,record?.unread]);
   const {messages,calls,results}=useTranscript(snapshot?.messages);
+  const [retrying,setRetrying]=useState(false);
+  const retry=async()=>{
+    if(!record||retrying)return;
+    if(!record.readOnly&&!window.confirm(t("请先核对上次写入和外部操作。确认仅重试此子任务？")))return;
+    setRetrying(true);
+    try {const next=await api<{id:string}>(`/sessions/${id}/retry`,{verified:true});if(useApp.getState().subagentId===id)openSubagent(next.id);}
+    catch(e){app.fail(e);}finally{setRetrying(false);}
+  };
   const active=record&&(record.status==="running"||record.status==="idle"&&!record.outcome&&!record.sessionPath);
   return <aside className={classes("inspector subagent-panel")} aria-label={t("子 Agent 对话")}><header><div><strong>{record?.title||t("子 Agent")}</strong><small>{record&&childStatus(record)}{snapshot?.model?` · ${snapshot.model}`:""}</small>{record&&<ChildUsage child={record} stats={snapshot?.stats}/>}</div>
+    {record?.retryId?<Button variant="outline" size="sm" onClick={()=>openSubagent(record.retryId!)}>{t("查看重试")}</Button>:
+      record&&["failed","truncated","interrupted"].includes(record.outcome??"")&&<Button variant="outline" size="sm" disabled={retrying||record.resuming} onClick={()=>void retry()}>{t("重试子任务")}</Button>}
     {active&&<Button variant="outline" size="sm" aria-label={t("停止此子任务")} onClick={()=>void api("/sessions/"+id+"/stop",{}).catch(app.fail)}><Square size={12}/>{t("停止")}</Button>}
     <McpStatus snapshot={snapshot}/>
     {onClose&&<IconButton icon={X} label={t("关闭子 Agent 对话")} onClick={onClose}/>}</header><PendingTools names={snapshot?.resources.pendingTools}/>{record?.parentId!==app.activeId&&record?.parentId&&<Button variant="ghost" size="sm" onClick={()=>openSubagent(record.parentId!)}><ArrowLeft size={14}/>{t("返回上一级子任务")}</Button>}<div ref={scroll} className={css["subagent-messages"]} onScroll={event=>{const element=event.currentTarget;follow.current=element.scrollHeight-element.scrollTop-element.clientHeight<100;}}>{error&&!snapshot?<p role="alert" className={css["inline-error"]}>{error}</p>:!snapshot?<p role="status" className={css.muted}>{t("正在加载子任务…")}</p>:<>{messages.map((message,index)=><Message key={`${message.entryId||message.timestamp}/${index}`} message={message} sessionId={id} readOnly execution={snapshot.execution} busy={record?.status==="running"} calls={calls} results={results}/>)}{record?.status==="running"&&<RunningIndicator retry={snapshot.execution?.retry}>{t("正在执行子任务…")}</RunningIndicator>}{!messages.length&&<p className={css.muted}>{record?.status==="paused"&&!record.userTurns?t("任务已暂停，尚无执行记录。"):t("子任务尚无消息。")}</p>}</>}</div></aside>;
@@ -1488,6 +1591,37 @@ function TraceDetail({row,onClose}:{row:TrajectoryRow;onClose?:()=>void}) {
     {tab==="overview"?<><dl className={css["trace-metadata"]}>{fields.filter(([,value])=>value!==undefined&&value!=="").map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>{row.message?.usage&&<><h3>{row.call?t("关联模型响应用量"):t("Token 用量")}</h3><dl className={css["trace-metadata"]}>{[[t("未缓存输入"),row.message.usage.input],[t("缓存读取"),row.message.usage.cacheRead],[t("缓存写入"),row.message.usage.cacheWrite],[t("输出"),row.message.usage.output]].filter(([,value])=>value!==undefined).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{Number(value).toLocaleString(document.documentElement.lang)} tok</dd></div>)}</dl></>}<h3>{t("内容摘要")}</h3><p className={css["trace-preview"]}>{preview.slice(0,300)}{preview.length>300?"…":""}</p></>:tab==="raw"?<><pre>{traceJSON(row.data)}</pre>{traceJSON(row.data)?.includes(t("[图片编码已省略]"))&&<p className={css.muted}>{t("原始记录省略图片编码；内容页可查看支持的图片附件。")}</p>}</>:row.call?<><h3>{t("调用参数 ·")} {row.call.name}</h3><pre>{traceJSON(row.call.arguments??{})}</pre><h3>{t("执行结果")}</h3>{row.result?<><TraceContent message={row.result} plain/>{row.result.details?.diff&&<><h3>{t("文件差异")}</h3><Code diff text={row.result.details.diff}/></>}</>:<p className={css.muted}>{t("尚无对应结果记录。")}</p>}</>:row.message?<TraceContent message={row.message} plain={row.message.role==="toolResult"||row.message.role==="system"}/>:<pre>{traceJSON(row.data)}</pre>}
   </div></>;
 }
+function TaskTree({root,sessions}:{root:SessionRecord;sessions:SessionRecord[]}) {
+  const children=new Map<string,SessionRecord[]>();
+  for(const r of sessions)if(r.parentId){
+    const group=children.get(r.parentId)??[];
+    group.push(r);children.set(r.parentId,group);
+  }
+  const branch=(parent:SessionRecord):ReactNode=>{
+    const batches=new Map<string,SessionRecord[]>();
+    for(const r of children.get(parent.id)??[]){
+      const id=r.parentToolCallId||r.id,group=batches.get(id)??[];
+      group.push(r);batches.set(id,group);
+    }
+    return Array.from(batches,([id,group])=>{
+      group.sort((a,b)=>(a.delegation?.index??0)-(b.delegation?.index??0));
+      const last=group.at(-1)!,batch=last.delegation,chain=batch?.mode==="chain";
+      const remaining=batch?batch.total-group.length:0;
+      return <div key={id} className={css["task-branch"]}>
+        <small>{chain?t("依次执行"):batch?.mode==="parallel"?t("并行执行"):t("子任务")} · {group.filter(r=>r.outcome).length}/{batch?.total??group.length}</small>
+        {group.map(child=><div key={child.id} className={css["subagent-call"]}>
+          <SubagentEntry child={child}/>{branch(child)}
+        </div>)}
+        {remaining>0&&<small>{parent.status!=="running"||chain&&last.outcome&&last.outcome!=="completed"?t("{0} 项未启动",remaining):chain?t("后续 {0} 项等待上一步完成",remaining):t("{0} 项尚未启动",remaining)}</small>}
+      </div>;
+    });
+  };
+  return <details className={css["task-tree"]} open>
+    <summary>{t("子任务图")} · {root.title}</summary>
+    {branch(root)}
+  </details>;
+}
+
 function Trajectory() {
   const app=useApp(),[search,setSearch]=useState(""),[visible,setVisible]=useState(200),[selectedId,setSelectedId]=useState<string>(),[detailWidth,setDetailWidth]=useState(400),[wide,setWide]=useState(()=>matchMedia("(min-width:900px)").matches);
   const detailRef=useRef<HTMLElement>(null),bodyRef=useRef<HTMLDivElement>(null),anchor=useRef<HTMLButtonElement>();
@@ -1515,7 +1649,9 @@ function Trajectory() {
   for(const trace of traces){const child=trace.sessionId!==app.activeId||trace.type.startsWith("subagent_");if(child||["error","compaction_start","compaction_end","auto_retry_start","auto_retry_end"].includes(trace.type))rows.push({id:trace.id,kind:child?t("子调用"):t("事件"),label:trace.sessionId!==app.activeId?`${app.state?.sessions.find(r=>r.id===trace.sessionId)?.title||t("子任务")} · ${trace.label}`:trace.label,data:trace,trace,duration:measured(trace.durationMs)?trace.durationMs:undefined,at:Date.parse(trace.at),sessionId:trace.sessionId});}
   const filtered=rows.filter(row=>!search||`${row.label} ${traceJSON(row.data)}`.toLowerCase().includes(search.toLowerCase())),selected=rows.find(row=>row.id===selectedId);
   const close=()=>{setSelectedId(undefined);requestAnimationFrame(()=>{if(anchor.current?.isConnected)anchor.current.focus({preventScroll:true});});};
-  return <section id="panel-trajectory" role="tabpanel" aria-labelledby="tab-trajectory" className={classes("trajectory")} aria-label={t("轨迹")}><div className={css["trace-controls"]}><span>{search?`${filtered.length} / ${rows.length}`:rows.length} {t("条记录")}</span><div className={css["trace-search"]}><Search size={14}/><Input aria-label={t("搜索轨迹")} placeholder={t("搜索")} value={search} onChange={e=>setSearch(e.target.value)}/></div></div><div className={css["trace-body"]} ref={bodyRef}><div className={css["trace-rows"]} role="list" aria-label={t("轨迹记录")}>{!filtered.length&&<Empty icon={Workflow} title={search?t("没有匹配的记录"):t("当前会话暂无轨迹")}><p>{t("发送任务后，可在这里检查模型消息与工具调用。")}</p></Empty>}{filtered.slice(0,visible).map(row=><div className={css["trace-row"]} role="listitem" key={row.id}><button type="button" data-trace-id={row.id} className={selected?.id===row.id?css["trace-selected"]:undefined} aria-expanded={selected?.id===row.id} title={row.label.slice(0,1000)} onClick={e=>{anchor.current=e.currentTarget;if(selected?.id===row.id)close();else setSelectedId(row.id);}}><small className={css["trace-round"]}>{row.round?t("第 {0} 轮", row.round):""}</small><span className={classes(`trace-kind kind-${row.kind}`)}>{row.kind}</span><span className={css["trace-label"]}>{row.label}</span>{measured(row.duration)&&<small className={css["trace-duration"]}>{time(row.duration)}</small>}</button></div>)}{filtered.length>visible&&<Button variant="ghost" onClick={()=>setVisible(n=>n+200)}>{t("加载更多（剩余")} {filtered.length-visible} {t("条）")}</Button>}</div>{selected&&wide&&<><ResizeHandle label={t("调整轨迹详情宽度")} value={detailWidth} min={280} max={640} direction={-1} onChange={setDetailWidth}/><aside className={css["trace-detail"]} style={{width:detailWidth}} ref={detailRef} tabIndex={-1} aria-label={t("轨迹详情")} onKeyDown={e=>{if(e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();close();}}}><TraceDetail key={selected.id} row={selected} onClose={close}/></aside></>}</div><Dialog open={Boolean(selected&&!wide)} onOpenChange={open=>{if(!open)close();}}><DialogContent className={css["trace-detail-dialog"]}><DialogHeader><DialogTitle>{t("轨迹详情")}</DialogTitle><DialogDescription>{t("已保存的 Pi 消息与运行事件")}</DialogDescription></DialogHeader>{selected&&<TraceDetail key={selected.id} row={selected}/>}</DialogContent></Dialog></section>;
+  return <section id="panel-trajectory" role="tabpanel" aria-labelledby="tab-trajectory" className={classes("trajectory")} aria-label={t("轨迹")}><div className={css["trace-controls"]}><span>{search?`${filtered.length} / ${rows.length}`:rows.length} {t("条记录")}</span><div className={css["trace-search"]}><Search size={14}/><Input aria-label={t("搜索轨迹")} placeholder={t("搜索")} value={search} onChange={e=>setSearch(e.target.value)}/></div></div>
+    {ids.length>1&&app.snapshot&&<TaskTree root={app.snapshot.record} sessions={app.state?.sessions??[]}/>}
+    <div className={css["trace-body"]} ref={bodyRef}><div className={css["trace-rows"]} role="list" aria-label={t("轨迹记录")}>{!filtered.length&&<Empty icon={Workflow} title={search?t("没有匹配的记录"):t("当前会话暂无轨迹")}><p>{t("发送任务后，可在这里检查模型消息与工具调用。")}</p></Empty>}{filtered.slice(0,visible).map(row=><div className={css["trace-row"]} role="listitem" key={row.id}><button type="button" data-trace-id={row.id} className={selected?.id===row.id?css["trace-selected"]:undefined} aria-expanded={selected?.id===row.id} title={row.label.slice(0,1000)} onClick={e=>{anchor.current=e.currentTarget;if(selected?.id===row.id)close();else setSelectedId(row.id);}}><small className={css["trace-round"]}>{row.round?t("第 {0} 轮", row.round):""}</small><span className={classes(`trace-kind kind-${row.kind}`)}>{row.kind}</span><span className={css["trace-label"]}>{row.label}</span>{measured(row.duration)&&<small className={css["trace-duration"]}>{time(row.duration)}</small>}</button></div>)}{filtered.length>visible&&<Button variant="ghost" onClick={()=>setVisible(n=>n+200)}>{t("加载更多（剩余")} {filtered.length-visible} {t("条）")}</Button>}</div>{selected&&wide&&<><ResizeHandle label={t("调整轨迹详情宽度")} value={detailWidth} min={280} max={640} direction={-1} onChange={setDetailWidth}/><aside className={css["trace-detail"]} style={{width:detailWidth}} ref={detailRef} tabIndex={-1} aria-label={t("轨迹详情")} onKeyDown={e=>{if(e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();close();}}}><TraceDetail key={selected.id} row={selected} onClose={close}/></aside></>}</div><Dialog open={Boolean(selected&&!wide)} onOpenChange={open=>{if(!open)close();}}><DialogContent className={css["trace-detail-dialog"]}><DialogHeader><DialogTitle>{t("轨迹详情")}</DialogTitle><DialogDescription>{t("已保存的 Pi 消息与运行事件")}</DialogDescription></DialogHeader>{selected&&<TraceDetail key={selected.id} row={selected}/>}</DialogContent></Dialog></section>;
 }
 type FileData={path:string;canCopy?:boolean;error?:string;html?:string;name?:string;size?:number;text?:string;image?:string;pdfUrl?:string;excel?:string;officeUrl?:string;unsupported?:string;entries?:{name:string;path:string;directory:boolean}[]};
 function inspectorLayout(id?:string){try{const saved=JSON.parse(localStorage.getItem("pi-desk.layout."+id)||"{}");return {paths:Array.isArray(saved.paths)?saved.paths.filter((p:unknown)=>typeof p==="string").slice(0,20) as string[]:[],active:typeof saved.active==="string"&&(!saved.tab||saved.tab==="files")?saved.active:"",view:saved.view==="source"?"source":"preview",expanded:Array.isArray(saved.expanded)?saved.expanded.filter((p:unknown)=>typeof p==="string").slice(0,100) as string[]:[]};}catch{return {paths:[] as string[],active:"",view:"preview",expanded:[] as string[]};}}
@@ -1770,7 +1906,7 @@ function SchedulesDialog({open,onOpenChange}:{open:boolean;onOpenChange:(open:bo
   const mutate=async(action:()=>Promise<unknown>)=>{setPending(true);setError("");try{await action();}catch(e){setError((e as Error).message);}finally{setPending(false);}};
   const save=()=>mutate(async()=>{if(!validModel)throw Error(t("请选择可用的模型和推理等级"));await api(editing?.id?`/schedules/${editing.id}`:"/schedules",editing,editing?.id?"PATCH":"POST");setEditing(undefined);});
   const status:Record<string,string>={running:t("运行中"),idle:t("已完成"),paused:t("已中断"),error:t("失败"),skipped:t("已跳过"),truncated:t("达到输出上限")};
-  return <><Dialog open={open} onOpenChange={value=>{if(!pending){onOpenChange(value);if(!value){setEditing(undefined);setError("");}}}}><DialogContent className={css["schedules-dialog"]}><DialogHeader><DialogTitle>{t("定时任务")}</DialogTitle><DialogDescription>{t("按")} {timezone||t("服务主机时区")} {t("运行；页面关闭后继续，服务退出后停止。停机期间的计划不会补跑。")}</DialogDescription></DialogHeader>{error&&<p role="alert" className={css["inline-error"]}>{error}</p>}
+  return <><Dialog open={open} onOpenChange={value=>{if(!pending){onOpenChange(value);if(!value){setEditing(undefined);setError("");}}}}><DialogContent className={css["schedules-dialog"]}><DialogHeader><DialogTitle>{t("定时任务")}</DialogTitle><DialogDescription>{t("按")} {timezone||t("服务主机时区")} {t("运行。服务停机期间错过的计划可手动补跑一次。")}</DialogDescription></DialogHeader>{error&&<p role="alert" className={css["inline-error"]}>{error}</p>}
     {editing?<form onSubmit={e=>{e.preventDefault();void save();}} className={css["schedule-form"]}>
       <label className={css["field-label"]}>{t("任务名称")}<Input aria-label={t("任务名称")} required maxLength={200} value={editing.name||""} onChange={e=>update({name:e.target.value})}/></label>
       <label className={css["field-label"]}>{t("工作区")}<Select aria-label={t("任务工作区")} value={editing.workspaceId||""} onValueChange={value=>{setModelOptions(undefined);setError("");update({workspaceId:value,model:"",thinking:undefined});}}><option value="">{t("选择工作区")}</option>{app.state?.workspaces.filter(w=>!w.hidden).map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</Select></label>
@@ -1782,7 +1918,10 @@ function SchedulesDialog({open,onOpenChange}:{open:boolean;onOpenChange:(open:bo
       {editing.frequency==="once"?<label className={css["field-label"]}>{t("运行日期")}<Input aria-label={t("运行日期")} required type="datetime-local" value={editing.runAt?new Date(Date.parse(editing.runAt)-new Date(editing.runAt).getTimezoneOffset()*60000).toISOString().slice(0,16):""} onChange={e=>update({runAt:e.target.value?new Date(e.target.value).toISOString():undefined})}/></label>:<label className={css["field-label"]}>{t("运行时间")}<Input aria-label={t("运行时间")} required type="time" value={editing.time||"09:00"} onChange={e=>update({time:e.target.value})}/></label>}
       {editing.frequency==="weekly"&&<label className={css["field-label"]}>{t("星期")}<Select aria-label={t("运行星期")} value={editing.weekday??1} onValueChange={value=>update({weekday:Number(value)})}>{[t("日"),t("一"),t("二"),t("三"),t("四"),t("五"),t("六")].map((name,i)=><option key={i} value={i}>{t("星期")}{name}</option>)}</Select></label>}
       <DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setEditing(undefined)}>{t("返回列表")}</Button><Button type="submit" disabled={pending||!validModel}>{t("保存任务")}</Button></DialogFooter>
-    </form>:<><div className={css["schedule-list"]}>{!tasks.length&&<p className={css.muted}>{t("还没有定时任务。")}</p>}{tasks.map(task=><section key={task.id} className={css["schedule-card"]}><header><strong>{task.name}</strong><span>{task.lastStatus==="running"?status.running:task.enabled?t("已启用"):t("已暂停")}</span></header><p>{app.state?.workspaces.find(w=>w.id===task.workspaceId)?.name||t("工作区已移除")} · {task.frequency==="once"?t("单次"):task.frequency==="daily"?t("每天"):t("每周{0}", [t("日"),t("一"),t("二"),t("三"),t("四"),t("五"),t("六")][task.weekday??1])} {task.frequency==="once"?new Date(task.runAt||0).toLocaleString(document.documentElement.lang):task.time}</p><p>{task.model} · {thinkingLabel(task.thinking||"off")}</p>{task.nextRunAt&&<p>{t("下次：")}{new Date(task.nextRunAt).toLocaleString(document.documentElement.lang)}</p>}{task.lastStatus&&<p>{t("上次：")}{status[task.lastStatus]} {task.lastRunAt&&new Date(task.lastRunAt).toLocaleString(document.documentElement.lang)}</p>}{task.lastError&&<p className={css["inline-error"]}>{task.lastError}</p>}<div className={css["settings-actions"]}><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>edit(task)}>{t("编辑")}</Button><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>void mutate(()=>api(`/schedules/${task.id}`,{enabled:!task.enabled},"PATCH"))}>{task.enabled?t("暂停"):t("启用")}</Button><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>void mutate(()=>api(`/schedules/${task.id}/run`,{}))}>{t("立即运行")}</Button>{task.lastStatus==="running"&&<Button size="sm" variant="outline" onClick={()=>void mutate(()=>api(`/schedules/${task.id}/stop`,{}))}>{t("停止")}</Button>}{task.lastSessionId&&app.state?.sessions.some(s=>s.id===task.lastSessionId)&&<Button size="sm" variant="ghost" onClick={()=>{onOpenChange(false);void app.select(task.lastSessionId!);}}>{t("查看会话")}</Button>}<Button size="sm" variant="ghost" disabled={pending||task.lastStatus==="running"} onClick={()=>setRemoving(task)}>{t("删除")}</Button></div></section>)}</div><DialogFooter><Button onClick={()=>edit()}>{t("新建定时任务")}</Button></DialogFooter></>}
+    </form>:<><div className={css["schedule-list"]}>{!tasks.length&&<p className={css.muted}>{t("还没有定时任务。")}</p>}{tasks.map(task=><section key={task.id} className={css["schedule-card"]}><header><strong>{task.name}</strong><span>{task.lastStatus==="running"?status.running:task.enabled?t("已启用"):t("已暂停")}</span></header><p>{app.state?.workspaces.find(w=>w.id===task.workspaceId)?.name||t("工作区已移除")} · {task.frequency==="once"?t("单次"):task.frequency==="daily"?t("每天"):t("每周{0}", [t("日"),t("一"),t("二"),t("三"),t("四"),t("五"),t("六")][task.weekday??1])} {task.frequency==="once"?new Date(task.runAt||0).toLocaleString(document.documentElement.lang):task.time}</p><p>{task.model} · {thinkingLabel(task.thinking||"off")}</p>{task.nextRunAt&&<p>{t("下次：")}{new Date(task.nextRunAt).toLocaleString(document.documentElement.lang)}</p>}{task.lastStatus&&<p>{t("上次：")}{status[task.lastStatus]} {task.lastRunAt&&new Date(task.lastRunAt).toLocaleString(document.documentElement.lang)}</p>}{task.lastError&&<p className={css["inline-error"]}>{task.lastError}</p>}
+      {task.missedSlot&&<><p>{t("自 {0} 起有计划未执行",new Date(task.missedSlot).toLocaleString(document.documentElement.lang))}</p>
+        <div className={css["settings-actions"]}>{(["run","dismiss"] as const).map(action=><Button key={action} size="sm" variant={action==="run"?"outline":"ghost"} disabled={pending||task.lastStatus==="running"} onClick={()=>void mutate(()=>api(`/schedules/${task.id}/${action}`,{missedSlot:task.missedSlot}))}>{action==="run"?t("补跑一次"):t("忽略")}</Button>)}</div></>}
+      <div className={css["settings-actions"]}><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>edit(task)}>{t("编辑")}</Button><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>void mutate(()=>api(`/schedules/${task.id}`,{enabled:!task.enabled},"PATCH"))}>{task.enabled?t("暂停"):t("启用")}</Button><Button size="sm" variant="outline" disabled={pending||task.lastStatus==="running"} onClick={()=>void mutate(()=>api(`/schedules/${task.id}/run`,{}))}>{t("立即运行")}</Button>{task.lastStatus==="running"&&<Button size="sm" variant="outline" onClick={()=>void mutate(()=>api(`/schedules/${task.id}/stop`,{}))}>{t("停止")}</Button>}{task.lastSessionId&&app.state?.sessions.some(s=>s.id===task.lastSessionId)&&<Button size="sm" variant="ghost" onClick={()=>{onOpenChange(false);void app.select(task.lastSessionId!);}}>{t("查看会话")}</Button>}<Button size="sm" variant="ghost" disabled={pending||task.lastStatus==="running"} onClick={()=>setRemoving(task)}>{t("删除")}</Button></div></section>)}</div><DialogFooter><Button onClick={()=>edit()}>{t("新建定时任务")}</Button></DialogFooter></>}
     </DialogContent></Dialog><Dialog open={Boolean(removing)} onOpenChange={value=>{if(!value&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除定时任务？")}</DialogTitle><DialogDescription>{t("删除“")}{removing?.name}{t("”的计划，已生成的会话会保留。")}</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={pending} onClick={()=>void mutate(async()=>{await api(`/schedules/${removing!.id}`,undefined,"DELETE");setRemoving(undefined);})}>{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog></>;
 }
 function openWorkspace(workspaceId:string) {
