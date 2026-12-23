@@ -10,7 +10,7 @@ import css from "./App.module.css";
 
 GlobalWorkerOptions.workerSrc=workerUrl;
 
-export default function PdfPreview({url,size,name,children,onViewer}:{url:string;size:number;name:string;children:ReactNode;onViewer:(viewer?:PDFViewer)=>void}) {
+export default function PdfPreview({url,size,name,pageRef,children,onViewer}:{url:string;size:number;name:string;pageRef:{current:number};children:ReactNode;onViewer:(viewer?:PDFViewer)=>void}) {
   const container=useRef<HTMLDivElement>(null);
   const [viewer,setViewer]=useState<PDFViewer>(),[page,setPage]=useState(1),[zoom,setZoom]=useState(100);
   const [failed,setFailed]=useState(false);
@@ -26,10 +26,12 @@ export default function PdfPreview({url,size,name,children,onViewer}:{url:string
     const resize=new ResizeObserver(()=>{if(pdf.currentScaleValue==="page-width")pdf.currentScaleValue="page-width";});
     eventBus.on("pagesinit",()=>{
       pdf.currentScaleValue="page-width";
+      pageRef.current=Math.min(pageRef.current,pdf.pagesCount);
+      pdf.currentPageNumber=pageRef.current;
       resize.observe(options.container);
       setViewer(pdf);
     });
-    eventBus.on("pagechanging",()=>setPage(pdf.currentPageNumber));
+    eventBus.on("pagechanging",()=>{pageRef.current=pdf.currentPageNumber;setPage(pageRef.current);});
     eventBus.on("scalechanging",()=>setZoom(Math.round(pdf.currentScale*100)));
     // The preview already knows the length. Skip PDF.js's initial full GET, including over SSH.
     const range=new PDFDataRangeTransport(size,null);
@@ -58,7 +60,7 @@ export default function PdfPreview({url,size,name,children,onViewer}:{url:string
       pdf.setDocument(null);
       void task.destroy();
     };
-  },[url,size,failed,onViewer]);
+  },[url,size,failed,onViewer,pageRef]);
   useEffect(()=>{
     const current=viewer?.getPageView(page-1)?.div;
     current?.setAttribute("aria-current","page");

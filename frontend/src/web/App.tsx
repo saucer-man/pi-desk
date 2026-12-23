@@ -1749,7 +1749,7 @@ function BrowserPanel({tab,onTabs,onCapture}:{tab:BrowserTab;onTabs:(tabs:Browse
 function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onBrowserCapture}:{workspace?:Workspace;onBrowserCapture:(capture:ComposerCapture)=>void;onClose?:()=>void;onExpand?:()=>void;full?:boolean;request?:FileRequest;onRequestHandled?:()=>void}) {
   const app=useApp(),browserEnabled=app.state?.preferences.pluginOverrides?.["builtin:browser"]!==false;
   const [selectedPanel,setPanel]=useState("start"),[filesOpen,setFilesOpen]=useState(false),[browsers,setBrowsers]=useState<BrowserTab[]>([]);
-  const [files,setFiles]=useState<(FileData&{id:string;version:number;diff?:string;showDiff?:boolean})[]>([]),[active,setActive]=useState(""),[directories,setDirectories]=useState<Record<string,FileData>>({}),[expanded,setExpanded]=useState<string[]>([]),[fileView,setFileView]=useState("preview"),[error,setError]=useState(""),[pending,setPending]=useState(false),[loadingDirs,setLoadingDirs]=useState<string[]>([]),[ready,setReady]=useState("");
+  const [files,setFiles]=useState<(FileData&{id:string;version:number;pageRef:{current:number};diff?:string;showDiff?:boolean})[]>([]),[active,setActive]=useState(""),[directories,setDirectories]=useState<Record<string,FileData>>({}),[expanded,setExpanded]=useState<string[]>([]),[fileView,setFileView]=useState("preview"),[error,setError]=useState(""),[pending,setPending]=useState(false),[loadingDirs,setLoadingDirs]=useState<string[]>([]),[ready,setReady]=useState("");
   const connected=!workspace?.remote||workspace.remote.connected;
   const openingFile=request?.path&&workspace?.id===request.workspaceId;
   const lastBrowser=browserEnabled?browsers.at(-1):undefined;
@@ -1799,7 +1799,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
         setExpanded(value=>[...new Set([...value,...data.path.split("/").map((_,i)=>data.path.split("/").slice(0,i+1).join("/"))])]);
       }else{
         const existing=current||files.find(f=>f.path===data.path);
-        const item={...data,id:existing?.id||localId(),version:Date.now(),diff,showDiff};
+        const item={...data,id:existing?.id||localId(),pageRef:existing?.pageRef??{current:1},version:Date.now(),diff,showDiff};
         setFiles(value=>existing?value.map(f=>f.id===existing.id?item:f):[...value,item]);setActive(item.id);
         if(!existing&&/\.html?$/i.test(data.path))setFileView("preview");
       }
@@ -1808,7 +1808,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
       const message=(e as Error).message;
       if(!target)setError(message);
       else{
-        const item={path:target,id:current?.id||localId(),version:-1,error:message,diff,showDiff};
+        const item={path:target,id:current?.id||localId(),pageRef:current?.pageRef??{current:1},version:-1,error:message,diff,showDiff};
         setFiles(value=>current?value.map(f=>f.id===current.id?item:f):[...value,item]);setActive(item.id);
       }
     }finally{if(generation===epoch.current&&token===selection.current)setPending(false);}
@@ -1817,7 +1817,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     ++epoch.current;setReady("");setFiles([]);setActive("");setFilesOpen(false);setShowTree(false);setPanel(current=>current==="file"||current==="files"?"start":current);setDirectories({});setError("");setLoadingDirs([]);setPending(false);
     if(!workspace)return;
     const saved=inspectorLayout(workspace.id),interrupted=sessionStorage.getItem("pi-desk.preview."+workspace.id);
-    const tabs=saved.paths.map(p=>({path:p.replace(/\\/g,"/"),id:localId(),version:p===interrupted?-1:0,error:p===interrupted?t("上次预览意外中断，已暂停自动加载。"):undefined}));
+    const tabs=saved.paths.map(p=>({path:p.replace(/\\/g,"/"),id:localId(),pageRef:{current:1},version:p===interrupted?-1:0,error:p===interrupted?t("上次预览意外中断，已暂停自动加载。"):undefined}));
     setFiles(tabs);setActive((tabs.find(f=>f.path===saved.active.replace(/\\/g,"/"))||tabs.at(-1))?.id||"");
     setFileView(saved.view);setExpanded(saved.expanded);setReady(workspace.id);
     return()=>{epoch.current++;};
@@ -1873,8 +1873,8 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
       <MenuItem selected={nativePdf} onClick={()=>setNativePdf(true)}>{t("浏览器原生预览")}</MenuItem>
     </Menu>:<small>{file?.image?t("图片"):isMarkdown?"Markdown":path.split(".").at(-1)?.toUpperCase()||t("文本")}</small>)}<IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path,file);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&!activeDiff&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<OpenWith workspace={workspace} filePath={path}/>}</div>
     {panel==="file"&&file&&!pending&&!previewError&&<FindBar key={active+fileView+Boolean(activeDiff)+nativePdf} inspector={inspectorRef} viewer={pdfViewer}/>}
-    <div className={css["file-preview-body"]}>{activeDiff?<section className={css["file-content"]} role="tabpanel" aria-label={t("本轮修改")}><Code text={activeDiff} diff/></section>:previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current,file)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.officeUrl?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} url={file.officeUrl}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdfUrl?nativePdf?pdfFrame:<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}>
-      <PdfPreview key={file.id+file.version} url={file.pdfUrl} size={file.size!} name={file.name||file.path} onViewer={setPdfViewer}>{pdfFrame}</PdfPreview>
+    <div className={css["file-preview-body"]}>{activeDiff?<section className={css["file-content"]} role="tabpanel" aria-label={t("本轮修改")}><Code text={activeDiff} diff/></section>:previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current,file)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.officeUrl?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} url={file.officeUrl} pageRef={file.pageRef}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdfUrl?nativePdf?pdfFrame:<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}>
+      <PdfPreview key={file.id+file.version} url={file.pdfUrl} pageRef={file.pageRef} size={file.size!} name={file.name||file.path} onViewer={setPdfViewer}>{pdfFrame}</PdfPreview>
     </Suspense>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
     {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label={t("目录树")}>{tree("")}</aside>}</div>
     </>}<ResourceMenu host={inspectorRef} workspace={workspace} resolve={event=>{const row=(event.target as Element).closest<HTMLElement>("[data-resource-path]");return row&&workspace?resolveLink(row.dataset.resourcePath!,workspace.path):undefined;}}/></aside>;

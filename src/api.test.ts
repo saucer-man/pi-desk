@@ -912,7 +912,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       const [download]=await Promise.all([page.waitForEvent("download"),pane.getByRole("link",{name:"下载文件"}).click()]);
       assert.equal(download.suggestedFilename(),"sample.pdf");
       assert.deepEqual(await readFile(await download.path()),await readFile(join(cwd,"sample.pdf")));
-      await pane.getByRole("button",{name:"关闭 sample.pdf",exact:true}).click();
+      await pane.getByRole("tab",{name:"工作区文件",exact:true}).click();
       await findFile.waitFor({state:"detached"});
       const ranges:number[]=[];
       page.on("response",r=>{if(r.url().includes("/api/office/"))ranges.push(Number(r.headers()["content-length"]));});
@@ -924,7 +924,17 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       assert.ok(await next.isDisabled());
       await prev.click();assert.equal(await number.inputValue(),"4");
       assert.ok(ranges.length>0&&ranges.reduce((sum,n)=>sum+n,0)<2*1024*1024);
+      await pane.getByRole("tab",{name:"sample.pdf",exact:true}).click();
+      await pane.locator('[data-page-number="2"][aria-current="page"] canvas').first().waitFor();
+      assert.equal(await number.inputValue(),"2");
+      await pane.getByRole("tab",{name:"slides.pptx",exact:true}).click();
+      await page.waitForFunction(()=>{
+        const slide=document.querySelector('.de-scroll [data-slide="4"]');
+        return slide&&Math.abs(slide.getBoundingClientRect().top-slide.closest(".de-scroll")!.getBoundingClientRect().top)<10;
+      });
+      assert.equal(await number.inputValue(),"4");
       await pane.getByRole("button",{name:"关闭 slides.pptx",exact:true}).click();
+      await pane.getByRole("button",{name:"关闭 sample.pdf",exact:true}).click();
       await fileLink.click();await pane.getByRole("tab",{name:"hello.txt",selected:true}).waitFor();
       const launches:any[]=[];await page.route(`**/api/workspaces/${w.id}/open`,async route=>{
         const data=route.request().postDataJSON();

@@ -8,9 +8,9 @@ import css from "./App.module.css";
 
 const worker = () => new Worker(workerUrl, {type:"module"});
 
-export default function OfficePreview({name,url}:{name:string;url:string}) {
+export default function OfficePreview({name,url,pageRef}:{name:string;url:string;pageRef:{current:number}}) {
   const [failed,setFailed]=useState(false);
-  const [deck,setDeck]=useState<{count:number;w:number;h:number}>(),[page,setPage]=useState(1);
+  const [deck,setDeck]=useState<{count:number;w:number;h:number}>(),[page,setPage]=useState(pageRef.current);
   const root=useRef<HTMLDivElement>(null),go=useRef<(n:number)=>void>(()=>{});
   useLayoutEffect(()=>{
     const scroll=root.current?.querySelector<HTMLElement>(".de-scroll"),slides=scroll?.firstElementChild as HTMLElement|null;
@@ -18,14 +18,14 @@ export default function OfficePreview({name,url}:{name:string;url:string}) {
     // Align to the top even when several slides fit. Subscribing to the engine's outline scans every slide.
     const {count,w,h}=deck;
     scroll.style.setProperty("--inset",18-9*w/h+"px");
-    let pitch=0,current=1,layoutHeight="";
+    let pitch=0,layoutHeight="";
     const update=()=>{
       // Zoom can clamp scrollTop before the new slide positions are measured.
       if(!pitch||slides.style.height!==layoutHeight)return;
-      current=Math.min(count,Math.max(1,1+Math.round(scroll.scrollTop/pitch)));
-      setPage(current);
+      pageRef.current=Math.min(count,Math.max(1,1+Math.round(scroll.scrollTop/pitch)));
+      setPage(pageRef.current);
     };
-    go.current=n=>{current=n;scroll.scrollTop=(n-1)*pitch;setPage(n);};
+    go.current=n=>{pageRef.current=n;scroll.scrollTop=(n-1)*pitch;setPage(n);};
     const resize=new ResizeObserver(()=>{
       // The engine uses a 24px inset and gap. Expand each fitted slide by 9px above and below
       // without changing its centre or the positions used by the virtual scroller.
@@ -36,13 +36,13 @@ export default function OfficePreview({name,url}:{name:string;url:string}) {
       slides.style.setProperty("--slide-scale",String(fit?1+18/height:1));
       slides.style.marginTop=-inset+"px";
       slides.style.marginBottom=Math.max(-inset,scroll.clientHeight-pitch-24+inset)+"px";
-      go.current(current);
+      go.current(Math.min(pageRef.current,count));
     });
     resize.observe(scroll);
     resize.observe(slides);
     scroll.addEventListener("scroll",update);
     return ()=>{resize.disconnect();scroll.removeEventListener("scroll",update);};
-  },[deck,failed]);
+  },[deck,failed,pageRef]);
   if(failed)return <p className={css["file-error"]} role="alert">{t("无法读取此 Office 文件，请检查文件是否损坏或已加密。")}</p>;
   return <div ref={root} className={deck?css["ppt-reader"]:undefined} style={{height:"100%"}}>
     {deck&&<div className={css["pdf-toolbar"]} role="toolbar" aria-label={name}><PageControls page={page} count={deck.count} go={n=>go.current(n)}/></div>}
