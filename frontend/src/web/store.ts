@@ -123,13 +123,13 @@ let state: AppState = ({
   code: readCodePreferences(),
   modelsLoading:true,modelsError:"",
   setCode: update => { const code = { ...get().code, ...update }; localStorage.setItem("pi-desk.code", JSON.stringify(code)); set({ code }); },
-  activeId: localStorage.getItem("pi-desk.active") || "", subagentId:"", workspaceId: "", page: localStorage.getItem("pi-desk.page")==="trajectory"?"trajectory":"workbench", connected: false, loading: false, history:undefined, error: "", traces: {}, requests: [], subagentProgress: {},
+  activeId: "", subagentId:"", workspaceId: "", page: localStorage.getItem("pi-desk.page")==="trajectory"?"trajectory":"workbench", connected: false, loading: false, history:undefined, error: "", traces: {}, requests: [], subagentProgress: {},
   fail: error => set({ error: error instanceof Error ? error.message : String(error) }),
   setPage: page => { localStorage.setItem("pi-desk.page",page);set({ page }); },
   select: async (id, mode) => {
     let record = get().state?.sessions.find(r => r.id === id);const subagentId=record?.parentId?id:"";
     while(record?.parentId){const parent=get().state?.sessions.find(r=>r.id===record!.parentId);if(!parent)break;record=parent;}
-    id=record?.id||id;localStorage.setItem("pi-desk.active", id);
+    id=record?.id||id;
     if (mode === "replace" && id === get().activeId && get().snapshot) {
       set({ subagentId, subagentSnapshot: undefined, error: "" }, false, mode);
       return;
@@ -176,7 +176,7 @@ let state: AppState = ({
     const state=await api<State>("/state",undefined,"GET",signal).catch(error=>{throw loadError(error,t("会话列表刷新超时，请重试。"));});
     set({state});
     if(!id||get().activeId!==id)return;
-    if(!state.sessions.some(r=>r.id===id)){localStorage.removeItem("pi-desk.active");set({activeId:"",snapshot:undefined,history:undefined,loading:false},false,"replace");return;}
+    if(!state.sessions.some(r=>r.id===id)){set({activeId:"",snapshot:undefined,history:undefined,loading:false},false,"replace");return;}
     if(get().subagentId&&!state.sessions.some(r=>r.id===get().subagentId))set({subagentId:"",subagentSnapshot:undefined},false,"replace");
     if(get().loading)return;
     const revision=++snapshotRevision;
@@ -196,8 +196,9 @@ let state: AppState = ({
       const state = event.data as State; const current = get();
       const submissions=current.submissions.filter(s=>!state.sessions.find(r=>r.id===s.sessionId)?.pending?.some(item=>item.id===s.id));
       const linkedId = current.state ? "" : sessionIdFromUrl();
-      const record = state.sessions.find(r => r.id === (linkedId || current.activeId))
-        ?? (!current.state && !linkedId ? state.sessions.find(r => !r.parentId && !r.archived) : undefined);
+      const record = !current.state && !linkedId
+        ? state.sessions.filter(r => !r.parentId && !r.archived).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+        : state.sessions.find(r => r.id === (linkedId || current.activeId));
       const workspaceId = record?.workspaceId || state.workspaces.find(w=>w.id===current.workspaceId&&!w.hidden)?.id || state.workspaces.find(w=>!w.hidden)?.id || "";
       if (!current.state && record) {
         set({ state, workspaceId, ...(linkedId ? { page: "workbench" } : {}) });
@@ -310,7 +311,6 @@ export function connect() {
       get().setPage("workbench");
       void get().select(id, "replace");
     } else {
-      localStorage.removeItem("pi-desk.active");
       set({ activeId: "", snapshot: undefined, configuration: undefined, history: undefined, loading: false, error: id ? missingSession : "" }, false, "replace");
     }
   };

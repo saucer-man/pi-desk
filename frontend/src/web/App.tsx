@@ -1925,7 +1925,6 @@ function SchedulesDialog({open,onOpenChange}:{open:boolean;onOpenChange:(open:bo
     </DialogContent></Dialog><Dialog open={Boolean(removing)} onOpenChange={value=>{if(!value&&!pending)setRemoving(undefined);}}><DialogContent><DialogHeader><DialogTitle>{t("删除定时任务？")}</DialogTitle><DialogDescription>{t("删除“")}{removing?.name}{t("”的计划，已生成的会话会保留。")}</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" disabled={pending} onClick={()=>setRemoving(undefined)}>{t("取消")}</Button><Button variant="destructive" disabled={pending} onClick={()=>void mutate(async()=>{await api(`/schedules/${removing!.id}`,undefined,"DELETE");setRemoving(undefined);})}>{t("确认删除")}</Button></DialogFooter></DialogContent></Dialog></>;
 }
 function openWorkspace(workspaceId:string) {
-  localStorage.removeItem("pi-desk.active");
   useApp.getState().setPage("workbench");
   useApp.setState({workspaceId,activeId:"",snapshot:undefined,configuration:undefined,history:undefined,loading:false,error:""});
 }

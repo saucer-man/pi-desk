@@ -528,7 +528,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
     assert.equal(await toolbar.getByRole("button",{name:"fork",exact:true}).isEnabled(),true);
     const forkResponse=page.waitForResponse(r=>r.url().endsWith(`/sessions/${session.id}/fork`)&&r.request().method()==="POST");
     await toolbar.getByRole("button",{name:"fork",exact:true}).click();const response=await forkResponse;assert.equal(response.status(),200);const branch=await response.json();branchIds.push(branch.id);
-    await page.waitForFunction(id=>localStorage.getItem("pi-desk.active")===id,branch.id);
+    await page.waitForURL(url=>url.searchParams.get("sessionId")===branch.id);
     assert.equal((await request(`/sessions/${branch.id}`)).messages.at(-1).entryId,entry.entryId,"fork ends at the selected historical message");
     assert.equal((await request(`/sessions/${session.id}`)).record.status,"running");assert.equal(await readFile(parent.record.sessionPath,"utf8"),source,"fork never rewrites the live parent");
     await page.getByTitle(parent.record.title,{exact:true}).click();await streamingReply.waitFor();
@@ -537,14 +537,17 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.getByRole("button",{name:`更多操作：${parent.record.title}`,exact:true}).focus();await page.keyboard.press("Enter");
   assert.equal(await page.getByRole("menuitem",{name:"分叉会话",exact:true}).isEnabled(),true);
   const latestFork=page.waitForResponse(r=>r.url().endsWith(`/sessions/${session.id}/fork`)&&r.request().method()==="POST");await page.getByRole("menuitem",{name:"分叉会话",exact:true}).click();const latestResponse=await latestFork;assert.equal(latestResponse.status(),200);const latestBranch=await latestResponse.json();branchIds.push(latestBranch.id);
-  await page.waitForFunction(id=>localStorage.getItem("pi-desk.active")===id,latestBranch.id);
+  await page.waitForURL(url=>url.searchParams.get("sessionId")===latestBranch.id);
   assert.ok(!(await request(`/sessions/${latestBranch.id}`)).messages.some((m:any)=>JSON.stringify(m.content).includes("fork-streaming-fixture")));
   const branchFiles=await Promise.all(branchIds.map(async id=>{const snapshot=await request(`/sessions/${id}`);return {path:snapshot.record.sessionPath,text:await readFile(snapshot.record.sessionPath,"utf8")};}));
   assert.equal((await request(`/sessions/${session.id}`)).record.status,"running");releaseFork();
   const forkDeadline=Date.now()+8000;let completed;do{completed=await request(`/sessions/${session.id}`);if(completed.record.status!=="running")break;await new Promise(resolve=>setTimeout(resolve,25));}while(Date.now()<forkDeadline);
   assert.equal(completed.record.status,"idle");assert.ok(JSON.stringify(completed.messages.at(-1).content).includes("fork-streaming-fixture回答已收到"),"the parent completes after switching to a fork");
   for(const branch of branchFiles)assert.equal(await readFile(branch.path,"utf8"),branch.text,"later parent output never enters existing forks");
-  await page.getByTitle(parent.record.title,{exact:true}).click();await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("sessionId"),latestBranch.id,"background completion keeps the selected fork");
+  await page.goto(url);
+  await page.waitForURL(url=>url.searchParams.get("sessionId")===session.id);
+  await page.getByRole("button",{name:"发送任务",exact:true}).waitFor();
   await manageRoles();await roleDetails.hover();await deleteRole.click();
   await page.getByRole("dialog",{name:"删除角色",exact:true}).getByRole("button",{name:"确认删除",exact:true}).click();
   await roleDetails.waitFor({state:"detached"});
