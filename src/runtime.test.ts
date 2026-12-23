@@ -27,6 +27,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
       res.end(`event: response.failed\ndata: ${JSON.stringify({type:"response.failed",response:{status:"failed",error:{code:"rate_limit_exceeded",message:quotaMessage}}})}\n\n`);return;
     }
     const request = JSON.parse(Buffer.concat(chunks).toString());
+    if (request.messages[0]?.content?.includes("为侧栏生成会话标题")) { res.writeHead(400).end(); return; }
     seenTools.push((request.tools || []).map((tool: any) => tool.function.name));
     const last = request.messages.at(-1); const content = [...request.messages].reverse().find((m: any) => m.role === "user")?.content; const user = Array.isArray(content) ? content.map((p: any) => p.text || "").join("") : String(content || "");
     seenUsers.push(user); seenContexts.push(JSON.stringify(request.messages));
@@ -226,6 +227,24 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     runtime.store.state.preferences.proxy={providers:{openai:null}};
     catalogVersion=2;assert.ok((await runtime.models(undefined,true)).allModels.some(m=>m.id==="oauth-refresh-fixture-2"));assert.equal(catalogHits,2,"manual refresh bypasses catalog freshness for OAuth providers");
   } finally { runtime.store.state.preferences.proxy=undefined;modelRuntimeMock.mock.restore();catalogServer.close();catalogServer.closeAllConnections(); }
+  await t.test("manual rename wins over a late title and later turns do not request another", async t => {
+    const record = runtime.create("project", "minimal"), live = await runtime.get(record.id);
+    const pending = Promise.withResolvers<void>();
+    const generate = t.mock.method(live.session.modelRuntime, "completeSimple", async () => {
+      await pending.promise;
+      return {stopReason:"stop",content:[{type:"text",text:"迟到的标题"}]};
+    });
+    await runtime.prompt(record.id, "请帮我\n检查项目");
+    assert.equal(generate.mock.callCount(), 1);
+    live.session.setSessionName("手动命名");
+    record.title = "手动命名";
+    pending.resolve();
+    await runtime.prompt(record.id, "继续检查");
+    assert.equal(generate.mock.callCount(), 1);
+    assert.equal(record.title, "手动命名");
+    assert.equal(live.session.sessionName, record.title);
+    await runtime.remove(record.id, false);
+  });
   const minimal = runtime.create("project", "minimal");
   const executionSnapshots: { id: string; type: string; snapshot: any }[] = []; const executionChecks: Promise<void>[] = [];
   runtime.listeners.add(event => { const data=event.data as any; if(event.type === "event" && ["tool_execution_start","tool_execution_end"].includes(data.type)) executionChecks.push(runtime.snapshot(event.sessionId!).then(snapshot=>{executionSnapshots.push({id:event.sessionId!,type:data.type,snapshot});})); });

@@ -420,7 +420,17 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   let requests=0;
   const blocked=Promise.withResolvers<void>();
   let hold=false;
-  const model=createServer(async(req,res)=>{for await(const _ of req){}requests++;
+  const titleRequests:any[]=[],releaseTitle=Promise.withResolvers<void>();
+  const model=createServer(async(req,res)=>{
+    let body="";for await(const chunk of req)body+=chunk;
+    if(body.includes("为侧栏生成会话标题")){
+      titleRequests.push(JSON.parse(body));
+      await releaseTitle.promise;
+      res.writeHead(200,{"Content-Type":"text/event-stream"});
+      res.end('data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"标题： “验证会话持久化”"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      return;
+    }
+    requests++;
     if(hold){blocked.resolve();return;}
     res.writeHead(200,{"Content-Type":"text/event-stream"});
     for(const chunk of [{choices:[{index:0,delta:{role:"assistant",content:"persisted reply"},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:"stop"}]},{choices:[],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13}}])res.write(`data: ${JSON.stringify({id:"durable",object:"chat.completion.chunk",created:1,model:"mock",...chunk})}\n\n`);
@@ -446,7 +456,19 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   const prompt=`/sessions/${session.id}/prompt`, original={text:"original durable prompt",clientId:"original"};
   await request(prompt+"?wait=1",original);
   assert.equal((await request(prompt,original)).duplicate,true);
-  const reply=(await request(`/sessions/${session.id}`)).messages.find((message:any)=>message.role==="assistant");
+  const provisional=(await request(`/sessions/${session.id}`)).record;
+  assert.equal(provisional.status,"idle");
+  assert.equal(provisional.title,original.text);
+  releaseTitle.resolve();
+  for(let i=0;i<100&&(await request(`/sessions/${session.id}`)).record.title===original.text;i++)await new Promise(resolve=>setTimeout(resolve,20));
+  const titled=await request(`/sessions/${session.id}`);
+  assert.equal(titled.record.title,"验证会话持久化");
+  assert.equal(titleRequests.length,1);
+  assert.equal(titleRequests[0].tools,undefined);
+  assert.deepEqual(JSON.parse(titleRequests[0].messages.at(-1).content),{request:original.text,reply:"persisted reply"});
+  assert.equal(titled.messages.filter((message:any)=>message.role==="assistant").length,1);
+  assert.match(await readFile(titled.record.sessionPath,"utf8"),/验证会话持久化/);
+  const reply=titled.messages.find((message:any)=>message.role==="assistant");
   await request(`/sessions/${session.id}/message`,{operation:"edit",entryId:reply.entryId,text:"edited durable reply"});
   const image=Buffer.from("durable attachment fixture").toString("base64");
   await request(`/sessions/${session.id}`,{title:"Durable title",pinned:true,draft:"durable unsent draft",draftImages:[{id:"image",name:"draft.png",type:"image",mimeType:"image/png",data:image}]},"PATCH");
@@ -533,6 +555,7 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
   const fableRequests:any[]=[];
   const proxyHits:string[][]=[[],[]],proxyAuth:string[]=[],proxyPorts=new Map<number,number>();
   const mock = createServer(async (req, res) => { if(req.method==="GET"&&req.url==="/redirect"){res.writeHead(302,{Location:"/sidebar"}).end();return;}if(req.method==="GET"&&req.url==="/sidebar"){res.writeHead(200,{"Content-Type":"text/html"});res.end("<title>Sidebar fixture</title><h1>Embedded link fixture</h1><button id='pick-target' style='position:fixed;left:50%;top:50%;transform:translate(-50%,-50%)' onclick=\"document.title='Unexpected click'\">Pick me</button>");return;}if(req.method==="GET"&&req.url==="/fable/v1/models"){res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({data:[{id:"claude-fable-5-2"}]}));return;}if(req.method==="GET"&&req.url==="/v1/models"){const route=proxyPorts.get(req.socket.remotePort!);if(route!==undefined)proxyHits[route].push(req.url);res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({data:[{id:"discovered-one"},{id:"discovered-two",contextWindow:64000,maxTokens:1000}]}));return;} let body="";for await (const chunk of req)body+=chunk;
+    if(body.includes("为侧栏生成会话标题")) {res.writeHead(400).end();return;}
     if(req.url==="/astra/responses") {
       const effort=JSON.parse(body).reasoning?.effort;
       if(effort!=="low"){res.writeHead(400).end("Expected low effort, got "+effort);return;}

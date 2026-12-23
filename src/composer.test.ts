@@ -59,6 +59,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
         :request.method==="tools/call"?{content:[{type:"text",text:"echo-mcp-ok"}]}:{tools:req.headers["x-delay-tools"]?[{name:"echo",inputSchema:{type:"object",properties:{}}}]:[]};
       res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));return;
     }
+    if(body.includes("为侧栏生成会话标题")) {res.writeHead(400).end();return;}
     const last=request.messages.at(-1);requests.push(request);
     if(request.model==="deepseek-flash")deepseekAuth.push(req.headers.authorization);
     if(last.role==="user" && JSON.stringify(last).includes("hold first writer")){writerStarted.resolve();await writerRelease.promise;}
