@@ -34,7 +34,7 @@ export interface McpCatalog { paths:{global:string;project:string};servers:McpSu
 export interface McpDefinition { name:string;scope:"global"|"project";source:string;definition:Record<string,unknown>;revision:string }
 export interface McpDebugResult { state:string;error?:string;durationMs:number;serverInfo?:{name:string;version:string};instructions?:string;tools:{name:string;description?:string;inputSchema:unknown}[] }
 export type Status = "idle" | "running" | "paused" | "error";
-export interface Workspace { id: string; name: string; path: string; trusted: boolean; hidden?:boolean; pinned?:boolean; archived?:boolean; remote?: {target:string;port?:number;identity?:string;configFingerprint?:string;hostFingerprint?:string;workspaceId?:string;connected?:boolean;error?:string;execution?:"local-sdk";historyImported?:boolean} }
+export interface Workspace { id: string; name: string; path: string; trusted: boolean; hidden?:boolean; pinned?:boolean; archived?:boolean; remote?: {target:string;port?:number;identity?:string;configFingerprint?:string;hostFingerprint?:string;hostFingerprints?:string[];workspaceId?:string;connected?:boolean;error?:string;execution?:"local-sdk";historyImported?:boolean} }
 export const maxRequestBytes = 32 * 1024 * 1024;
 export interface DraftFile { offset: number; path: string }
 export interface DraftImage { type: "image"; id: string; name: string; mimeType: string; cacheKey?: string; data?: string; missing?: boolean }
@@ -56,6 +56,7 @@ export interface SessionRecord {
   longGoal?: { id: string; deadline: number; maxTurns: number; retryAt?: number };
   approvals?: UiRequest[];
   retryId?: string;
+  provisionalTitleId?: string;
   delegation?: { mode: "single" | "parallel" | "chain"; index: number; total: number };
   userTurns?: number; lastStats?: Stats; lastRun?: RunMetrics;
   parentToolCallId?: string;

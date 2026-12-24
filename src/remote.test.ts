@@ -141,7 +141,8 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
   await t.test("change the SSH root on the same host without replacing history or isolated worktrees",async t=>{
     const originalSpawn=spawn,identity=await sshIdentity(w.remote!.target);
     const key=JSON.stringify([w.remote!.target,w.remote!.port,identity.fingerprint]);
-    (runtime.remote as any).prepared.set(key,Promise.resolve({path:artifact,home:remoteHome,artifact:hello.value}));
+    const prepareFixture=()=>(runtime.remote as any).prepared.set(key,Promise.resolve({path:artifact,home:remoteHome,artifact:hello.value}));
+    prepareFixture();
     const transport=t.mock.method(childProcess,"spawn",(cmd:string,...args:any[])=>cmd==="ssh"?launch():originalSpawn(cmd,...args));
     syncBuiltinESMExports();t.after(()=>{transport.mock.restore();syncBuiltinESMExports();});
     await assert.rejects(runtime.remote.changeDirectory(w,"../bad"),/绝对路径/);
@@ -161,6 +162,30 @@ test("Go helper with local Pi SDK: history, remote tools, parallel subagents, wo
     assert.equal(w.remote!.connected,false);await runtime.remote.connect(w);
     await assert.rejects(runtime.remote.changeDirectory(w,posix.join(remoteRoot,"missing")),/无法打开远端目录/);
     assert.equal(w.path,remoteRoot);assert.ok(w.remote!.connected);
+    await t.test("review a changed SSH configuration without replacing the workspace or its sessions",async t=>{
+      await runtime.remote.disconnect(w.id);
+      const config=w.remote!,binding=config.identity,sessions=runtime.store.state.sessions.map(r=>r.id);
+      config.configFingerprint="before-proxy-change";
+      await assert.rejects(runtime.remote.connect(w),/请核对配置/);
+      config.hostFingerprint="SHA256:other-host";
+      await assert.rejects(runtime.remote.connect(w,false,identity.fingerprint),/主机指纹与原记录不符/);
+      delete config.hostFingerprint;
+      const info={...identity,hostChanged:false,hostFingerprints:["SHA256:fixture"]};
+      t.mock.method(runtime.remote,"sshInfo",async()=>info);
+      await assert.rejects(runtime.remote.connect(w,false,"stale"),/再次变化/);
+      config.identity="different-directory";
+      prepareFixture();
+      await assert.rejects(runtime.remote.connect(w,false,info.fingerprint),/根目录身份已改变/);
+      assert.equal(config.configFingerprint,"before-proxy-change");
+      config.identity=binding;
+      prepareFixture();
+      await runtime.remote.connect(w,false,info.fingerprint);
+      assert.equal(config.configFingerprint,info.fingerprint);
+      assert.deepEqual(config.hostFingerprints,info.hostFingerprints);
+      assert.equal(config.identity,binding);assert.ok(config.connected);assert.equal(config.error,undefined);
+      assert.deepEqual(runtime.store.state.sessions.map(r=>r.id),sessions);
+      assert.ok(JSON.stringify((await runtime.snapshot(id)).messages).includes("preserved answer"));
+    });
   });
   const active=await runtime.remote.connect(w);
   const {api}=await import("./api.ts");let response:any;

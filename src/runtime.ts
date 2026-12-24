@@ -1318,17 +1318,27 @@ export class Runtime {
     const { session } = live, reply = session.getLastAssistantText()?.trim();
     if (!reply || !session.model || this.closing || record.title !== fallback || session.sessionName !== fallback) return;
     live.titleRequest = new AbortController();
-    const signal = AbortSignal.any([live.titleRequest.signal, AbortSignal.timeout(20_000)]);
+    const signal = AbortSignal.any([live.titleRequest.signal, AbortSignal.timeout(45_000)]);
     try {
+      // Reasoning shares the output budget and can exhaust it before the title.
+      const level = clampThinkingLevel(session.model, "off");
       const content = JSON.stringify({ request: request.slice(0, 1200), reply: reply.slice(0, 600) });
       const result = await session.modelRuntime.completeSimple(session.model, {
         systemPrompt: titlePrompt, messages: [{ role: "user", content, timestamp: Date.now() }],
-      }, { signal, maxRetries: 0, maxTokens: 256, reasoning: "minimal" });
-      if (signal.aborted || result.stopReason !== "stop" || this.closing || this.live.get(record.id) !== live ||
+      }, { signal, maxRetries: 0, maxTokens: Math.min(session.model.maxTokens, 2048), reasoning: level === "off" ? undefined : level });
+      if (live.titleRequest.signal.aborted || this.closing || this.live.get(record.id) !== live ||
           record.title !== fallback || live.fileVersion !== sessionVersion(record.sessionPath)) return;
+      if (signal.aborted || result.stopReason !== "stop") {
+        console.warn("会话标题生成失败", record.id, signal.aborted ? "timeout" : result.stopReason);
+        return;
+      }
       const title = result.content.filter(p => p.type === "text").map(p => p.text).join("").trim()
         .replace(/^(?:标题|title)\s*[:：]\s*/i, "").replace(/^["“「`*#\s]+|["”」`*。.!！\s]+$/g, "");
-      if (!title || title === fallback || title.length > 64 || /[\r\n]|https?:\/\/|[\\/][^\s/]+[\\/]/i.test(title)) return;
+      if (!title || title.length > 64 || /[\r\n]|https?:\/\/|[\\/][^\s/]+[\\/]/i.test(title)) {
+        console.warn("会话标题格式无效", record.id);
+        return;
+      }
+      if (title === fallback) return;
       session.setSessionName(title);
       record.title = title;
       this.changed(record);
@@ -1367,10 +1377,11 @@ export class Runtime {
     record.status = "running"; record.outcome = undefined; record.error = undefined;
     if (!preserveDraft && (record.draft || record.draftImages?.length)) { record.draft = ""; record.draftFiles = []; record.draftImages = []; record.draftVersion = (record.draftVersion ?? 0) + 1; } record.updatedAt = new Date().toISOString();
     const first = record.title === "新会话" && record.userTurns === 1 && !live.session.sessionName;
-    const request = first ? text.trim().replace(/^\/goal long \d+ \d+ \d+ [01] [01] /,"") : "";
+    const request = first || record.provisionalTitleId ? text.trim().replace(/^\/goal long \d+ \d+ \d+ [01] [01] /,"") : "";
     if (first) {
       record.title = request.slice(0, 64).replace(/[\r\n]+/g, " ").trim() || "图片任务";
       live.session.setSessionName(record.title);
+      if (!record.parentId && !record.scheduledTaskId) record.provisionalTitleId = live.session.sessionManager.getLeafId() ?? undefined;
     }
     const fallback = record.title;
     live.runId = randomUUID(); live.started = performance.now(); live.generationMs = 0; live.output = 0;
@@ -1389,9 +1400,13 @@ export class Runtime {
       if(live.directWait)live.directWait=0;
       if (record.status === "running") record.status = "idle";
       clearTimeout(live.progressTimer); live.progressTimer = undefined;
-      record.updatedAt = new Date().toISOString(); const snapshot = await this.snapshot(id); this.changed(record); this.emit({ type: "snapshot", sessionId: id, data: snapshot });
-      if (first && !record.parentId && !record.scheduledTaskId && snapshot.record.outcome === "completed")
-        void this.generateTitle(record, live, request, fallback).catch(() => {}); // Keep the provisional title on failure.
+      record.updatedAt = new Date().toISOString(); const snapshot = await this.snapshot(id);
+      // A failed attempt consumes a user turn. Keep the provisional name until the first successful reply.
+      const pendingTitle = snapshot.record.outcome === "completed" && record.provisionalTitleId;
+      if (pendingTitle) delete record.provisionalTitleId;
+      this.changed(record); this.emit({ type: "snapshot", sessionId: id, data: snapshot });
+      if (pendingTitle && live.session.sessionManager.getEntries().findLast(e => e.type === "session_info")?.id === pendingTitle)
+        void this.generateTitle(record, live, request, fallback).catch(error => console.warn("会话标题生成失败", id, error?.name));
       if(record.parentId)this.progress(record.parentId);
       const next = record.pending?.find(p => !p.paused && !p.queuedText);
       if (next && snapshot.record.outcome !== "truncated" && record.status === "idle" && !this.closing && !this.stopping.has(id)) void this.sendQueued(id, next.id, false).catch(error => this.emit({ type: "notice", sessionId: id, data: { message: safeError(error) } }));

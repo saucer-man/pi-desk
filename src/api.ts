@@ -17,7 +17,6 @@ import { agentDir, deskDir, directory, inside, safeError } from "./storage.ts";
 import { git, delegate, retrySubagent } from "./subagents.ts";
 import { skillCatalog, pluginCatalog, readPlugin, resources, readResource, mutateResource, modelConfig, modelCapabilities, mutateModelConfig, mcpCatalog, mcpDefinition, mutateMcp, debugMcp } from "./resources.ts";
 import { agentModes, maxRequestBytes, type ChatMessage, type ServerEvent, type SessionSnapshot, type Workspace } from "./types.ts";
-import { sshIdentity } from "./remote.ts";
 import { readStoredCredential, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { measureSessionLoad, traceSessionLoad } from "./session-timing.ts";
 
@@ -498,8 +497,13 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       if (!initialSessionId && !w.remote) runtime.changed();
       json(res, {...w, initialSessionId}); return;
     }
-    if(id&&action==="reconnect"&&method==="POST"){const w=workspace(runtime,id);if(!w.remote)throw new Error("不是 SSH 工作区");await runtime.remote.connect(w);json(res,w);return;}
-    if(id&&action==="ssh-info"&&method==="GET"){const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w?.remote)throw new Error("不是 SSH 工作区");const identity=await sshIdentity(w.remote.target,w.remote.port);json(res,identity);return;}
+    if(id&&action==="reconnect"&&method==="POST"){
+      const w=workspace(runtime,id);if(!w.remote)throw new Error("不是 SSH 工作区");
+      const {reviewedFingerprint}=req.headers["content-type"]?await body(req):{};
+      await runtime.remote.connect(w,false,reviewedFingerprint===undefined?undefined:text(reviewedFingerprint,64));
+      json(res,w);return;
+    }
+    if(id&&action==="ssh-info"&&method==="GET"){const w=workspace(runtime,id);if(!w.remote)throw new Error("不是 SSH 工作区");json(res,await runtime.remote.sshInfo(w));return;}
     if(id&&action==="disconnect"&&method==="POST"){const w=runtime.store.state.workspaces.find(w=>w.id===id);if(!w?.remote)throw new Error("不是 SSH 工作区");if(runtime.store.state.sessions.some(r=>r.workspaceId===id&&(r.status==="running"||runtime.creating.has(r.id)))||runtime.store.state.schedules?.some(task=>task.workspaceId===id&&task.lastStatus==="running"))throw new Error("工作区仍有运行中的任务或正在加载资源");await runtime.remote.disconnect(id);json(res,w);return;}
     if (id && !action && method === "PATCH") {
       const data = await body(req), w = workspace(runtime, id);

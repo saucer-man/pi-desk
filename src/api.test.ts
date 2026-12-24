@@ -436,7 +436,7 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
     for(const chunk of [{choices:[{index:0,delta:{role:"assistant",content:"persisted reply"},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:"stop"}]},{choices:[],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13}}])res.write(`data: ${JSON.stringify({id:"durable",object:"chat.completion.chunk",created:1,model:"mock",...chunk})}\n\n`);
     res.end("data: [DONE]\n\n");});
   model.listen(0,"127.0.0.1");await once(model,"listening");
-  await writeFile(join(agent,"models.json"),JSON.stringify({providers:{mock:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as {port:number}).port}/v1`,apiKey:"local-fixture",models:[{id:"mock",contextWindow:100000,maxTokens:1000}]}}}));
+  await writeFile(join(agent,"models.json"),JSON.stringify({providers:{mock:{api:"openai-completions",baseUrl:`http://127.0.0.1:${(model.address() as {port:number}).port}/v1`,apiKey:"local-fixture",models:[{id:"mock",contextWindow:100000,maxTokens:1000,reasoning:true,compat:{thinkingFormat:"deepseek"}}]}}}));
   await writeFile(join(agent,"settings.json"),JSON.stringify({defaultProvider:"mock",defaultModel:"mock",retry:{enabled:false},compaction:{enabled:false}}));
   const {pathToFileURL}=await import("node:url"),crashPreload=join(temp,"crash-write.mjs");
   await writeFile(crashPreload,`import fs from 'node:fs';import {resolve} from 'node:path';import {syncBuiltinESMExports} from 'node:module';const write=fs.writeFileSync;fs.writeFileSync=function(path,contents,options){if(String(path)===resolve(process.env.PI_DESK_DIR,'state.json.tmp')&&String(contents).includes('interrupted draft fixture')){write(path,String(contents).slice(0,20),options);process.kill(process.pid,'SIGKILL');}return write(path,contents,options);};syncBuiltinESMExports();`);
@@ -465,6 +465,8 @@ test("production persistence: acknowledged data survives SIGKILL and an interrup
   assert.equal(titled.record.title,"验证会话持久化");
   assert.equal(titleRequests.length,1);
   assert.equal(titleRequests[0].tools,undefined);
+  assert.equal(titleRequests[0].thinking.type,"disabled");
+  assert.equal(titleRequests[0].reasoning_effort,undefined);
   assert.deepEqual(JSON.parse(titleRequests[0].messages.at(-1).content),{request:original.text,reply:"persisted reply"});
   assert.equal(titled.messages.filter((message:any)=>message.role==="assistant").length,1);
   assert.match(await readFile(titled.record.sessionPath,"utf8"),/验证会话持久化/);
@@ -599,7 +601,7 @@ test("production HTTP: local origin boundary, default-enabled workspace, SSE rec
   const openerBin=join(temp,"opener-bin"),openerArgs=join(temp,"opener-args"),openerCwd=join(temp,"opener-cwd");
   if(process.platform==="linux") { await mkdir(openerBin); await writeFile(join(openerBin,"xdg-open"),'#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_DESK_OPEN_TEST_ARGS"\npwd > "$PI_DESK_OPEN_TEST_CWD"\n',{mode:0o755}); }
   const startupSession=(id:string,workspaceId:string,updatedAt:string)=>({id,workspaceId,title:id,cwd:workspaceId==="older"?join(temp,"older"):cwd,mode:"minimal",status:"idle",depth:0,draft:"",createdAt:"2020-01-01T00:00:00.000Z",updatedAt});
-  await mkdir(join(temp,"desk"));await writeFile(join(temp,"desk","state.json"),JSON.stringify({version:1,preferences:{theme:"light"},sessions:[startupSession("older-history","older","2021-01-01T00:00:00.000Z"),startupSession("newest-history","ssh-menu","2022-01-01T00:00:00.000Z"),startupSession("old-remote-history","ssh-menu","2020-01-01T00:00:00.000Z")],workspaces:[{id:"empty",name:"Empty fixture",path:join(temp,"empty"),trusted:true},{id:"older",name:"Older fixture",path:join(temp,"older"),trusted:true},{id:"ssh-menu",name:"SSH menu fixture",path:"/srv/fixture",trusted:false,remote:{target:"fixture@127.0.0.1",port:2222,historyImported:true}}]}));
+  await mkdir(join(temp,"desk"));await writeFile(join(temp,"desk","state.json"),JSON.stringify({version:1,preferences:{theme:"light"},sessions:[startupSession("older-history","older","2021-01-01T00:00:00.000Z"),startupSession("newest-history","ssh-menu","2022-01-01T00:00:00.000Z"),startupSession("old-remote-history","ssh-menu","2020-01-01T00:00:00.000Z")],workspaces:[{id:"empty",name:"Empty fixture",path:join(temp,"empty"),trusted:true},{id:"older",name:"Older fixture",path:join(temp,"older"),trusted:true},{id:"ssh-menu",name:"SSH menu fixture",path:"/srv/fixture",trusted:false,remote:{target:"fixture@127.0.0.1",port:2222,historyImported:true,configFingerprint:"before-proxy-change"}}]}));
   let child:ReturnType<typeof spawn>;
   const start=(extraEnv:NodeJS.ProcessEnv={},secret?:string,port="0")=>{
     child=spawn(process.execPath,[resolve("dist/server.js"),"--port",port,"--no-open",...(secret===undefined?[]:[`--secret=${secret}`])],{windowsHide:true,env:{...process.env,...(process.platform==="linux"?{PATH:openerBin+":"+process.env.PATH,PI_DESK_OPEN_TEST_ARGS:openerArgs,PI_DESK_OPEN_TEST_CWD:openerCwd}:{}),PI_DESK_POWERSHELL_NO_PROFILE:"1",PI_CODING_AGENT_DIR:agent,PI_DESK_DIR:join(temp,"desk"),...extraEnv},stdio:["ignore","pipe","pipe"]});
@@ -842,7 +844,19 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       await directory.fill(cwd);await save.click();assert.equal(await edit.getByRole("alert").textContent(),"该目录已绑定其他工作区");
       await directory.fill(dirname(nested));await save.click();await edit.waitFor({state:"detached"});
       await initial.waitFor();assert.equal(await newWorkspace.getAttribute("title"),dirname(nested));
-      await sidebar.getByRole("button",{name:/工作区 SSH menu fixture/}).click({button:"right"});
+      const sshWorkspace=sidebar.getByRole("button",{name:/工作区 SSH menu fixture/});
+      await page.route("**/workspaces/ssh-menu/ssh-info",route=>route.fulfill({json:{...sshInfo.data,hostFingerprints:["SHA256:fixture"],fingerprint:"reviewed"}}));
+      await sshWorkspace.click({button:"right"});
+      await page.getByRole("menuitem",{name:"连接 SSH",exact:true}).click();
+      const info=page.getByRole("dialog",{name:"SSH 连接信息"});
+      await info.getByText("SHA256:fixture").waitFor();
+      const review=page.waitForRequest(req=>req.url().endsWith("/workspaces/ssh-menu/reconnect"));
+      await info.getByRole("button",{name:"核对并重新连接"}).click();
+      assert.deepEqual((await review).postDataJSON(),{reviewedFingerprint:"reviewed"});
+      await info.getByRole("alert").waitFor();
+      assert.equal((await request("/state")).data.workspaces.find((w:any)=>w.id==="ssh-menu").remote.configFingerprint,"before-proxy-change");
+      await info.getByRole("button",{name:"关闭",exact:true}).last().click();
+      await sshWorkspace.click({button:"right"});
       await page.getByRole("menuitem",{name:"修改工作区目录"}).click();
       assert.equal(await edit.getByLabel("新远端目录（绝对路径）").inputValue(),"/srv/fixture");
       assert.equal(await edit.getByRole("button",{name:"浏览"}).count(),0);

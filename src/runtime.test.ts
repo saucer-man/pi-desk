@@ -31,7 +31,7 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     seenTools.push((request.tools || []).map((tool: any) => tool.function.name));
     const last = request.messages.at(-1); const content = [...request.messages].reverse().find((m: any) => m.role === "user")?.content; const user = Array.isArray(content) ? content.map((p: any) => p.text || "").join("") : String(content || "");
     seenUsers.push(user); seenContexts.push(JSON.stringify(request.messages));
-    if (user === "failed chain step") { res.writeHead(400, {"Content-Type":"application/json"}); res.end(JSON.stringify({error:{message:"invalid fixture"}})); return; }
+    if (user === "failed chain step" || user === "failed title attempt") { res.writeHead(400, {"Content-Type":"application/json"}); res.end(JSON.stringify({error:{message:"invalid fixture"}})); return; }
     if(user.startsWith("retry-http")||user==="retry-invalid-auth") {
       const attempt=(retryRequests.get(user)||0)+1;retryRequests.set(user,attempt);
       if(user!=="retry-http-success"||attempt<=2){res.writeHead(user==="retry-invalid-auth"?401:503,{"Content-Type":"application/json"});res.end(JSON.stringify({error:{message:user==="retry-invalid-auth"?"Invalid API key":"Service temporarily unavailable"}}));return;}
@@ -227,6 +227,27 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
     runtime.store.state.preferences.proxy={providers:{openai:null}};
     catalogVersion=2;assert.ok((await runtime.models(undefined,true)).allModels.some(m=>m.id==="oauth-refresh-fixture-2"));assert.equal(catalogHits,2,"manual refresh bypasses catalog freshness for OAuth providers");
   } finally { runtime.store.state.preferences.proxy=undefined;modelRuntimeMock.mock.restore();catalogServer.close();catalogServer.closeAllConnections(); }
+  await t.test("first successful reply after a failed send generates one title unless already renamed", async t => {
+    for (const renamed of [false, true]) {
+      const record = runtime.create("project", "minimal");
+      await runtime.prompt(record.id, "failed title attempt");
+      assert.equal(record.outcome, "failed");
+      await runtime.reload(record.id);
+      const {session} = await runtime.get(record.id);
+      if (renamed) {
+        record.title = "手动命名";
+        session.setSessionName(record.title);
+      }
+      const generate = t.mock.method(session.modelRuntime, "completeSimple", async () =>
+        ({stopReason:"stop",content:[{type:"text",text:"检查项目"}]}));
+      await runtime.prompt(record.id, "请帮我检查项目");
+      assert.equal(record.title, renamed ? "手动命名" : "检查项目");
+      assert.equal(session.sessionName, record.title);
+      await runtime.prompt(record.id, "继续");
+      assert.equal(generate.mock.callCount(), renamed ? 0 : 1);
+      await runtime.remove(record.id, false);
+    }
+  });
   await t.test("manual rename wins over a late title and later turns do not request another", async t => {
     const record = runtime.create("project", "minimal"), live = await runtime.get(record.id);
     const pending = Promise.withResolvers<void>();

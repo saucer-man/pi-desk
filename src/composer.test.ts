@@ -1509,6 +1509,12 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.match(await diagnostics.innerText(),/较慢/);
   await diagnostics.getByText("MCP · slow-fixture",{exact:true}).waitFor();
   await page.screenshot({path:join(reviewDir,"session-diagnostics.png")});await diagnostics.getByRole("button",{name:"关闭",exact:true}).click();
+  const tokenPill=page.getByRole("button",{name:"Token 用量",exact:true});
+  await tokenPill.click();
+  const tokenPanel=page.getByRole("dialog",{name:"Token 用量"});
+  await tokenPanel.waitFor();
+  await tokenPill.click();
+  await tokenPanel.waitFor({state:"hidden"});
   const mcpDeadline=Date.now()+6000;
   const mcpDone=()=>timings().some(row=>row.sessionId===coldId&&row.server==="slow-fixture"&&row.phase==="mcp.tools/list"&&row.event==="end");
   while(!mcpDone()&&Date.now()<mcpDeadline)await new Promise(resolve=>setTimeout(resolve,50));

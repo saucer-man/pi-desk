@@ -152,10 +152,20 @@ export class RemoteManager {
   constructor(runtime:Runtime){this.runtime=runtime;for(const w of runtime.store.state.workspaces)if(w.remote)w.remote.connected=false;}
   workspaceFor(id?:string){if(!id)return;const record=this.runtime.store.state.sessions.find(r=>r.id===id);return this.runtime.store.state.workspaces.find(w=>w.remote&&(w.id===id||w.id===record?.workspaceId));}
   async anchor(w:Workspace){const path=join(deskDir,"ssh-workspaces",w.id);await mkdir(path,{recursive:true,mode:0o700});return path;}
-  private async open(w:Workspace,createDirectory=false){
-      const config=w.remote!,identity=await sshIdentity(config.target,config.port);
-      if(config.configFingerprint&&config.configFingerprint!==identity.fingerprint||config.hostFingerprint&&!identity.hostFingerprints.includes(config.hostFingerprint))throw Error("SSH 主机身份或连接配置已改变，请核对配置");
-      config.configFingerprint=identity.fingerprint;
+  async sshInfo(w:Workspace){
+    const config=w.remote!;
+    const info=await sshIdentity(config.target,config.port);
+    const hostChanged=Boolean(config.hostFingerprint&&!info.hostFingerprints.includes(config.hostFingerprint)
+      ||config.hostFingerprints?.length&&JSON.stringify(config.hostFingerprints)!==JSON.stringify(info.hostFingerprints));
+    return {...info,hostChanged};
+  }
+  private async open(w:Workspace,createDirectory=false,reviewedFingerprint?:string){
+      const config=w.remote!,identity=await this.sshInfo(w);
+      if(identity.hostChanged)throw Error("SSH 主机指纹与原记录不符，已阻止连接");
+      if(reviewedFingerprint!==undefined){
+        if(!identity.hostFingerprints.length)throw Error("本机没有匹配的 known_hosts 记录");
+        if(reviewedFingerprint!==identity.fingerprint)throw Error("SSH 配置再次变化，请关闭窗口后重新核对");
+      }else if(config.configFingerprint&&config.configFingerprint!==identity.fingerprint)throw Error("SSH 主机身份或连接配置已改变，请核对配置");
       const key=JSON.stringify([config.target,config.port,identity.fingerprint]);let preparation=this.prepared.get(key);
       if(!preparation){preparation=prepare(config.target,config.port);this.prepared.set(key,preparation);void preparation.catch(()=>this.prepared.delete(key));}
       const ready=await preparation;if(this.closing)throw Error("服务正在退出");
@@ -167,21 +177,25 @@ export class RemoteManager {
         if(hello.nonce!==nonce||hello.protocolVersion!==1||hello.buildHash!==ready.artifact.buildHash||hello.os!==ready.artifact.os||hello.architecture!==ready.artifact.architecture||!["root.open","root.close","file.content","file.write","bash.run","git.read"].every(method=>hello.capabilities?.includes(method)))throw Error("helper 握手校验失败");
         const root=await connection.root(w.path),binding=createHash("sha256").update(`${root.canonicalPath}/${root.device}/${root.inode}`).digest("hex");
         if(config.identity&&config.identity!==binding)throw Error("远端根目录身份已改变");
+        if(reviewedFingerprint!==undefined&&(await this.sshInfo(w)).fingerprint!==reviewedFingerprint)throw Error("SSH 配置再次变化，请关闭窗口后重新核对");
         w.path=root.canonicalPath;config.identity=binding;
-        return {connection,home:ready.home};
+        return {connection,home:ready.home,fingerprints:{configFingerprint:identity.fingerprint,hostFingerprints:identity.hostFingerprints}};
       }catch(error){this.prepared.delete(key);connection.fail(new Error(safeError(error)));throw error;}
   }
-  async connect(w:Workspace,createDirectory=false):Promise<HelperConnection>{
+  async connect(w:Workspace,createDirectory=false,reviewedFingerprint?:string):Promise<HelperConnection>{
     const current=this.connected.get(w.id);if(current&&!current.closed)return current;
     const pending=this.starting.get(w.id);if(pending)return pending;
     if(this.closing||!w.remote)throw Error("不是 SSH 工作区或服务正在退出");
     const job=(async()=>{
-      const config=w.remote!,{connection,home}=await this.open(w,createDirectory);
+      const config=w.remote!,{connection,home,fingerprints}=await this.open(w,createDirectory,reviewedFingerprint);
+      const {configFingerprint,hostFingerprints}=config;
       try{
         if(!config.historyImported)await importRemoteHistory(this.runtime,w,connection,home);
         await this.anchor(w);
+        if(connection.closed||this.closing||w.remote!==config)throw Error("SSH 连接已变更，请重试");
+        Object.assign(config,fingerprints);
         this.homes.set(w.id,home);config.execution="local-sdk";config.connected=true;config.error=undefined;this.connected.set(w.id,connection);this.runtime.changed();return connection;
-      }catch(error){connection.fail(new Error(safeError(error)));throw error;}
+      }catch(error){Object.assign(config,{configFingerprint,hostFingerprints});connection.fail(new Error(safeError(error)));throw error;}
     })();this.starting.set(w.id,job);
     try{return await job;}catch(error){w.remote.error=safeError(error);w.remote.connected=false;this.runtime.changed();throw error;}finally{this.starting.delete(w.id);}
   }
@@ -193,7 +207,7 @@ export class RemoteManager {
     this.runtime.checkWorkspaceDirectory(w,path);
     // A moved directory can no longer be opened through the old root handle.
     const original=w.remote!,candidate={...w,path,remote:{...original,identity:undefined,error:undefined}};
-    const {connection,home}=await this.open(candidate).catch(error=>{
+    const {connection,home,fingerprints}=await this.open(candidate).catch(error=>{
       if(error.code==="REMOTE_ROOT_OPEN_FAILED")throw Error("无法打开远端目录，请检查路径和访问权限");
       throw error;
     });
@@ -205,6 +219,7 @@ export class RemoteManager {
       if(this.closing||connection.closed||this.starting.has(w.id)||w.remote!==original)throw Error("SSH 连接已变更，请重试");
       if(this.terminals.has(w.id)||this.terminalStarting.has(w.id))throw Error("请先关闭此工作区的终端");
       const current=this.connected.get(w.id);
+      Object.assign(candidate.remote,fingerprints);
       candidate.remote.connected=Boolean(current);
       this.runtime.setWorkspaceDirectory(w,candidate.path,candidate.remote);
       if(current){
