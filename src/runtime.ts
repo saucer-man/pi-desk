@@ -83,6 +83,17 @@ const sessionKey = (path: string) => process.platform === "win32" ? resolve(path
 function sessionVersion(path?: string) { const stat = path && statSync(path, { throwIfNoEntry: false }); return stat ? `${stat.mtimeMs}:${stat.size}` : undefined; }
 const messageKey = (m: ChatMessage) => `${m.role}/${m.timestamp}/${m.toolCallId || ""}`;
 
+// Edits are appended after their targets, so a fork or resend can cut them off.
+function replayMessageEdits(manager: SessionManager, previous: SessionEntry[]) {
+  const retained = new Set(manager.getBranch().map(e => e.id));
+  for (const edit of previous) {
+    if (retained.has(edit.id)) continue;
+    if (edit.type === "context_edit" && retained.has(edit.targetId)) manager.appendContextEdit(edit.targetId, edit.replacement);
+    else if (edit.type === "custom" && (edit.customType === "pi-desk-message-delete" || edit.customType === "pi-desk-message-exclude")
+      && retained.has((edit.data as {entryId:string})?.entryId)) manager.appendCustomEntry(edit.customType, edit.data);
+  }
+}
+
 type SessionListing = Pick<SessionInfo, "path" | "id" | "cwd" | "created" | "modified"> & { title: string; version: string };
 
 async function readSessionListing(path: string, cachedVersion?: string): Promise<SessionListing | undefined> {
@@ -1462,13 +1473,9 @@ export class Runtime {
         const manager=session.sessionManager,leaf=manager.getLeafId();
         await this.preparePrompt(id);
         if(!session.isIdle||this.store.record(id).status==="running"||manager.getLeafId()!==leaf)throw new Error("会话已更新，请刷新后重试");
-        const edits=manager.getBranch().filter(e=>e.type==="context_edit"||e.type==="custom"&&(e.customType==="pi-desk-message-delete"||e.customType==="pi-desk-message-exclude"));
+        const previous=manager.getBranch();
         if(entry.parentId)manager.branch(entry.parentId);else manager.resetLeaf();
-        const retained=new Set(manager.getBranch().map(e=>e.id));
-        for(const edit of edits)if(!retained.has(edit.id)) {
-          if(edit.type==="context_edit"&&retained.has(edit.targetId))manager.appendContextEdit(edit.targetId,edit.replacement);
-          else if(edit.type==="custom"&&retained.has((edit.data as {entryId:string}).entryId))manager.appendCustomEntry(edit.customType,edit.data);
-        }
+        replayMessageEdits(manager,previous);
         images=content.filter(p=>p.type==="image") as typeof images;
       } else session.sessionManager.appendContextEdit(entryId,{content:[...content,{type:"text",text}] as typeof entry.message.content});
     } else {
@@ -1547,9 +1554,11 @@ export class Runtime {
     const leaf = entryId || reader.getLeafId();
     if (!leaf) throw new Error("当前会话没有可分支的历史");
     if (!reader.getEntry(leaf)) throw new Error("所选历史尚未保存，暂时无法创建分支");
+    const previous = entryId && reader.getBranch();
     const path = reader.createBranchedSession(leaf);
     if (!path) throw new Error("无法创建会话分支");
-    SessionManager.open(path).appendSessionInfo(parent.title + " · 分支");
+    if (previous) replayMessageEdits(reader, previous);
+    reader.appendSessionInfo(parent.title + " · 分支");
     return this.create(parent.workspaceId, parent.mode, { cwd: parent.cwd, title: parent.title + " · 分支", sessionPath: path, model: parent.model, roleId: parent.roleId, readOnly: parent.readOnly });
   }
   async remove(id: string | string[], descendants: boolean) {

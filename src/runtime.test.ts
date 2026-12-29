@@ -753,6 +753,12 @@ test("real Pi SDK: mode isolation, native persistence, parallel/nested subagents
   await runtime.reload(minimal.id);
   assert.equal((await runtime.snapshot(minimal.id)).messages.find(m=>m.entryId===reply.entryId)?.contextExcluded,true);
   await runtime.prompt(minimal.id,"continue after exclude"); assert.ok(!seenContexts.at(-1)!.includes("Edited reply fixture"));
+  const excludedFork=await runtime.fork(minimal.id,reply.entryId);
+  const forkReply=(await runtime.snapshot(excludedFork.id)).messages.at(-1)!;
+  assert.equal(forkReply.entryId,reply.entryId);assert.equal(forkReply.manuallyExcluded,true);
+  assert.match(JSON.stringify(forkReply.content),/Edited reply fixture/);
+  await runtime.prompt(excludedFork.id,"continue in excluded fork");
+  assert.ok(!JSON.parse(seenContexts.at(-1)!).some((m:{role:string})=>m.role==="assistant"),"fork must not send the original or edited reply");
   const removedReply=await runtime.mutateMessage(minimal.id,reply.entryId!,"delete");
   assert.ok(!removedReply.messages.some(m=>m.entryId===reply.entryId));
   const retained=(await runtime.get(minimal.id)).session.sessionManager.getEntry(reply.entryId!);

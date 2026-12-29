@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { DocViewer } from "@p10node/office-engine";
+import { DocViewer, type Block } from "@p10node/office-engine";
 import { zhCn } from "@p10node/office-engine/locales/zh-cn";
 import workerUrl from "@p10node/office-engine/worker?url";
 import { t } from "./i18n";
@@ -8,10 +8,24 @@ import css from "./App.module.css";
 
 const worker = () => new Worker(workerUrl, {type:"module"});
 
-export default function OfficePreview({name,url,pageRef}:{name:string;url:string;pageRef:{current:number}}) {
+export type WordViewer={container:HTMLDivElement;getAllText:()=>Promise<string|null>};
+function wordText(blocks:Block[]):string {
+  return blocks.map(b=>{
+    if(b.t==="tbl")return b.rows.map(row=>row.cells.map(cell=>wordText(cell.blocks)).join("\t")).join("\n");
+    if(b.t!=="p")return "";
+    return (b.marker?b.marker.text+(b.marker.tab?"\t":" "):"")+b.runs.map(r=>{
+      if(r.tc?.k==="del")return "";
+      if(r.t==="text"||r.t==="ref")return r.s.vanish?"":r.text;
+      return r.t==="box"?wordText(r.blocks):"";
+    }).join("");
+  }).join("\n");
+}
+
+export default function OfficePreview({name,url,pageRef,onViewer}:{name:string;url:string;pageRef:{current:number};onViewer:(viewer?:WordViewer)=>void}) {
   const [failed,setFailed]=useState(false);
   const [deck,setDeck]=useState<{count:number;w:number;h:number}>(),[page,setPage]=useState(pageRef.current);
   const root=useRef<HTMLDivElement>(null),go=useRef<(n:number)=>void>(()=>{});
+  useLayoutEffect(()=>()=>onViewer(),[onViewer]);
   useLayoutEffect(()=>{
     const scroll=root.current?.querySelector<HTMLElement>(".de-scroll"),slides=scroll?.firstElementChild as HTMLElement|null;
     if(!deck?.count||!scroll||!slides)return;
@@ -49,6 +63,18 @@ export default function OfficePreview({name,url,pageRef}:{name:string;url:string
     <DocViewer src={url} name={name.replace(/\.docs$/i,".docx")} worker={worker} toolbar={false} style={{height:"100%"}} strings={document.documentElement.lang==="en"?undefined:zhCn}
     theme={document.documentElement.classList.contains("dark")?"dark":"light"}
     allowEdit={false} allowSave={false} allowDownload={false} fileMenu={false} allowOpen={false} thumbnails={false} comments={false} captureSelectAll={false}
-    onLoad={client=>setDeck(client.info.pptx)} onError={()=>setFailed(true)}/>
+    onLoad={client=>{
+      setDeck(client.info.pptx);
+      if(client.kind!=="docx")return;
+      // Keep references to the viewer's parsed blocks, including pages outside the DOM.
+      const blocks:Block[]=[];
+      client.on("docx:blocks",chunk=>{for(const block of chunk)blocks.push(block);});
+      const done=new Promise<string|undefined>(resolve=>client.on("docx:done",({error})=>resolve(error)));
+      onViewer({container:root.current!.querySelector<HTMLDivElement>(".de-scroll")!,getAllText:async()=>{
+        const error=await done;
+        if(error)throw new Error(error);
+        return wordText(blocks);
+      }});
+    }} onError={()=>setFailed(true)}/>
   </div>;
 }

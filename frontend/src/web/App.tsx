@@ -2,6 +2,7 @@ import { createPortal } from "react-dom";
 import { t } from "./i18n.ts";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useId, memo, lazy, Suspense, type ReactNode, type RefObject } from "react";
 import type { PDFViewer } from "pdfjs-dist/web/pdf_viewer.mjs";
+import type { WordViewer } from "./OfficePreview";
 import { Activity, Pin, Edit, ArrowLeft, ArrowRight, ArrowUp, Archive, Check, ChevronDown, ChevronRight, Copy, Download, File, FileCode2, Folder, FolderOpen,  GitFork, GripVertical, LayoutPanelLeft, LoaderCircle, MessageSquare, PanelRightClose, PanelRightOpen, Paperclip, Plus, Search, Settings2, ShieldCheck, Sparkles, Square, Trash2, MoreHorizontal, RotateCcw, TerminalSquare, Workflow, X, Zap, Sliders, List, ArchiveOff, Clock, Plugin, Database, Think, FolderAdd, Expand, type IconComponent } from "./icons";
 import { useModalLayer } from "./dsh/useModalLayer";
 import { Button, Input, Textarea, Select, Badge, Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, Menu, MenuItem, MenuLabel, MenuSeparator } from "./ui";
@@ -278,8 +279,8 @@ function* searchRuns(root:Element,file:boolean) {
   if(nodes.length)yield nodes;
 }
 
-function FindBar({inspector,viewer}:{inspector?:RefObject<HTMLElement>;viewer?:PDFViewer}) {
-  const pdf=viewer?.eventBus;
+function FindBar({inspector,viewer}:{inspector?:RefObject<HTMLElement>;viewer?:PDFViewer|WordViewer}) {
+  const pdf=viewer&&"eventBus" in viewer?viewer.eventBus:undefined;
   const input=useRef<HTMLInputElement>(null),previous=useRef<HTMLElement|null>(null);
   const pending=useRef<MutationObserver>();
   const [open,setOpen]=useState(false),[position,setPosition]=useState<number[]>();
@@ -357,10 +358,23 @@ function FindBar({inspector,viewer}:{inspector?:RefObject<HTMLElement>;viewer?:P
         e.preventDefault();e.stopPropagation();
         if(root)window.getSelection()?.selectAllChildren(root);
       }else if(shortcut==="f"){
+        // Word virtualizes pages. Its own find bar searches the full document.
+        const docx=inspector?.current?.querySelector(".de-scroll:has(> .de-pages)");
+        if(docx){
+          const field=docx.parentElement?.querySelector<HTMLInputElement>(".de-find input");
+          if(!field&&docx.contains(e.target as Node))return;
+          e.preventDefault();e.stopPropagation();
+          if(field){field.focus();field.select();}
+          else docx.dispatchEvent(new KeyboardEvent("keydown",e));
+          return;
+        }
         e.preventDefault();e.stopPropagation();
         if(!input.current)previous.current=document.activeElement as HTMLElement;
         setOpen(true);input.current?.focus();input.current?.select();
-      }else if(input.current&&e.key==="Escape"){e.preventDefault();e.stopPropagation();close();}
+      }else if(e.key==="Escape"){
+        if(input.current){e.preventDefault();e.stopPropagation();close();}
+        else if(inspector&&(e.target as Element).closest(".de-find"))inspector.current?.focus({preventScroll:true});
+      }
     };
     const leave=(e:Event)=>{if(input.current&&inside(e.target)!==(inspector?.current??null))close(false);};
     window.addEventListener("keydown",key,true);
@@ -374,7 +388,7 @@ function FindBar({inspector,viewer}:{inspector?:RefObject<HTMLElement>;viewer?:P
   },[inspector]);
   useEffect(()=>{
     if(!viewer)return;
-    // Only visible PDF pages have a text layer. Let normal partial selections copy as usual.
+    // Word and PDF mount only nearby pages. Keep partial selections native.
     let copying=false;
     const copy=(e:ClipboardEvent)=>{
       const selection=window.getSelection();
@@ -1827,7 +1841,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
     dir,byTime?entries?.toSorted((a,b)=>Number(b.directory)-Number(a.directory)||(b.mtime??0)-(a.mtime??0)):entries
   ])),[directories,byTime]);
   const [nativePdf,setNativePdf]=useState(false);
-  const [pdfViewer,setPdfViewer]=useState<PDFViewer>();
+  const [viewer,setViewer]=useState<PDFViewer|WordViewer>();
   const epoch=useRef(0),selection=useRef(0),lastPath=useRef("");const tabList=useRef<HTMLDivElement>(null);
   useEffect(()=>{tabList.current?.querySelector('[role="tab"][aria-selected="true"]')?.parentElement?.scrollIntoView({block:"nearest",inline:"nearest"});},[active,files.length,panel,browsers.length]);
   const newBrowser=async()=>{if(app.agentTab)useApp.setState({followBrowser:false});setPending(true);try{const tab=await api<{id:string;url:string}>("/browser",{action:"open"});showBrowser({...tab,title:""});}catch(e){app.fail(e);}finally{setPending(false);}};
@@ -1950,9 +1964,9 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
         <MenuItem selected={byTime} onClick={()=>sortFiles(true)}><Clock size={16}/>{t("按修改时间排序")}</MenuItem>
       </Menu>}
       <IconButton icon={RotateCcw} label={panel==="file"?t("刷新文件"):t("刷新文件列表")} disabled={pending} onClick={()=>{setError("");if(panel==="file")void open(path,file);else for(const path of ["",...expanded])void loadDirectory(path);}}/>{panel==="file"&&file&&!activeDiff&&(isMarkdown||isHtml)&&<Menu label={t("文件显示方式")} className={css["document-display"]} trigger={<><span>T</span><ChevronDown size={10}/></>}><MenuItem selected={fileView==="preview"} disabled={isHtml&&!file.html} title={isHtml&&!file.html?workspace.remote?t("远端 HTML 暂不支持网页效果"):file.unsupported||t("当前文件不支持网页效果"):undefined} onClick={()=>setFileView("preview")}>{isHtml?t("网页效果"):t("Markdown 预览")}</MenuItem><MenuItem selected={fileView==="source"} onClick={()=>setFileView("source")}>{t("源代码")}</MenuItem></Menu>}{panel==="file"&&<OpenWith workspace={workspace} filePath={path}/>}</div>
-    {panel==="file"&&file&&!pending&&!previewError&&<FindBar key={active+fileView+Boolean(activeDiff)+nativePdf} inspector={inspectorRef} viewer={pdfViewer}/>}
-    <div className={css["file-preview-body"]}>{activeDiff?<section className={css["file-content"]} role="tabpanel" aria-label={t("本轮修改")}><Code text={activeDiff} diff/></section>:previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current,file)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.officeUrl?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} url={file.officeUrl} pageRef={file.pageRef}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdfUrl?nativePdf?pdfFrame:<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}>
-      <PdfPreview key={file.id+file.version} url={file.pdfUrl} pageRef={file.pageRef} size={file.size!} name={file.name||file.path} onViewer={setPdfViewer}>{pdfFrame}</PdfPreview>
+    {panel==="file"&&file&&!pending&&!previewError&&<FindBar key={active+fileView+Boolean(activeDiff)+nativePdf} inspector={inspectorRef} viewer={viewer}/>}
+    <div className={css["file-preview-body"]}>{activeDiff?<section className={css["file-content"]} role="tabpanel" aria-label={t("本轮修改")}><Code text={activeDiff} diff/></section>:previewError?<div className={css["file-error"]} role="alert"><p>{t("无法预览文件：")}{previewError}</p><Button variant="outline" size="sm" onClick={()=>void open(panel==="file"?path:lastPath.current,file)}>{!connected?t("连接并预览"):t("重试")}</Button></div>:pending?<div className={css["file-loading"]} role="status"><LoaderCircle size={20} className={css.spin}/><span>{t("正在读取…")}</span></div>:<section className={css["file-content"]} role="tabpanel" aria-label={panel==="file"?(file?.name||path):t("工作区文件")}>{panel==="files"?tree(""):file?.unsupported?<Empty icon={File} title={file.unsupported}><p>{file.name} · {format(file.size)} B</p></Empty>:file?.officeUrl?<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}><OfficePreview key={file.id+file.version} name={file.name||file.path} url={file.officeUrl} onViewer={setViewer} pageRef={file.pageRef}/></Suspense>:file?.excel!==undefined?<ExcelPreview key={file.id+file.version} base64={file.excel}/>:file?.pdfUrl?nativePdf?pdfFrame:<Suspense fallback={<p className={css["file-loading"]}>{t("正在读取…")}</p>}>
+      <PdfPreview key={file.id+file.version} url={file.pdfUrl} pageRef={file.pageRef} size={file.size!} name={file.name||file.path} onViewer={setViewer}>{pdfFrame}</PdfPreview>
     </Suspense>:file?.image?<div className={css["image-preview"]}><img src={file.image} alt={file.name||file.path}/></div>:file&&(isHtml&&file.html&&fileView==="preview"?<iframe key={file.id+file.version} className={css["pdf-preview"]} title={t("HTML 网页预览")} sandbox="allow-scripts" src={file.html}/>:isMarkdown&&fileView==="preview"?<div className={css["document-markdown"]}><Markdown text={file.text||""} base={absolute.replace(/[/\\][^/\\]*$/,"")}/></div>:<Code path={file.path} text={file.text||""}/>)}</section>}
     {panel==="file"&&showTree&&<aside id={treeId} ref={previewTree} className={css["preview-tree"]} aria-label={t("目录树")}>{error&&!directories[""]?<p className={css["file-tree-note"]} role="alert">{error}</p>:tree("")}</aside>}</div>
     </>}<ResourceMenu host={inspectorRef} workspace={workspace} resolve={event=>{const row=(event.target as Element).closest<HTMLElement>("[data-resource-path]");return row&&workspace?resolveLink(row.dataset.resourcePath!,workspace.path):undefined;}}/></aside>;
