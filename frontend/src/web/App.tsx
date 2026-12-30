@@ -2041,7 +2041,7 @@ function Inspector({workspace,onClose,onExpand,full,request,onRequestHandled,onB
   },[panel,showTree,ready,expanded,connected,pending,byTime,directories]);
   const rememberPage=(id:string,page:number)=>setFiles(tabs=>{
     const tab=tabs.find(item=>item.id===id);
-    if(!tab||tab.pageRef.current===page)return tabs;
+    if(!tab)return tabs;
     tab.pageRef.current=page;
     return [...tabs];
   });

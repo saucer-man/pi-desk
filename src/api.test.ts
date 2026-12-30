@@ -885,7 +885,7 @@ assert.equal((await request("/workspaces/ssh-menu/disconnect",{})).status,200);
       const conversationUrl = new URL(launchUrl);conversationUrl.searchParams.set("sessionId", linked.id);
       await page.goto(conversationUrl.href);
       assert.equal(new URL(page.url()).search, `?sessionId=${linked.id}`);
-      await page.reload();await page.getByRole("button",{name:"文件",exact:true}).click();
+      await page.reload();await page.getByRole("button",{name:"打开右侧面板",exact:true}).click();
       const pane=page.getByRole("complementary",{name:"右侧文件与浏览器面板"});await pane.getByRole("tabpanel",{name:"hello.txt",exact:true}).getByText("workspace preview",{exact:true}).waitFor({timeout:10000});
       assert.deepEqual(await pane.getByRole("tab").allTextContents(),["hello.txt"]);
       await page.keyboard.press("Control+a");
