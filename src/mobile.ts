@@ -4,9 +4,8 @@ import { join } from "node:path";
 import { hostname, networkInterfaces } from "node:os";
 import { execFileSync } from "node:child_process";
 import { createServer as https } from "node:https";
-import { performServerHandshake } from "node:http2";
-import { createServer, type IncomingMessage, type Server } from "node:http";
-import { createWebSocketStream, WebSocket } from "ws";
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
+import { WebSocket } from "ws";
 import { deskDir, safeError, serial } from "./storage.ts";
 import { mobileMinutes, type MobileStatus } from "./types.ts";
 
@@ -45,11 +44,14 @@ function certificate(ip:string){
 
 export class Mobile {
   private desk:Server;
-  private remote=new WeakSet<IncomingMessage>();
+  private remoteRequests=new WeakSet<IncomingMessage>();
   private config:Config=existsSync(file)?JSON.parse(readFileSync(file,"utf8")):
     {id:randomBytes(16).toString("hex"),enabled:false,address:"",key:"",minutes:10,lan:"",port:0,devices:[]};
   private server?:ReturnType<typeof https>;
   private socket?:WebSocket;
+  private remote?:Server;
+  private remotePort?:number;
+  private channels=new Map<string,WebSocket>();
   private retry?:NodeJS.Timeout;
   private fingerprint?:string;
   private error?:string;
@@ -67,7 +69,7 @@ export class Mobile {
 
   private serve(server:Server|ReturnType<typeof https>){
     const route=(req:IncomingMessage)=>{
-      this.remote.add(req);
+      this.remoteRequests.add(req);
       const prefix="/d/"+this.config.id;
       if(!req.url?.startsWith(prefix+"/"))return false;
       req.url=req.url.slice(prefix.length);
@@ -83,11 +85,12 @@ export class Mobile {
     });
   }
   origin(req:IncomingMessage){
-    if(!this.remote.has(req))return;
+    if(!this.remoteRequests.has(req))return;
     const c=this.config,origin=c.address||"https://"+c.lan+":"+c.port;
-    return c.enabled&&"https://"+req.headers.host===origin?origin:"";
+    const protocol=String(req.headers["x-forwarded-proto"]||"https").split(",")[0].trim();
+    return c.enabled&&protocol+"://"+req.headers.host===origin?origin:"";
   }
-  get cookie(){return "__Host-pi-"+this.config.id;}
+  get cookie(){return this.config.address.startsWith("http://")?"pi-"+this.config.id:"__Host-pi-"+this.config.id;}
   login(secret:unknown,name:string,auth:string){
     const c=this.config,invite=c.invite;
     if(!c.enabled||!invite||!matches(secret,invite.secret)||invite.expires&&invite.expires<=Date.now())return;
@@ -149,8 +152,7 @@ export class Mobile {
       if(data.op==="save"){
         const raw=String(data.address||"").trim(),url=raw?URL.parse(raw):null;
         if(raw&&(!url||!["http:","https:"].includes(url.protocol)||url.pathname!=="/"||url.search||url.hash||url.username||url.password))throw Error("请输入完整的服务器地址，不要包含路径或密钥");
-        // Public addresses always use TLS, even if the pasted address starts with http.
-        const address=url?"https://"+url.host:"";
+        const address=url?url.protocol+"//"+url.host:"";
         const key=address?String(data.key||"").trim()||(address===c.address?c.key:""):"";
         if(address&&(!key||!/^[!-~]{1,512}$/.test(key)))throw Error("请填写服务器 Key");
         if(!mobileMinutes.includes(Number(data.minutes)))throw Error("请选择有效期");
@@ -181,6 +183,9 @@ export class Mobile {
     clearTimeout(this.retry);this.error=undefined;this.fingerprint=undefined;this.failures=0;
     for(const socket of this.active.keys())socket.destroy();
     const socket=this.socket;this.socket=undefined;socket?.terminate();
+    for(const channel of this.channels.values())channel.terminate();
+    this.channels.clear();
+    this.remote?.close();this.remote?.closeAllConnections();this.remote=undefined;this.remotePort=undefined;
     this.server?.close();this.server?.closeAllConnections();this.server=undefined;this.seen.clear();
   }
   async start(){
@@ -206,7 +211,8 @@ export class Mobile {
   }
   private connect(){
     const c=this.config;
-    const ws=this.socket=new WebSocket(c.address.replace(/^https:/,"wss:")+"/connect/"+c.id,{
+    const wsProtocol=c.address.startsWith("https:")?"wss:":"ws:";
+    const ws=this.socket=new WebSocket(c.address.replace(/^https?:/,wsProtocol)+"/connect/"+c.id,{
       headers:{Authorization:"Bearer "+c.key},maxPayload:4*1024*1024,
       ca:process.env.PI_DESK_RELAY_CA?readFileSync(process.env.PI_DESK_RELAY_CA):undefined,
     });
@@ -216,17 +222,14 @@ export class Mobile {
     ws.on("open",()=>{
       if(this.socket!==ws)return ws.terminate();
       this.error=undefined;this.failures=0;heartbeat();
-      const remote=createServer();
+      const remote=this.remote=createServer();
       this.serve(remote);
-      const mux=performServerHandshake(createWebSocketStream(ws));
-      mux.on("error",()=>ws.terminate());
-      ws.once("close",()=>mux.destroy());
-      mux.on("stream",stream=>{
-        stream.on("error",()=>stream.destroy());
-        stream.respond();
-        remote.emit("connection",stream);
+      remote.listen(0,"127.0.0.1",()=>{
+        const address=remote.address();
+        if(address&&typeof address!=="string")this.remotePort=address.port;
       });
     });
+    ws.on("message",(data)=>this.receive(ws,data));
     ws.on("ping",heartbeat);
     ws.on("error",e=>{
       if(ws!==this.socket)return;
@@ -235,7 +238,53 @@ export class Mobile {
     });
     ws.on("close",()=>{
       clearTimeout(watch);
+      if(ws===this.socket){
+        this.remote?.close();this.remote?.closeAllConnections();this.remote=undefined;this.remotePort=undefined;
+        for(const channel of this.channels.values())channel.terminate();this.channels.clear();
+      }
       if(ws===this.socket&&!authFailed)this.retry=setTimeout(()=>void this.start(),Math.min(15000,1000*2**this.failures++));
     });
+  }
+
+  private send(message:Record<string,unknown>){
+    if(this.socket?.readyState===WebSocket.OPEN)this.socket.send(JSON.stringify(message));
+  }
+  private receive(ws:WebSocket,data:WebSocket.RawData){
+    if(ws!==this.socket)return;
+    let message:Record<string,any>;
+    try{message=JSON.parse(data.toString());}catch{return;}
+    if(message.type==="http.request")this.http(message);
+    else if(message.type==="ws.open")this.openChannel(message);
+    else if(message.type==="ws.data"){
+      const channel=this.channels.get(String(message.cid));
+      if(channel?.readyState===WebSocket.OPEN)channel.send(Buffer.from(String(message.data||""),"base64"),{binary:message.binary===true});
+    }else if(message.type==="ws.close"){
+      const channel=this.channels.get(String(message.cid));
+      channel?.close(Number(message.code)||1000,String(message.reason||""));
+    }
+  }
+  private http(message:Record<string,any>){
+    const port=this.remotePort;if(!port){setTimeout(()=>this.http(message),50);return;}
+    const headers={...(message.headers||{})};delete headers.connection;delete headers["content-length"];
+    const request=httpRequest({hostname:"127.0.0.1",port,path:String(message.path||"/"),method:String(message.method||"GET"),headers},response=>{
+      this.send({type:"http.response.start",rid:message.rid,status:response.statusCode||502,headers:Object.fromEntries(Object.entries(response.headers).map(([key,value])=>[key,value===undefined?"":value]))});
+      response.on("data",chunk=>this.send({type:"http.response.chunk",rid:message.rid,data:Buffer.from(chunk).toString("base64")}));
+      response.on("end",()=>this.send({type:"http.response.end",rid:message.rid}));
+    });
+    request.on("error",error=>{
+      this.send({type:"http.response.start",rid:message.rid,status:502,headers:{"content-type":"application/json"}});
+      this.send({type:"http.response.chunk",rid:message.rid,data:Buffer.from(JSON.stringify({error:safeError(error)})).toString("base64")});
+      this.send({type:"http.response.end",rid:message.rid});
+    });
+    const body=String(message.body||"");if(body)request.write(Buffer.from(body,"base64"));request.end();
+  }
+  private openChannel(message:Record<string,any>){
+    const port=this.remotePort;if(!port){setTimeout(()=>this.openChannel(message),50);return;}
+    const channel=new WebSocket("ws://127.0.0.1:"+port+String(message.path||"/"),{headers:message.headers||{}}),cid=String(message.cid);
+    this.channels.set(cid,channel);
+    channel.on("open",()=>this.send({type:"ws.ready",cid}));
+    channel.on("message",(data,isBinary)=>this.send({type:"ws.data",cid,binary:isBinary,data:Buffer.from(data as any).toString("base64")}));
+    channel.on("close",(code,reason)=>{this.channels.delete(cid);this.send({type:"ws.close",cid,code,reason:reason.toString()});});
+    channel.on("error",()=>{});
   }
 }

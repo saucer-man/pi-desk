@@ -70,7 +70,7 @@ function sessionCookie(origin: string) {
   return createHmac("sha256", sessionKey).update(origin).digest("base64url");
 }
 function authenticated(req: IncomingMessage, origin: string) {
-  const remote=origin.startsWith("https:");
+  const remote=mobile.origin(req)!==undefined;
   const prefix = (remote?mobile.cookie:`pi-desk-${port}`)+"=";
   const cookie = req.headers.cookie?.split(";").map(value => value.trim()).find(value => value.startsWith(prefix));
   if(remote)return !!cookie&&mobile.authenticate(req,cookie.slice(prefix.length));
@@ -83,7 +83,7 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", origin);
     if (url.origin !== origin) { res.writeHead(400).end(); return; }
-    const remote=origin.startsWith("https:");
+    const remote=mobile.origin(req)!==undefined;
     const navigation = req.method === "GET" && req.headers["sec-fetch-mode"] === "navigate" && req.headers["sec-fetch-dest"] === "document" && !url.pathname.startsWith("/api/");
     // Sandboxed previews use their own unguessable URL instead of browser cookies.
     const previewRequest = url.pathname.startsWith("/preview/") && ["GET", "HEAD"].includes(req.method || "");
@@ -97,7 +97,7 @@ const server = createServer(async (req, res) => {
         if(!info){json(res,{error:"链接已失效，请重新扫码"},401);return;}
         if(name){
           const age=info.expires?Math.ceil((info.expires-Date.now())/1000):34560000;
-          res.setHeader("Set-Cookie",`${mobile.cookie}=${auth}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=${age}`);
+          res.setHeader("Set-Cookie",`${mobile.cookie}=${auth}; Path=/; HttpOnly; SameSite=Strict;${origin.startsWith("https:")?" Secure;":""} Max-Age=${age}`);
         }
         json(res,{...info,language:runtime.store.state.preferences.language});return;
       }

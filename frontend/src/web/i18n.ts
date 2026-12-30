@@ -35,7 +35,7 @@ const english: Record<string, string> = {
   "服务器 Key": "Server key",
   "已保存，留空保留": "Saved. Leave blank to keep.",
   "请填写服务器 Key": "Enter your server key.",
-  "公网连接始终使用 HTTPS 和 WSS，仅连接你信任的服务器。": "Remote connections use HTTPS and WSS. Only use a trusted server.",
+  "公网连接使用服务器地址对应的 HTTP 或 HTTPS，仅连接你信任的服务器。": "Remote connections use the server address's HTTP or HTTPS protocol. Only use a trusted server.",
   "局域网地址": "Local network address",
   "未连接": "Disconnected",
   "默认有效期": "Default lifetime",

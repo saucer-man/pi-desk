@@ -86,7 +86,7 @@ export function MobileSettings({access}:{access:Access}){
       <input className={css["appearance-switch"]} role="switch" type="checkbox" aria-label={t("允许其他设备访问")} disabled={busy} checked={s.enabled} onChange={e=>e.target.checked?void save(true):void update({op:"disable"})}/>
     </div>
     <label>{t("服务器地址")}<Input autoComplete="off" value={address} placeholder={t("留空使用局域网")} onChange={e=>{edit({...draft,address:e.target.value.trim()});setKey("");}}/></label>
-    {address?<><label>{t("服务器 Key")}<Input type="password" autoComplete="new-password" value={key} placeholder={s.savedKey&&s.address===address?t("已保存，留空保留"):t("请填写服务器 Key")} onChange={e=>setKey(e.target.value)}/></label><p>{t("公网连接始终使用 HTTPS 和 WSS，仅连接你信任的服务器。")}</p></>:
+    {address?<><label>{t("服务器 Key")}<Input type="password" autoComplete="new-password" value={key} placeholder={s.savedKey&&s.address===address?t("已保存，留空保留"):t("请填写服务器 Key")} onChange={e=>setKey(e.target.value)}/></label><p>{t("公网连接使用服务器地址对应的 HTTP 或 HTTPS，仅连接你信任的服务器。")}</p></>:
     <label>{t("局域网地址")}<Select aria-label={t("局域网地址")} value={lan} onValueChange={lan=>edit({...draft,lan})}>{!s.interfaces.includes(lan)&&<option value={lan}>{lan||t("未连接")}</option>}{s.interfaces.map(ip=><option key={ip} value={ip}>{ip}</option>)}</Select></label>}
     <label>{t("默认有效期")}<Select aria-label={t("默认有效期")} value={minutes} onValueChange={n=>edit({...draft,minutes:Number(n)})}>{mobileMinutes.map(n=><option key={n} value={n}>{duration(n)}</option>)}</Select></label>
     <p>{minutes?t("从生成链接起计时，配对后沿用剩余有效期。"):t("长期授权持续有效，直至手动撤销。")}</p>
