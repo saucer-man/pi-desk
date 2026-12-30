@@ -77,7 +77,7 @@ function sendTranscript(req: IncomingMessage, res: ServerResponse, data: Pick<Se
   res.writeHead(200, {"Content-Type":"application/x-ndjson", "Cache-Control":"no-store"});
   return measureSessionLoad("response.serialize", () => pipeline(batches(),res));
 }
-async function body(req: IncomingMessage): Promise<Record<string, any>> {
+export async function body(req: IncomingMessage): Promise<Record<string, any>> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("请求必须使用 application/json");
   const chunks: Buffer[] = []; let size = 0;
   for await (const chunk of req) { size += chunk.length; if (size > maxRequestBytes) throw new Error("请求不能超过 32 MiB"); chunks.push(Buffer.from(chunk)); }
@@ -141,7 +141,7 @@ async function detectApplications() {
   }));
 }
 
-export async function api(runtime: Runtime, req: IncomingMessage, res: ServerResponse, url: URL) {
+export async function api(runtime: Runtime, req: IncomingMessage, res: ServerResponse, url: URL, fullAccess=false) {
   const path = url.pathname; const method = req.method; const [, , resource, id, action] = path.split("/");
   if (resource === "modes" && !action) {
     const preferences = runtime.store.state.preferences;
@@ -252,7 +252,9 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       }
       write(`data: ${encode(event)}\n\n`);
     },{sessions});
-    const heartbeat=setInterval(()=>write(": heartbeat\n\n"),15000);
+    const heartbeat=setInterval(()=>url.searchParams.get("heartbeat")==="1"
+      ?write(`data: ${encode({type:"heartbeat",data:{at:Date.now()}})}\n\n`)
+      :write(": heartbeat\n\n"),15000);
     res.on("close",cleanup);res.on("finish",cleanup);res.on("error",()=>{cleanup();res.destroy();});
     runtime.listeners.add(send);
     send({ type: "state", data: runtime.store.state });
@@ -443,7 +445,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
     const preferred = text(data.path ?? "") || runtime.store.state.preferences.lastWorkspaceDirectory;
     const start = preferred ? await directory(preferred).catch(() => exeDir) : exeDir;
     if (data.desktop === true) { json(res,{start}); return; }
-    if (!localRequest(req)) {
+    if (!(fullAccess||localRequest(req))) {
       throw new Error("请在运行 Pi Desk 的电脑上浏览目录，或直接输入项目路径。");
     }
     const controller = new AbortController();
@@ -726,7 +728,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
   }
   if(resource==="files"&&id&&action==="copy"&&method==="POST"){
     const w=workspace(runtime,id);
-    if(w.remote||!localRequest(req))throw new Error("只能在运行 Pi Desk 的电脑上复制本机文件");
+    if(w.remote||!(fullAccess||localRequest(req)))throw new Error("只能在运行 Pi Desk 的电脑上复制本机文件");
     const path=localPath(w.path,text((await body(req)).path));
     if(!(await stat(path)).isFile())throw new Error("仅支持复制普通文件");
     const exec=promisify(execFile),options={windowsHide:true,timeout:5000,env:{...process.env,PI_DESK_COPY_PATH:path}};
@@ -824,7 +826,7 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       json(res,{path:relative(w.path,path),entries});return;
     }
     if(!info.isFile())throw new Error("仅支持普通文件预览");
-    const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size,canCopy:data?.contextMenu&&localRequest(req)};
+    const metadata={path:inside(w.path,path)?relative(w.path,path):path,name:basename(path),size:info.size,canCopy:data?.contextMenu&&(fullAccess||localRequest(req))};
     if(data?.contextMenu){json(res,metadata);return;}
     const content=await runtime.previewFile(w,path,info.size,info.mtimeMs);
     if(!Buffer.isBuffer(content)){json(res,{...metadata,...content});return;}

@@ -21,14 +21,43 @@ function wordText(blocks:Block[]):string {
   }).join("\n");
 }
 
-export default function OfficePreview({name,url,pageRef,onViewer}:{name:string;url:string;pageRef:{current:number};onViewer:(viewer?:WordViewer)=>void}) {
+export default function OfficePreview({name,url,pageRef,onViewer,onPage}:{name:string;url:string;pageRef:{current:number};onViewer:(viewer?:WordViewer)=>void;onPage?:(page:number)=>void}) {
   const [failed,setFailed]=useState(false);
   const [deck,setDeck]=useState<{count:number;w:number;h:number}>(),[page,setPage]=useState(pageRef.current);
+  const [loaded,setLoaded]=useState(false);
   const root=useRef<HTMLDivElement>(null),go=useRef<(n:number)=>void>(()=>{});
   useLayoutEffect(()=>()=>onViewer(),[onViewer]);
   useLayoutEffect(()=>{
     const scroll=root.current?.querySelector<HTMLElement>(".de-scroll"),slides=scroll?.firstElementChild as HTMLElement|null;
-    if(!deck?.count||!scroll||!slides)return;
+    if(!loaded||!scroll)return;
+    const setCurrent=(value:number)=>{
+      const next=Math.max(1,Math.round(value));
+      if(pageRef.current===next)return;
+      pageRef.current=next;setPage(next);onPage?.(next);
+    };
+    if(!deck?.count){
+      let restored=false,pitch=0,count=1;
+      const update=()=>{
+        const host=scroll.querySelector<HTMLElement>(".de-pages"),first=host?.querySelector<HTMLElement>(".de-page");
+        if(!host||!first)return;
+        const second=host.querySelector<HTMLElement>('.de-page[data-page="2"]'),firstBox=first.getBoundingClientRect();
+        const secondBox=second?.getBoundingClientRect();
+        pitch=secondBox&&secondBox.top>firstBox.top?secondBox.top-firstBox.top:firstBox.height;
+        if(!pitch)return;
+        const total=Math.max(host.scrollHeight,host.getBoundingClientRect().height),known=[...host.querySelectorAll<HTMLElement>(".de-page")].map(node=>Number(node.dataset.page)).filter(Number.isFinite);
+        count=Math.max(...known,Math.round(total/pitch),1);
+        if(!restored){
+          restored=true;
+          scroll.scrollTop=Math.min(Math.max(0,(pageRef.current-1)*pitch),Math.max(0,scroll.scrollHeight-scroll.clientHeight));
+        }
+        setCurrent(1+Math.min(count-1,Math.max(0,Math.round(scroll.scrollTop/pitch))));
+      };
+      const resize=new ResizeObserver(update);resize.observe(scroll);
+      const host=scroll.querySelector<HTMLElement>(".de-pages");if(host)resize.observe(host);
+      scroll.addEventListener("scroll",update,{passive:true});update();
+      return()=>{resize.disconnect();scroll.removeEventListener("scroll",update);};
+    }
+    if(!slides)return;
     // Align to the top even when several slides fit. Subscribing to the engine's outline scans every slide.
     const {count,w,h}=deck;
     scroll.style.setProperty("--inset",18-9*w/h+"px");
@@ -36,10 +65,9 @@ export default function OfficePreview({name,url,pageRef,onViewer}:{name:string;u
     const update=()=>{
       // Zoom can clamp scrollTop before the new slide positions are measured.
       if(!pitch||slides.style.height!==layoutHeight)return;
-      pageRef.current=Math.min(count,Math.max(1,1+Math.round(scroll.scrollTop/pitch)));
-      setPage(pageRef.current);
+      setCurrent(Math.min(count,Math.max(1,1+Math.round(scroll.scrollTop/pitch))));
     };
-    go.current=n=>{pageRef.current=n;scroll.scrollTop=(n-1)*pitch;setPage(n);};
+    go.current=n=>{setCurrent(n);scroll.scrollTop=(n-1)*pitch;};
     const resize=new ResizeObserver(()=>{
       // The engine uses a 24px inset and gap. Expand each fitted slide by 9px above and below
       // without changing its centre or the positions used by the virtual scroller.
@@ -56,7 +84,7 @@ export default function OfficePreview({name,url,pageRef,onViewer}:{name:string;u
     resize.observe(slides);
     scroll.addEventListener("scroll",update);
     return ()=>{resize.disconnect();scroll.removeEventListener("scroll",update);};
-  },[deck,failed,pageRef]);
+  },[deck,failed,pageRef,loaded]);
   if(failed)return <p className={css["file-error"]} role="alert">{t("无法读取此 Office 文件，请检查文件是否损坏或已加密。")}</p>;
   return <div ref={root} className={deck?css["ppt-reader"]:undefined} style={{height:"100%"}}>
     {deck&&<div className={css["pdf-toolbar"]} role="toolbar" aria-label={name}><PageControls page={page} count={deck.count} go={n=>go.current(n)}/></div>}
@@ -65,6 +93,7 @@ export default function OfficePreview({name,url,pageRef,onViewer}:{name:string;u
     allowEdit={false} allowSave={false} allowDownload={false} fileMenu={false} allowOpen={false} thumbnails={false} comments={false} captureSelectAll={false}
     onLoad={client=>{
       setDeck(client.info.pptx);
+      setLoaded(true);
       if(client.kind!=="docx")return;
       // Keep references to the viewer's parsed blocks, including pages outside the DOM.
       const blocks:Block[]=[];

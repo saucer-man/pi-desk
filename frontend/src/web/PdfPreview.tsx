@@ -46,7 +46,7 @@ export default function PdfPreview({url,size,name,pageRef,children,onViewer}:{ur
         range.onDataRange(begin,new Uint8Array(await response.arrayBuffer()));
       }catch{fail();}
     };
-    const task=getDocument({range,disableStream:true,disableAutoFetch:true,cMapUrl:"/pdfjs/cmaps/",standardFontDataUrl:"/pdfjs/standard_fonts/",wasmUrl:"/pdfjs/wasm/",useWasm:false});
+    const task=getDocument({range,disableStream:true,disableAutoFetch:true,cMapUrl:"./pdfjs/cmaps/",standardFontDataUrl:"./pdfjs/standard_fonts/",wasmUrl:"./pdfjs/wasm/",useWasm:false});
     task.promise.then(doc=>{
       if(controller.signal.aborted)return;
       linkService.setDocument(doc);

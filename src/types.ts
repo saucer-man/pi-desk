@@ -34,6 +34,12 @@ export interface McpCatalog { paths:{global:string;project:string};servers:McpSu
 export interface McpDefinition { name:string;scope:"global"|"project";source:string;definition:Record<string,unknown>;revision:string }
 export interface McpDebugResult { state:string;error?:string;durationMs:number;serverInfo?:{name:string;version:string};instructions?:string;tools:{name:string;description?:string;inputSchema:unknown}[] }
 export type Status = "idle" | "running" | "paused" | "error";
+export const mobileMinutes=[10,60,1440,10080,43200,0];
+export interface MobileStatus {
+  enabled:boolean; address:string; lan:string; interfaces:string[]; minutes:number; savedKey:boolean;
+  connected:boolean; error?:string; link?:string; expires?:number; fingerprint?:string;
+  devices:{id:string;name:string;expires:number;online:boolean}[];
+}
 export interface Workspace { id: string; name: string; path: string; trusted: boolean; hidden?:boolean; pinned?:boolean; archived?:boolean; remote?: {target:string;port?:number;identity?:string;configFingerprint?:string;hostFingerprint?:string;hostFingerprints?:string[];workspaceId?:string;connected?:boolean;error?:string;execution?:"local-sdk";historyImported?:boolean} }
 export const maxRequestBytes = 32 * 1024 * 1024;
 export interface DraftFile { offset: number; path: string }

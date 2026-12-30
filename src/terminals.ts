@@ -20,6 +20,9 @@ server.on("upgrade", (req, socket, head) => {
 });
 sockets.on("connection", async (ws, req) => {
   // Hold early keystrokes until local or SSH startup has installed its handlers.
+  ws.on("error",()=>ws.terminate());
+  const heartbeat=setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.ping();},30000);
+  ws.once("close",()=>clearInterval(heartbeat));
   ws.pause();
   const id = new URL(req.url!, "http://127.0.0.1").pathname.split("/")[3];
   try {
@@ -38,7 +41,7 @@ sockets.on("connection", async (ws, req) => {
           const shell = process.platform === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/bash";
           const args = process.platform === "win32" ? ["-NoLogo"] : [];
           if (process.platform === "win32" && process.env.PI_DESK_POWERSHELL_NO_PROFILE === "1") args.push("-NoProfile");
-          const pty = spawnPty(shell, args, { name: "xterm-256color", cols: 100, rows: 24, cwd: w.path, env: process.env as Record<string,string> });
+          const pty = spawnPty(shell, args, { name: "xterm-256color", useConptyDll: process.platform==="win32", cols: 100, rows: 24, cwd: w.path, env: process.env as Record<string,string> });
           const terminal = { pty, buffer: "", clients: new Set<WebSocket>() }; terminals.set(id, terminal);
           pty.onData(data => { terminal.buffer = (terminal.buffer + data).slice(-200000); for (const client of terminal.clients) if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 2 * 1024 * 1024) client.send(JSON.stringify({ type: "data", data })); });
           pty.onExit(({ exitCode }) => { for (const client of terminal.clients) { if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "exit", code: exitCode })); client.close(); } terminals.delete(id); });

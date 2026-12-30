@@ -5,7 +5,7 @@ import { createEditor, DecoratorNode, TextNode, $getRoot, $getNodeByKey, $create
 import { registerPlainText } from "@lexical/plain-text";
 import { registerHistory, createEmptyHistoryState } from "@lexical/history";
 import { observeComposition } from "./dsh/keyboard-composition";
-import { FileCode2, FolderOpen, LoaderCircle, TerminalSquare, X } from "./icons";
+import { FileCode2, FolderOpen, LoaderCircle, Paperclip, TerminalSquare, X } from "./icons";
 import type { DraftFile, SlashCommandInfo } from "../../../src/types";
 import { api } from "./store";
 import { resolveLink } from "./lib/links";
@@ -30,7 +30,26 @@ class FileReference extends DecoratorNode<ReactNode> {
 
 function FileChip({editor,nodeKey,path}:{editor:LexicalEditor;nodeKey:NodeKey;path:string}) {
   const [editing,setEditing]=useState(false);
-  const label=t("编辑文件路径：{0}",path);
+  const label=t("编辑文件路径：{0}",path),preview=t("预览文件：{0}",path);
+  const name=path.split("/").at(-1)||path;
+  const [tip,setTip]=useState<{anchor:HTMLButtonElement;text:ReactNode}>();
+  const tooltip=useRef<HTMLDivElement>(null);
+  const dismiss=()=>setTip(undefined);
+  const hint=(text:ReactNode)=>({
+    onPointerEnter:(e:React.PointerEvent<HTMLButtonElement>)=>{if(e.pointerType!=="touch")setTip({anchor:e.currentTarget,text});},
+    onFocus:(e:React.FocusEvent<HTMLButtonElement>)=>{if(e.currentTarget.matches(":focus-visible"))setTip({anchor:e.currentTarget,text});},
+    onPointerLeave:dismiss,onPointerDown:dismiss,onBlur:dismiss
+  });
+  useLayoutEffect(()=>{
+    const el=tooltip.current;
+    if(!tip||!el)return;
+    const rect=tip.anchor.getBoundingClientRect(),{offsetWidth:w,offsetHeight:h}=el;
+    el.style.left=Math.max(8,Math.min(rect.left+(rect.width-w)/2,innerWidth-w-8))+"px";
+    el.style.top=Math.max(8,rect.top>=h+16?rect.top-h-8:Math.min(rect.bottom+8,innerHeight-h-8))+"px";
+    const controller=new AbortController();
+    for(const event of ["scroll","resize","keydown"])window.addEventListener(event,dismiss,{capture:true,signal:controller.signal});
+    return ()=>controller.abort();
+  },[tip]);
   const stop=(e:React.SyntheticEvent)=>e.stopPropagation();
   if(editing)return <input autoFocus aria-label={label} defaultValue={path} size={Math.max(16,path.length)} spellCheck={false}
     onFocus={e=>e.currentTarget.setSelectionRange(path.length,path.length)}
@@ -50,8 +69,9 @@ function FileChip({editor,nodeKey,path}:{editor:LexicalEditor;nodeKey:NodeKey;pa
       },{tag:HISTORY_PUSH_TAG,discrete:true});
     }}/>;
   return <>
-    <button type="button" className={css.fileReferencePreview} title={t("预览文件：{0}",path)} aria-label={t("预览文件：{0}",path)} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path}}))}><FileCode2 size={14}/></button>
-    <button type="button" className={css.fileReferenceName} title={path} aria-label={label} disabled={!editor.isEditable()} onMouseDown={event=>event.preventDefault()} onClick={()=>setEditing(true)}><span>{path.split("/").at(-1)||path}</span></button>
+    <button type="button" className={css.fileReferencePreview} {...hint(preview)} aria-label={preview} onClick={()=>window.dispatchEvent(new CustomEvent("pi-request-files",{detail:{path}}))}><Paperclip size={15}/></button>
+    <button type="button" className={css.fileReferenceName} {...hint(<>{path.slice(0,-name.length)}<strong>{name}</strong></>)} aria-label={label} disabled={!editor.isEditable()} onMouseDown={event=>event.preventDefault()} onClick={()=>setEditing(true)}><span>{name}</span></button>
+    {tip&&createPortal(<div ref={tooltip} role="tooltip" className={css.filePathTooltip}>{tip.text}</div>,document.body)}
     <button type="button" className={css.fileReferenceRemove} aria-label={t("移除文件引用：{0}",path)} disabled={!editor.isEditable()} onClick={()=>{if(editor.isEditable())editor.update(()=>{$getNodeByKey(nodeKey)?.remove();});}}><X size={12}/></button>
   </>;
 }

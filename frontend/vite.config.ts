@@ -11,6 +11,7 @@ for (const folder of ["cmaps", "standard_fonts", "wasm"]) {
 
 // https://vitejs.dev/config/
 export default defineConfig({
+  base: "./",
   root: fileURLToPath(new URL(".", import.meta.url)),
   resolve: { alias: { "@": fileURLToPath(new URL("./src/web", import.meta.url)) } },
   optimizeDeps: { include: ["xlsx", "xlsx/dist/cpexcel"] },

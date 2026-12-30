@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { createServer, type IncomingMessage } from "node:http";
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, scryptSync } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createReadStream, mkdirSync, watch } from "node:fs";
+import { createGzip } from "node:zlib";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { isIP, isIPv6, type AddressInfo } from "node:net";
@@ -11,7 +12,8 @@ import { resolve, extname, sep, dirname } from "node:path";
 import { openExternal } from "./browser.ts";
 import {attachTerminals} from "./terminals.ts";
 import { Runtime } from "./runtime.ts";
-import { api, json } from "./api.ts";
+import { api, body, json } from "./api.ts";
+import { Mobile, matches } from "./mobile.ts";
 import { inside, safeError, sessionRoot } from "./storage.ts";
 import { parseArgs } from "node:util";
 import { installSessionTiming } from "./session-timing.ts";
@@ -56,23 +58,22 @@ function authority(address: string) {
   return `${isIPv6(address) ? `[${address}]` : address}${port === 80 ? "" : `:${port}`}`;
 }
 function requestOrigin(req: IncomingMessage) {
+  const remote=mobile.origin(req);
+  if(remote!==undefined)return remote;
   const requested = req.headers.host, local = req.socket.localAddress;
   if (local && (requested === authority(local) || ((local === "127.0.0.1" || local === "::1") && requested === authority("localhost")))) return `http://${requested}`;
 }
 function trusted(req: IncomingMessage, origin: string, navigation = false) {
   return (!req.headers.origin || req.headers.origin === origin) && (req.headers["sec-fetch-site"] !== "cross-site" || navigation);
 }
-function matches(value: string | null | undefined, expected: string) {
-  if (!value) return false;
-  const bytes = Buffer.from(value), expectedBytes = Buffer.from(expected);
-  return bytes.length === expectedBytes.length && timingSafeEqual(bytes, expectedBytes);
-}
 function sessionCookie(origin: string) {
   return createHmac("sha256", sessionKey).update(origin).digest("base64url");
 }
 function authenticated(req: IncomingMessage, origin: string) {
-  const prefix = `pi-desk-${port}=`;
+  const remote=origin.startsWith("https:");
+  const prefix = (remote?mobile.cookie:`pi-desk-${port}`)+"=";
   const cookie = req.headers.cookie?.split(";").map(value => value.trim()).find(value => value.startsWith(prefix));
+  if(remote)return !!cookie&&mobile.authenticate(req,cookie.slice(prefix.length));
   return matches(cookie?.slice(prefix.length), sessionCookie(origin));
 }
 const server = createServer(async (req, res) => {
@@ -82,12 +83,25 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", origin);
     if (url.origin !== origin) { res.writeHead(400).end(); return; }
+    const remote=origin.startsWith("https:");
     const navigation = req.method === "GET" && req.headers["sec-fetch-mode"] === "navigate" && req.headers["sec-fetch-dest"] === "document" && !url.pathname.startsWith("/api/");
     // Sandboxed previews use their own unguessable URL instead of browser cookies.
     const previewRequest = url.pathname.startsWith("/preview/") && ["GET", "HEAD"].includes(req.method || "");
-    if (!previewRequest) {
+    if (!previewRequest || remote && req.headers.origin!=="null" && req.headers["sec-fetch-site"]!=="cross-site") {
       if (!trusted(req, origin, navigation)) { json(res, { error: "只允许同源访问" }, 403); return; }
-      const exchange = req.method === "GET" && url.pathname === "/" && url.searchParams.has("secret");
+      if(remote&&req.method==="POST"&&url.pathname==="/api/login"){
+        const {secret,device}=await body(req);
+        const name=typeof device==="string"?device:"";
+        const auth=sessionCookie(origin+"#"+String(secret));
+        const info=mobile.login(secret,name,auth);
+        if(!info){json(res,{error:"链接已失效，请重新扫码"},401);return;}
+        if(name){
+          const age=info.expires?Math.ceil((info.expires-Date.now())/1000):34560000;
+          res.setHeader("Set-Cookie",`${mobile.cookie}=${auth}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=${age}`);
+        }
+        json(res,{...info,language:runtime.store.state.preferences.language});return;
+      }
+      const exchange = !remote && req.method === "GET" && url.pathname === "/" && url.searchParams.has("secret");
       if (exchange && (!req.headers["sec-fetch-dest"] || navigation) && matches(url.searchParams.get("secret"), launchSecret)) {
         url.searchParams.delete("secret");
         res.writeHead(303, {
@@ -96,7 +110,8 @@ const server = createServer(async (req, res) => {
         }).end();
         return;
       }
-      if (exchange || !authenticated(req, origin)) { json(res, { error: "访问口令无效或会话已失效，请打开启动时输出的完整链接" }, 401); return; }
+      const loginPage=remote&&req.method==="GET"&&(url.pathname==="/"||/^\/assets\/[\w.-]+$/.test(url.pathname));
+      if (!loginPage&&(exchange || !authenticated(req, origin))) { json(res, { error: "访问口令无效或会话已失效，请打开启动时输出的完整链接" }, 401); return; }
     }
     if(url.pathname.startsWith("/preview/")){
       const [, ,token,...parts]=url.pathname.split("/"),file=runtime.htmlPreviews.get(token);if(!file||!["GET","HEAD"].includes(req.method||"")){res.writeHead(404).end();return;}
@@ -106,17 +121,29 @@ const server = createServer(async (req, res) => {
       if(req.method==="HEAD")res.end();else await pipeline(createReadStream(target),res);
       return;
     }
-    if (url.pathname.startsWith("/api/")) { await api(runtime, req, res, url); return; }
-    if (vite) { vite.middlewares(req, res); return; }
+    if (url.pathname==="/api/mobile" && (req.method==="GET"||req.method==="POST")) {
+      if(req.method==="POST")await mobile.update(await body(req));
+      json(res,mobile.status());return;
+    }
+    if (url.pathname.startsWith("/api/")) { await api(runtime, req, res, url,remote); return; }
+    if (vite&&!remote) { vite.middlewares(req, res); return; }
     if (!["GET", "HEAD"].includes(req.method || "")) { res.writeHead(405).end(); return; }
     const path = resolve(root, "." + decodeURIComponent(url.pathname));
     if (path !== root && !path.startsWith(root + sep)) { res.writeHead(403).end(); return; }
     const target = extname(path) ? path : resolve(root, "index.html");
     res.setHeader("Content-Security-Policy", `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ${origin.replace(/^http/, "ws")}; frame-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'`);
     res.setHeader("Content-Type", mime[extname(target)] || "application/octet-stream");
+    if(remote&&url.pathname.startsWith("/assets/")){
+      res.setHeader("Cache-Control","private, max-age=31536000, immutable");
+      if(/\bgzip\b/.test(req.headers["accept-encoding"]||"")&&/\.(js|css|svg)$/.test(target)){
+        res.setHeader("Content-Encoding","gzip");res.setHeader("Vary","Accept-Encoding");
+        await pipeline(createReadStream(target),createGzip(),res);return;
+      }
+    }
     res.end(await readFile(target));
   } catch (error) { if (!res.headersSent) json(res, { error: safeError(error) }, 400); else res.end(); }
 });
+const mobile = new Mobile(server);
 const closeTerminals = attachTerminals(server, runtime, req => {
   const origin = requestOrigin(req);
   return Boolean(origin && trusted(req, origin) && authenticated(req, origin));
@@ -125,6 +152,7 @@ server.listen({ port, host, ipv6Only: isIPv6(host) }, () => {
   const bound = server.address() as AddressInfo;
   port = bound.port;
   runtime.resumeGoals();
+  mobile.start();
   if (desktop) {
     const origin = "http://" + authority(bound.address);
     if (process.connected) process.send?.({ origin, cookie: sessionCookie(origin) });
@@ -148,6 +176,7 @@ function shutdown() {
     sessionWatcher.close();
     clearTimeout(syncTimer);
     closeTerminals();
+    mobile.close();
     await runtime.shutdown();
     await vite?.close();
     server.close();

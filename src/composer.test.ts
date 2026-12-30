@@ -594,7 +594,12 @@ test("composer: project file search, references, file paste, reasoning sync and 
   const chip=editor.getByRole("button",{name:"编辑文件路径：/project/sliver",exact:true});
   const longLabel=editor.getByRole("button",{name:`编辑文件路径：${longPath}`,exact:true}).locator("span");
   assert.equal(await longLabel.textContent(),"ARTEX");
-  assert.equal(await longLabel.locator("..").getAttribute("title"),longPath,"the compact reference keeps its full path");
+  assert.equal(await longLabel.locator("..").getAttribute("title"),null);
+  await longLabel.hover();
+  const pathTip=page.getByRole("tooltip");
+  assert.equal(await pathTip.textContent(),longPath);
+  assert.ok(await pathTip.evaluate(el=>{const box=el.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth&&el.scrollWidth<=el.clientWidth;}));
+  await page.keyboard.press("Escape");await pathTip.waitFor({state:"detached"});
   await page.setViewportSize({width:1280,height:900});
   await chip.click();await page.keyboard.type("-new");
   await longLabel.click();
@@ -760,6 +765,12 @@ test("composer: project file search, references, file paste, reasoning sync and 
     else if(scenario==="delegate"){
       const pending=page.getByRole("region",{name:"待回复",exact:true});
       await pending.getByRole("button",{name:/请选择实现方式/}).waitFor();
+      await page.getByRole("button",{name:/^任务中心/}).click();
+      const center=page.getByRole("region",{name:"任务中心"});
+      await center.getByRole("button",{name:/^待处理/}).click();
+      await center.getByRole("searchbox").fill("请选择实现方式");
+      await center.getByRole("button",{name:/请选择实现方式/}).click();
+      await card.locator("h3:focus").waitFor();
       await page.getByRole("region",{name:"工作区会话"}).getByTitle("new-session-fixture · 分支",{exact:true}).first().click();
       await card.waitFor({state:"detached"});
       await pending.getByRole("button",{name:/请选择实现方式/}).click();

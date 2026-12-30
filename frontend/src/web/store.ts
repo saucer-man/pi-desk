@@ -3,12 +3,25 @@ import { useRef, useSyncExternalStore } from "react";
 import type { BrowserCapture, DraftFile, DraftImage, State, SessionSnapshot, SessionConfiguration, ServerEvent, ChatMessage, TraceEntry, UiRequest, ModelInfo, ExecutionState, OAuthState } from "../../../src/types";
 
 type ShowHistory = (messages:ChatMessage[],transcript?:SessionSnapshot["transcript"]) => void;
+export const base=typeof location==="undefined"?"":location.pathname.match(/^\/d\/[a-f0-9]{32}(?=\/)/)?.[0]||"";
 export async function api<T = unknown>(path: string, data?: unknown, method = data === undefined ? "GET" : "POST", signal?:AbortSignal, {prefix,showHistory}:{prefix?:SessionSnapshot["transcript"];showHistory?:ShowHistory}={}): Promise<T> {
   const headers:HeadersInit = {};
   if (data !== undefined) headers["Content-Type"]="application/json";
   if (prefix) headers["X-Pi-Desk-Transcript"]=prefix.version+":"+prefix.length;
   else if (showHistory) headers.Accept="application/x-ndjson";
-  const res = await fetch("/api" + path, { method, signal, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  const requestBody=data === undefined ? undefined : JSON.stringify(data), retryable=Boolean(base)&&(method==="GET"||path==="/login"||/\/(?:attach|preview|read)$/.test(path));
+  let res:Response|undefined;
+  for(let attempt=0;;attempt++){
+    try{
+      res=await fetch(base+"/api" + path, { method, signal, headers, body:requestBody });
+      if(!retryable||![502,503,504].includes(res.status)||attempt>=4)break;
+    }catch(error){
+      if(!retryable||signal?.aborted||attempt>=4)throw error;
+    }
+    await new Promise(resolve=>setTimeout(resolve,500*2**attempt));
+  }
+  if(!res)throw Error("请求失败");
+  if (res.status===401&&base&&path!=="/login")location.reload();
   if (showHistory && res.ok && res.headers.get("Content-Type")==="application/x-ndjson") return readTranscript(res,showHistory) as Promise<T>;
   const body = await res.json(); if (!res.ok) throw Object.assign(new Error(body.error ? t(body.error) : `HTTP ${res.status}`),{status:res.status,uncertain:body.uncertain}); return body;
 }
@@ -38,7 +51,7 @@ interface AppState {
   applications?: {id:string;name:string;icon?:string}[];
   submissions: LocalSubmission[];
   code: CodePreferences; setCode: (update: Partial<CodePreferences>) => void;
-  state?: State; activeId: string; workspaceId: string; page: "workbench" | "trajectory"; connected: boolean; promptRevision?: number;
+  state?: State; activeId: string; workspaceId: string; page: "workbench" | "trajectory" | "tasks"; connected: boolean; promptRevision?: number;
   snapshot?: SessionSnapshot; history?: ChatMessage[]; loading: boolean; error: string; catalog?: Catalog; traces: Record<string, TraceEntry[]>;
   modelsLoading:boolean; modelsError:string; configuration?:SessionConfiguration & {sessionId:string};
   subagentId:string; subagentSnapshot?:SessionSnapshot;
@@ -47,7 +60,7 @@ interface AppState {
   browserCapture?: BrowserCapture & { sessionId: string; workspaceId: string };
   requests: UiRequest[]; subagentProgress: Record<string, string | undefined>; auth?: OAuthState;
   select: (id: string, mode?: HistoryMode) => Promise<void>; refresh: () => Promise<void>; loadModels: (refresh?: boolean) => Promise<void>;
-  setPage: (page: "workbench" | "trajectory") => void; fail: (error: unknown) => void;
+  setPage: (page: AppState["page"]) => void; fail: (error: unknown) => void;
   receive: (event: ServerEvent) => void;
 }
 type Update = Partial<AppState> | ((state: AppState) => Partial<AppState>);
@@ -150,6 +163,7 @@ function restoreMessages(next:SessionSnapshot, previous?:Transcript, offset=0) {
 function requestSnapshot(id:string,signal:AbortSignal,prefix?:Transcript["transcript"],showHistory?:ShowHistory) {
   return api<SessionSnapshot & {offset?:number}>(`/sessions/${id}`,undefined,"GET",signal,{prefix,showHistory});
 }
+const loadTimeout=base?60000:15000;
 const loadError=(error:unknown,timeoutMessage:string)=>error instanceof DOMException&&error.name==="TimeoutError"?new Error(timeoutMessage):error;
 let state: AppState = ({
   submissions: [],
@@ -158,7 +172,7 @@ let state: AppState = ({
   setCode: update => { const code = { ...get().code, ...update }; localStorage.setItem("pi-desk.code", JSON.stringify(code)); set({ code }); },
   activeId: "", subagentId:"", workspaceId: "", page: localStorage.getItem("pi-desk.page")==="trajectory"?"trajectory":"workbench", connected: false, loading: false, history:undefined, error: "", traces: {}, requests: [], subagentProgress: {},
   fail: error => set({ error: error instanceof Error ? error.message : String(error) }),
-  setPage: page => { localStorage.setItem("pi-desk.page",page);set({ page }); },
+  setPage: page => { if(page!=="tasks")localStorage.setItem("pi-desk.page",page);set({ page }); },
   select: async (id, mode) => {
     let record = get().state?.sessions.find(r => r.id === id);const subagentId=record?.parentId?id:"";
     while(record?.parentId){const parent=get().state?.sessions.find(r=>r.id===record!.parentId);if(!parent)break;record=parent;}
@@ -170,7 +184,7 @@ let state: AppState = ({
     const revision=++snapshotRevision;
     selection?.controller.abort();modelsController?.abort();
     const current={id,controller:new AbortController()};selection=current;
-    const signal=AbortSignal.any([current.controller.signal,AbortSignal.timeout(15000)]);
+    const signal=AbortSignal.any([current.controller.signal,AbortSignal.timeout(loadTimeout)]);
     let previous = id === get().activeId ? get().snapshot : recentHistory.get(id);
     const history = previous?.messages ?? (id===get().activeId ? get().history : undefined);
     recentHistory.delete(id);
@@ -216,7 +230,7 @@ let state: AppState = ({
   },
   refresh: async () => {
     const id=get().activeId;
-    const signal=AbortSignal.timeout(15000);
+    const signal=AbortSignal.timeout(loadTimeout);
     const state=await api<State>("/state",undefined,"GET",signal).catch(error=>{throw loadError(error,t("会话列表刷新超时，请重试。"));});
     set({state});
     if(!id||get().activeId!==id)return;
@@ -232,7 +246,7 @@ let state: AppState = ({
     modelsController?.abort();const controller=modelsController=new AbortController();
     const id=get().state?.sessions.some(r=>r.id===get().activeId)?get().activeId:"",workspaceId=get().workspaceId,context=id||workspaceId;
     set({modelsLoading:true,modelsError:""});
-    try{const catalog=await api<Catalog>("/models"+(context?`?${id?"sessionId":"workspaceId"}=${encodeURIComponent(context)}`:"")+(refresh?(context?"&":"?")+"refresh=1":""),undefined,"GET",AbortSignal.any([controller.signal,AbortSignal.timeout(15000)]));if(!controller.signal.aborted&&workspaceId===get().workspaceId)set({catalog});}
+    try{const catalog=await api<Catalog>("/models"+(context?`?${id?"sessionId":"workspaceId"}=${encodeURIComponent(context)}`:"")+(refresh?(context?"&":"?")+"refresh=1":""),undefined,"GET",AbortSignal.any([controller.signal,AbortSignal.timeout(loadTimeout)]));if(!controller.signal.aborted&&workspaceId===get().workspaceId)set({catalog});}
     catch(error){if(controller.signal.aborted)return;const failure=loadError(error,t("模型列表加载超时，请重试。"));set({modelsError:failure instanceof Error?failure.message:String(failure)});throw failure;}
     finally{if(modelsController===controller){modelsController=undefined;set({modelsLoading:false});}}
   },
@@ -348,6 +362,15 @@ export const useApp = Object.assign(function useApp<T=AppState>(select:(state:Ap
 }, { getState: get, setState: set, subscribe });
 export function connect() {
   let events: EventSource | undefined, subscription = "";
+  let timer:ReturnType<typeof setTimeout>,watchdog:ReturnType<typeof setTimeout>,failures=0,reconnecting=false,retryPending=false;
+  const restart=()=>{retryPending=false;clearTimeout(timer);clearTimeout(watchdog);events?.close();events=undefined;open();};
+  const retry=()=>{
+    if(retryPending)return;
+    retryPending=true;clearTimeout(timer);clearTimeout(watchdog);events?.close();reconnecting=true;
+    timer=setTimeout(restart,Math.min(15000,1000*2**failures++));
+    set({connected:false});
+  };
+  const visible=()=>{if(!document.hidden&&!get().connected)restart();};
   const navigate = () => {
     const { state, activeId, subagentId } = get();
     const id = sessionIdFromUrl();
@@ -361,14 +384,15 @@ export function connect() {
   };
   const open = () => {
     const { activeId, subagentId } = get();
-    const query = new URLSearchParams([["sessionId", activeId], ["sessionId", subagentId], ["delta","1"]]).toString();
+    const query = new URLSearchParams([["sessionId", activeId], ["sessionId", subagentId], ["delta","1"], ["heartbeat","1"]]).toString();
     if (events && subscription === query) return;
     subscription = query; events?.close();
-    const source = events = new EventSource("/api/events?" + query);
+    const source = events = new EventSource(base+"/api/events?" + query);
     const snapshots = new Map<string,SessionSnapshot>(), partials = new Map<string,ChatMessage>();
-    let reconnecting=false;
     source.onopen = () => {
       if (events !== source) return;
+      failures=0;retryPending=false;clearTimeout(timer);clearTimeout(watchdog);
+      watchdog=setTimeout(retry,45000);
       set({connected:true});
       if (reconnecting) {
         const {state,activeId,loading}=get();
@@ -379,6 +403,7 @@ export function connect() {
     };
     source.onmessage = message => {
       if (events !== source) return;
+      clearTimeout(watchdog);watchdog=setTimeout(retry,45000);
       try {
         const event = JSON.parse(message.data) as ServerEvent & {offset?:number}, id=event.sessionId;
         if (id && event.type==="snapshot") {
@@ -405,9 +430,21 @@ export function connect() {
         void get().refresh().catch(get().fail);
       }
     };
-    source.onerror = () => { if (events === source) {snapshots.clear();partials.clear();reconnecting=true;set({ connected: false });} };
+    source.onerror = () => { if (events === source) {snapshots.clear();partials.clear();retry();} };
   };
-  if (typeof window !== "undefined") window.addEventListener("popstate", navigate);
+  if (typeof window !== "undefined"){
+    window.addEventListener("online",restart);
+    window.addEventListener("popstate",navigate);
+    document.addEventListener("visibilitychange",visible);
+  }
   listeners.add(open); open();
-  return () => { if (typeof window !== "undefined") window.removeEventListener("popstate", navigate); listeners.delete(open); events?.close(); events = undefined; };
+  return () => {
+    clearTimeout(timer);clearTimeout(watchdog);retryPending=true;
+    if(typeof window!=="undefined"){
+      window.removeEventListener("popstate",navigate);
+      window.removeEventListener("online",restart);
+      document.removeEventListener("visibilitychange",visible);
+    }
+    listeners.delete(open); events?.close(); events = undefined;
+  };
 }
