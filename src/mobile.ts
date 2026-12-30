@@ -154,7 +154,7 @@ export class Mobile {
         if(raw&&(!url||!["http:","https:"].includes(url.protocol)||url.pathname!=="/"||url.search||url.hash||url.username||url.password))throw Error("请输入完整的服务器地址，不要包含路径或密钥");
         const address=url?url.protocol+"//"+url.host:"";
         const key=address?String(data.key||"").trim()||(address===c.address?c.key:""):"";
-        if(address&&(!key||!/^[!-~]{1,512}$/.test(key)))throw Error("请填写服务器 Key");
+        if(address&&(!key||!/^[!-~]{24,512}$/.test(key)))throw Error("服务器 Key 至少需要 24 个可打印字符");
         if(!mobileMinutes.includes(Number(data.minutes)))throw Error("请选择有效期");
         const lan=String(data.lan||"");
         if(data.enabled&&!address&&!interfaces().includes(lan))throw Error("请选择可用的局域网地址");

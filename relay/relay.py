@@ -21,6 +21,10 @@ from urllib.parse import urlsplit
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_BODY = 32 * 1024 * 1024
+MIN_KEY_LENGTH = 24
+REQUEST_TIMEOUT = 30
+WEBSOCKET_TIMEOUT = 180
+HEARTBEAT_INTERVAL = 20
 
 
 def json_bytes(value: dict) -> bytes:
@@ -95,6 +99,36 @@ class WebSocket:
             self.sock.close()
         except OSError:
             pass
+
+
+class RelayServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, address, handler, max_connections: int):
+        super().__init__(address, handler)
+        self.connection_slots = threading.BoundedSemaphore(max_connections)
+
+    def process_request(self, request, client_address):
+        if not self.connection_slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                request.close()
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
 
 
 class BrowserChannel:
@@ -191,6 +225,10 @@ class RelayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PiDeskRelay/1"
 
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT)
+
     @property
     def state(self) -> RelayState:
         return self.server.relay_state  # type: ignore[attr-defined]
@@ -226,6 +264,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", websocket_accept(key))
         self.end_headers()
+        self.connection.settimeout(WEBSOCKET_TIMEOUT)
         return WebSocket(self.connection)
 
     def _desktop(self, desk_id: str) -> None:
@@ -236,6 +275,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             ws = self._upgrade()
             connection = DeskConnection(ws)
             self.state.replace(desk_id, connection)
+            stopping = threading.Event()
+            heartbeat = threading.Thread(target=self._heartbeat, args=(ws, stopping), daemon=True)
+            heartbeat.start()
             while True:
                 frame = ws.recv()
                 if frame is None:
@@ -250,6 +292,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError, json.JSONDecodeError) as error:
             print(f"desktop connection ended: {error}", flush=True)
         finally:
+            if 'stopping' in locals():
+                stopping.set()
             if 'connection' in locals():
                 connection.close()
                 self.state.remove(desk_id, connection)
@@ -257,6 +301,14 @@ class RelayHandler(BaseHTTPRequestHandler):
     def _bearer(self) -> str:
         value = self.headers.get("Authorization", "")
         return value[7:] if value.startswith("Bearer ") else ""
+
+    @staticmethod
+    def _heartbeat(ws: WebSocket, stopping: threading.Event) -> None:
+        while not stopping.wait(HEARTBEAT_INTERVAL):
+            try:
+                ws.send(9)
+            except OSError:
+                return
 
     def _desk_path(self) -> tuple[str, str] | None:
         parts = urlsplit(self.path).path.split("/", 3)
@@ -341,8 +393,13 @@ class RelayHandler(BaseHTTPRequestHandler):
             cid = secrets.token_urlsafe(12)
             channel = BrowserChannel(browser, connection, cid)
             connection.channels[cid] = channel
+            stopping = threading.Event()
+            heartbeat = threading.Thread(target=self._heartbeat, args=(browser, stopping), daemon=True)
+            heartbeat.start()
+            headers = clean_headers(self.headers)
+            headers["x-forwarded-proto"] = self.headers.get("X-Forwarded-Proto", "http")
             connection.send({"type": "ws.open", "cid": cid, "path": path,
-                             "headers": clean_headers(self.headers)})
+                             "headers": headers})
             while True:
                 frame = browser.recv()
                 if frame is None:
@@ -360,6 +417,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"browser channel ended: {error}", flush=True)
         finally:
+            if 'stopping' in locals():
+                stopping.set()
             connection.channels.pop(cid, None) if 'connection' in locals() else None
             try:
                 browser.close()
@@ -372,10 +431,13 @@ def main() -> None:
     parser.add_argument("--host", default=os.getenv("HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "50000")))
     parser.add_argument("--key", default=os.getenv("PI_RELAY_KEY", ""))
+    parser.add_argument("--max-connections", type=int, default=int(os.getenv("PI_RELAY_MAX_CONNECTIONS", "256")))
     args = parser.parse_args()
-    if not args.key or any(ord(char) < 33 or ord(char) > 126 for char in args.key):
-        parser.error("--key or PI_RELAY_KEY must be printable and non-empty")
-    server = ThreadingHTTPServer((args.host, args.port), RelayHandler)
+    if len(args.key) < MIN_KEY_LENGTH or any(ord(char) < 33 or ord(char) > 126 for char in args.key):
+        parser.error(f"--key or PI_RELAY_KEY must contain at least {MIN_KEY_LENGTH} printable ASCII characters")
+    if args.max_connections < 1:
+        parser.error("--max-connections must be positive")
+    server = RelayServer((args.host, args.port), RelayHandler, args.max_connections)
     server.relay_state = RelayState(args.key)  # type: ignore[attr-defined]
     print(f"Pi Desk relay listening on http://{args.host}:{args.port}", flush=True)
     try:

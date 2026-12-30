@@ -28,6 +28,7 @@ python3 relay.py
 ```
 
 `PI_RELAY_KEY` 需要和 Pi Desk 远程访问设置中的服务器 Key 完全一致。
+服务器 Key 至少需要 24 个可打印 ASCII 字符，建议使用上面的随机生成命令。
 
 ## Pi Desk 设置
 
@@ -58,10 +59,13 @@ sudo ufw allow 50000/tcp
 docker run -d --name pi-desk-relay --restart unless-stopped \
   -p 50000:50000 \
   -e PI_RELAY_KEY='replace-with-a-long-random-key' \
+  -e PI_RELAY_MAX_CONNECTIONS=256 \
   -v "$PWD/relay.py:/relay.py:ro" \
   python:3.12-alpine \
   python /relay.py --host 0.0.0.0 --port 50000
 ```
+
+默认最多保持 256 个并发连接，可以通过 `--max-connections` 或 `PI_RELAY_MAX_CONNECTIONS` 调整。HTTP 请求头和请求体读取超时为 30 秒，WebSocket 空闲超时为 180 秒。中继会定期发送 WebSocket ping，正常连接会自动保持。
 
 ## 安全提示
 
