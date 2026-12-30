@@ -47,23 +47,7 @@ npx https://github.com/saucer-man/pi-desk/releases/latest/download/pi-desk.tgz w
 
 ### 自托管中继
 
-中继是根目录的单文件 `relay.py`，只依赖 Python 3.9 及以上版本的标准库。复制这个文件到服务器后直接运行即可，不需要 Node.js、npm、证书、CDN 或 Nginx。
-
-```sh
-python3 relay.py --host 0.0.0.0 --port 50000 --key "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-```
-
-也可以使用环境变量启动。`PI_RELAY_KEY` 需要和 Pi Desk 设置中的服务器 Key 完全一致。
-
-```sh
-PI_RELAY_KEY='replace-with-a-long-random-key' PORT=50000 python3 relay.py
-```
-
-然后在 Pi Desk 的远程访问设置中填入 `http://服务器地址:50000` 和相同的 Key。中继只接受 `/connect/<desk-id>` 的电脑 WebSocket，以及 `/d/<desk-id>/...` 的网页请求和终端 WebSocket。它不提供静态网页、不缓存构建文件、不保存任务数据。电脑离线时返回 503，重新连接后浏览器会自动重试。
-
-服务器需要在云安全组或主机防火墙中放行 TCP 50000。例如使用 UFW 时执行 `sudo ufw allow 50000/tcp`。如果使用其他端口，把命令和 Pi Desk 地址中的 `50000` 一起替换即可。
-
-这是明文 HTTP 和 `ws://` 部署，登录口令、文件内容和命令会经过网络传输。请在可信局域网、VPN 或其他受控网络中使用，并在服务器防火墙中只开放需要的端口。需要公网加密时可在网络边界自行增加 TLS，但 Pi Desk 不再强制要求 HTTPS 或 WSS。
+中继代码和完整部署教程已集中在 [`relay/`](relay/) 目录，详见 [`relay/README.md`](relay/README.md)。
 
 ## 发布 Release
 
