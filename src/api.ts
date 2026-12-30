@@ -534,6 +534,16 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
       }
       if (data.pinned !== undefined) w.pinned = data.pinned;
       if (data.trusted === true) w.trusted = true;
+      if (data.agent !== undefined) {
+        if (!data.agent || typeof data.agent !== "object" || Array.isArray(data.agent)) throw Error("Agent 配置无效");
+        const value = data.agent as Record<string, unknown>, previous = w.agent || {}, next: Workspace["agent"] = { ...previous };
+        if (value.mode !== undefined) { next.mode = value.mode === null ? undefined : runtime.resolveMode(text(value.mode)).id; }
+        if (value.roleId !== undefined) { next.roleId = value.roleId === null ? undefined : runtime.resolveRoleId(value.roleId); }
+        if (value.model !== undefined) { const model = value.model === null ? "" : text(value.model, 300).trim(); next.model = model || undefined; }
+        if (value.thinking !== undefined) { const thinking = value.thinking === null ? "" : text(value.thinking, 20); if (thinking && !["off","minimal","low","medium","high","xhigh","max"].includes(thinking)) throw Error("无效思考强度"); next.thinking = thinking || undefined; }
+        if (value.instructions !== undefined) { const instructions = value.instructions === null ? "" : text(value.instructions, 64 * 1024).trim(); next.instructions = instructions || undefined; }
+        w.agent = Object.keys(next).length ? next : undefined;
+      }
       runtime.changed(); json(res, w); return;
     }
     if (id && (!action && method === "DELETE" || action === "remove" && method === "POST")) {
@@ -609,6 +619,15 @@ export async function api(runtime: Runtime, req: IncomingMessage, res: ServerRes
         await file.close();
       }
       return;
+    }
+    if (action === "share" && method === "GET") {
+      const snapshot = await runtime.snapshot(id);
+      const escape = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]!));
+      const textOf = (message: ChatMessage) => typeof message.content === "string" ? message.content : message.content.filter(part => part.type === "text").map(part => part.text || "").join("\n");
+      const body = snapshot.messages.filter(message => message.role === "user" || message.role === "assistant").map(message => `<article><h2>${escape(message.role === "user" ? "用户" : "Pi")}</h2><pre>${escape(textOf(message))}</pre></article>`).join("\n");
+      const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(record.title)}</title><style>body{max-width:860px;margin:40px auto;padding:0 20px;font:15px/1.6 system-ui;color:#202124;background:#fff}h1{font-size:24px}article{padding:16px 0;border-top:1px solid #ddd}h2{font-size:13px;color:#666;margin:0 0 8px}pre{white-space:pre-wrap;margin:0;font:inherit}</style><h1>${escape(record.title)}</h1><p>Pi Desk · ${escape(new Date(record.createdAt).toLocaleString())}</p>${body}`;
+      res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Content-Disposition":`attachment; filename="pi-desk-share.html"`,"Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'"});
+      res.end(html); return;
     }
     if (action === "role" && method === "POST") { json(res, await runtime.selectRole(id, (await body(req)).roleId)); return; }
     if (!action && method === "DELETE") { json(res, await runtime.remove(id, url.searchParams.get("children") === "1")); return; }

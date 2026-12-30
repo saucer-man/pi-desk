@@ -40,7 +40,7 @@ export interface MobileStatus {
   connected:boolean; error?:string; link?:string; expires?:number; fingerprint?:string;
   devices:{id:string;name:string;expires:number;online:boolean}[];
 }
-export interface Workspace { id: string; name: string; path: string; trusted: boolean; hidden?:boolean; pinned?:boolean; archived?:boolean; remote?: {target:string;port?:number;identity?:string;configFingerprint?:string;hostFingerprint?:string;hostFingerprints?:string[];workspaceId?:string;connected?:boolean;error?:string;execution?:"local-sdk";historyImported?:boolean} }
+export interface Workspace { id: string; name: string; path: string; trusted: boolean; hidden?:boolean; pinned?:boolean; archived?:boolean; agent?: { mode?:Mode; roleId?:string; model?:string; thinking?:string; instructions?:string }; remote?: {target:string;port?:number;identity?:string;configFingerprint?:string;hostFingerprint?:string;hostFingerprints?:string[];workspaceId?:string;connected?:boolean;error?:string;execution?:"local-sdk";historyImported?:boolean} }
 export const maxRequestBytes = 32 * 1024 * 1024;
 export interface DraftFile { offset: number; path: string }
 export interface DraftImage { type: "image"; id: string; name: string; mimeType: string; cacheKey?: string; data?: string; missing?: boolean }

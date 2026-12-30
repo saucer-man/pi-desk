@@ -540,12 +540,14 @@ export class Runtime {
     }
   }
   create(workspaceId: string, mode: Mode = this.store.state.preferences.defaultModeId ?? "standard", extra: Partial<SessionRecord> = {}) {
-    this.resolveMode(extra.mode ?? mode);
     const w = this.store.state.workspaces.find(w => w.id === workspaceId);
     if (!w) throw new Error("工作区不存在");
+    const workspaceAgent = w.agent || {};
+    const selectedMode = extra.mode ?? workspaceAgent.mode ?? mode;
+    this.resolveMode(selectedMode);
     const now = new Date().toISOString(); const defaults = SettingsManager.create(w.remote ? join(deskDir,"ssh-workspaces",w.id) : w.path, agentDir).getSettings();
-    const record: SessionRecord = { id: randomUUID(), title: "新会话", workspaceId, archived: w.archived, cwd: w.path, mode, model: defaults.defaultProvider && defaults.defaultModel ? `${defaults.defaultProvider}/${defaults.defaultModel}` : undefined, depth: 0, draft: "", createdAt: now, updatedAt: now, status: "idle", ...extra };
-    if (!record.parentId && !record.scheduledTaskId && !("roleId" in extra)) record.roleId = this.store.state.preferences.defaultRoleId;
+    const record: SessionRecord = { id: randomUUID(), title: "新会话", workspaceId, archived: w.archived, cwd: w.path, mode: selectedMode, model: workspaceAgent.model || (defaults.defaultProvider && defaults.defaultModel ? `${defaults.defaultProvider}/${defaults.defaultModel}` : undefined), thinking: workspaceAgent.thinking, instructions: workspaceAgent.instructions, depth: 0, draft: "", createdAt: now, updatedAt: now, status: "idle", ...extra };
+    if (!record.parentId && !record.scheduledTaskId && !("roleId" in extra)) record.roleId = workspaceAgent.roleId ?? this.store.state.preferences.defaultRoleId;
     this.store.state.sessions.unshift(record);
     try { this.changed(record); }
     catch (error) {
