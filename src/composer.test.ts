@@ -161,6 +161,12 @@ test("composer: project file search, references, file paste, reasoning sync and 
   assert.equal(await page.getByRole("button",{name:/^移除 .*png$/}).count(),0);
   assert.equal(await editor.innerText(),"保留草稿");await page.getByRole("button",{name:"关闭提示"}).click();
 
+  await t.test("the mobile workbench fills the viewport",async()=>{
+    await page.setViewportSize({width:375,height:812});
+    assert.equal((await page.getByRole("main").boundingBox())!.width,375);
+    await page.setViewportSize({width:1280,height:900});
+  });
+
   await t.test("echo a send before session creation, preserve a rejected draft and reconcile identical sends",async()=>{
     const tab=await context.newPage(),requestCount=requests.length;
     const creation=Promise.withResolvers<void>(),receipt=Promise.withResolvers<void>();
@@ -205,6 +211,14 @@ test("composer: project file search, references, file paste, reasoning sync and 
       await turns.nth(1).getByText("回答已收到",{exact:true}).waitFor();
       assert.equal(await turns.count(),2,"separate identical sends remain separate turns");
       await tab.reload();await turns.nth(1).waitFor();assert.equal(await turns.count(),2);
+      await tab.setViewportSize({width:360,height:760});
+      for(const bar of [tab.getByRole("toolbar",{name:"回复操作"}).last(),tab.locator('[aria-label="会话用量统计"]')]){
+        await bar.locator("button").first().waitFor();
+        const centers=await bar.locator("button,time").evaluateAll(nodes=>nodes.map(node=>{
+          const box=node.getBoundingClientRect();return box.y+box.height/2;
+        }));
+        assert.ok(Math.max(...centers)-Math.min(...centers)<1,"mobile controls stay on one line");
+      }
     }finally{creation.resolve();receipt.resolve();await tab.close();if(id)await request("/sessions/"+id,undefined,"DELETE");requests.length=requestCount;}
   });
 

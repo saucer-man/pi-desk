@@ -123,7 +123,8 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname==="/api/mobile" && (req.method==="GET"||req.method==="POST")) {
       if(req.method==="POST")await mobile.update(await body(req));
-      json(res,mobile.status());return;
+      const localSettings=!remote&&url.searchParams.has("settings")&&["127.0.0.1","::1"].includes(req.socket.remoteAddress||"");
+      json(res,mobile.status(localSettings));return;
     }
     if (url.pathname.startsWith("/api/")) { await api(runtime, req, res, url,remote); return; }
     if (vite&&!remote) { vite.middlewares(req, res); return; }

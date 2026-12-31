@@ -1,12 +1,11 @@
 # Pi Desk
 
-Pi Desk是基于[PI SDK](https://pi.dev/)的开源agent，可与Pi CLI 共享会话，可在 Windows、macOS、Linux 和浏览器中运行。
-支持：
+Pi Desk是基于[PI SDK](https://pi.dev/)的开源agent，可与官方Pi CLI共享会话，可在 Windows、macOS、Linux 和浏览器中运行。支持：
 - mcp、skill、插件管理等agent常用功能
-- 角色定义：可自定义角色，等同于编辑system prompt
-- 模式定义：可自定义模式，每种模式都可以选择加载的插件、skill、mcp等，只加载所需的东西，减少上下文
+- 角色管理：可自定义角色，等同于编辑system prompt
+- 模式管理：可自定义模式，每种模式都可以选择加载的插件、skill、mcp等，只加载所需的东西，减少上下文
 - ssh remote：可设置ssh remote作为工作区来进行远程开发
-- 远程访问：支持手机端远程访问，如需公网访问，需要公网服务器部署专有delay服务
+- 远程访问：支持手机端局域网访问，如需公网访问，需要公网服务器部署专有 relay 服务
 
 ![界面预览1](docs/screenshots/readme-home.png)
 

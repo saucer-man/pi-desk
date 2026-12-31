@@ -18,7 +18,7 @@ export function matches(value: unknown, expected: string) {
 const file=join(deskDir,"mobile.json");
 const token=()=>randomBytes(32).toString("base64url");
 const hash=(value:string)=>createHash("sha256").update(value).digest("hex");
-type Device={id:string;name:string;digest:string;expires:number;full:true};
+type Device={id:string;name:string;digest:string;expires:number;lastSeen?:number;full:true};
 type Config={id:string;enabled:boolean;address:string;key:string;minutes:number;lan:string;port:number;
   devices:Device[];invite?:{secret:string;expires:number}};
 function interfaces(){
@@ -55,7 +55,10 @@ export class Mobile {
   private retry?:NodeJS.Timeout;
   private fingerprint?:string;
   private error?:string;
+  private log:MobileStatus["log"]=[];
+  private probe?:NodeJS.Timeout;
   private seen=new Map<string,number>();
+  private seenTimer?:NodeJS.Timeout;
   private active=new Map<IncomingMessage["socket"],Device>();
   private failures=0;
   constructor(desk:Server){
@@ -96,7 +99,7 @@ export class Mobile {
     if(!c.enabled||!invite||!matches(secret,invite.secret)||invite.expires&&invite.expires<=Date.now())return;
     if(name){
       delete c.invite;
-      c.devices.push({id:randomBytes(12).toString("hex"),name:name.slice(0,50),digest:hash(auth),expires:invite.expires,full:true});
+      c.devices.push({id:randomBytes(12).toString("hex"),name:name.slice(0,50),digest:hash(auth),expires:invite.expires,lastSeen:Date.now(),full:true});
       this.save();
     }
     return {computer:hostname(),expires:invite.expires,relay:!!c.address};
@@ -106,6 +109,8 @@ export class Mobile {
     const device=this.config.devices.find(d=>d.digest===digest&&(!d.expires||d.expires>now));
     if(!device||!this.config.enabled)return false;
     this.seen.set(device.id,now);
+    device.lastSeen=now;
+    this.seenTimer??=setTimeout(()=>this.saveSeen(),15000).unref();
     const socket=req.socket;
     if(!this.active.has(socket)){
       this.active.set(socket,device);
@@ -122,32 +127,40 @@ export class Mobile {
     return true;
   }
 
+  private saveSeen(){
+    try{this.save();}catch(e){console.error(safeError(e));}
+  }
   private save(){
+    clearTimeout(this.seenTimer);this.seenTimer=undefined;
     const c=this.config;
     c.devices=c.devices.filter(d=>!d.expires||d.expires>Date.now());
     writeFileSync(file+".tmp",JSON.stringify(c),{mode:0o600});
     renameSync(file+".tmp",file);
   }
-  status():MobileStatus{
+  private record(message:string,error=false){
+    this.log=[...this.log.slice(-4),{time:Date.now(),message,error}];
+  }
+  status(showKey=false):MobileStatus{
     const {id,enabled,address,key,minutes,lan,port,devices,invite}=this.config,now=Date.now();
     const connected=Boolean(this.server?.listening||this.socket?.readyState===WebSocket.OPEN);
     const available=interfaces();
     const base=address||"https://"+lan+":"+port;
     return {enabled,address,minutes,lan:lan||available[0]||"",interfaces:available,savedKey:!!key,
+      key:showKey?key:undefined,log:this.log,verifying:!!this.probe||this.socket?.readyState===WebSocket.CONNECTING,
       connected,error:this.error,fingerprint:this.fingerprint,
       link:connected&&invite&&(!invite.expires||invite.expires>now)?base+"/d/"+id+"/#secret="+invite.secret:undefined,
       expires:invite?.expires,devices:devices.filter(d=>!d.expires||d.expires>now)
-        .map(({id,name,expires})=>({id,name,expires,online:connected&&(now-(this.seen.get(id)||0)<12000||[...this.active.values()].some(d=>d.id===id))}))};
+        .map(({id,name,expires,lastSeen})=>({id,name,expires,lastSeen,online:connected&&(now-(this.seen.get(id)||0)<12000||[...this.active.values()].some(d=>d.id===id))}))};
   }
   update(data:Record<string,unknown>){
     return serial(file,async()=>{
       const c=this.config;
       if(data.op==="disable"){
-        this.close();c.enabled=false;delete c.invite;this.save();return;
+        this.close();this.log=[];c.enabled=false;delete c.invite;this.save();return;
       }
       if(data.op==="reconnect"){
         if(!c.enabled)throw Error("请先开启远程访问");
-        this.close();await this.start();return;
+        this.close();this.log=[];await this.start();return;
       }
       if(data.op==="save"){
         const raw=String(data.address||"").trim(),url=raw?URL.parse(raw):null;
@@ -164,7 +177,14 @@ export class Mobile {
         const restart=changed||!data.enabled||!this.status().connected;
         Object.assign(c,{enabled:data.enabled===true,address,key,minutes:Number(data.minutes),lan});
         this.save();
+        this.log=[];this.record("配置已保存");
         if(restart){this.close();await this.start();}
+        else if(this.socket&&!this.probe){
+          const ws=this.socket;
+          this.record("正在检查中继心跳…");
+          this.probe=setTimeout(()=>{this.error="中继响应超时，将自动重试";ws.terminate();},20000);
+          ws.ping();
+        }
         return;
       }
       if(data.op==="generate"){
@@ -180,6 +200,8 @@ export class Mobile {
     });
   }
   close(){
+    if(this.seenTimer)this.saveSeen();
+    clearTimeout(this.probe);this.probe=undefined;
     clearTimeout(this.retry);this.error=undefined;this.fingerprint=undefined;this.failures=0;
     for(const socket of this.active.keys())socket.destroy();
     const socket=this.socket;this.socket=undefined;socket?.terminate();
@@ -207,21 +229,27 @@ export class Mobile {
         });
       });
       this.save();
-    }catch(e){this.close();this.error=safeError(e);}
+      this.record("局域网服务已启动");
+    }catch(e){this.close();this.error=safeError(e);this.record(this.error,true);}
   }
   private connect(){
     const c=this.config;
     const wsProtocol=c.address.startsWith("https:")?"wss:":"ws:";
+    this.error=undefined;
+    this.record("正在连接中继并验证服务器 Key…");
     const ws=this.socket=new WebSocket(c.address.replace(/^https?:/,wsProtocol)+"/connect/"+c.id,{
       headers:{Authorization:"Bearer "+c.key},maxPayload:4*1024*1024,
       ca:process.env.PI_DESK_RELAY_CA?readFileSync(process.env.PI_DESK_RELAY_CA):undefined,
     });
     // Bound the entire connection attempt, including DNS and TLS negotiation.
-    let authFailed=false,watch=setTimeout(()=>ws.terminate(),20000);
+    let authFailed=false,watch=setTimeout(()=>{
+      if(this.socket===ws)this.error="中继响应超时，将自动重试";
+      ws.terminate();
+    },20000);
     const heartbeat=()=>{clearTimeout(watch);watch=setTimeout(()=>ws.terminate(),45000);};
     ws.on("open",()=>{
       if(this.socket!==ws)return ws.terminate();
-      this.error=undefined;this.failures=0;heartbeat();
+      this.error=undefined;this.failures=0;heartbeat();this.record("中继连接成功");
       const remote=this.remote=createServer();
       this.serve(remote);
       remote.listen(0,"127.0.0.1",()=>{
@@ -231,14 +259,21 @@ export class Mobile {
     });
     ws.on("message",(data)=>this.receive(ws,data));
     ws.on("ping",heartbeat);
+    ws.on("pong",()=>{
+      if(ws!==this.socket||!this.probe)return;
+      clearTimeout(this.probe);this.probe=undefined;this.record("中继响应正常，验证成功");
+    });
     ws.on("error",e=>{
       if(ws!==this.socket)return;
-      authFailed=e.message.includes("401");
-      this.error=authFailed?"服务器 Key 验证失败":"中继连接失败，将自动重试 · "+safeError(e);
+      authFailed=e.message==="Unexpected server response: 401";
+      this.error??=authFailed?"服务器 Key 验证失败":"中继连接失败，将自动重试 · "+safeError(e);
     });
     ws.on("close",()=>{
       clearTimeout(watch);
       if(ws===this.socket){
+        clearTimeout(this.probe);this.probe=undefined;
+        this.error??="连接已断开，正在重连…";
+        this.record(this.error,true);
         this.remote?.close();this.remote?.closeAllConnections();this.remote=undefined;this.remotePort=undefined;
         for(const channel of this.channels.values())channel.terminate();this.channels.clear();
       }
