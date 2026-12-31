@@ -66,3 +66,35 @@ body[data-code-theme="catppuccin-mocha"] {
 
 
 body{--code-add:#1a7f37;--code-remove:#cf222e}body[data-code-theme$="dark"],body[data-code-theme="catppuccin-mocha"]{--code-add:#56d364;--code-remove:#ff7b72}
+
+/* Pi Desk product tokens. Every spatial value is intentionally a 4/8pt step. */
+body{
+  --ds-space-1:4px; --ds-space-2:8px; --ds-space-3:12px; --ds-space-4:16px;
+  --ds-space-6:24px; --ds-space-8:32px; --ds-space-12:48px;
+  --ds-type-caption:12px; --ds-type-label:13px; --ds-type-body:14px;
+  --ds-type-title:16px; --ds-type-display:20px; --ds-type-hero:24px;
+  --dsw-font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  --dsw-radius-xs:4px; --dsw-radius-sm:8px; --dsw-radius-md:12px;
+  --dsw-radius-lg:16px; --dsw-radius-xl:16px; --dsw-radius-panel:20px;
+  --ds-elevation-1:0 1px 2px rgb(15 23 42 / 8%),0 4px 12px rgb(15 23 42 / 5%);
+  --ds-elevation-2:0 8px 24px rgb(15 23 42 / 12%),0 2px 6px rgb(15 23 42 / 6%);
+  --dsw-elevation-soft:var(--ds-elevation-1);
+  --dsw-elevation-prominent:var(--ds-elevation-2);
+}
+body:not([data-ds-dark-theme]){
+  --dsw-alias-bg-base:var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-bg-layer-1:var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-bg-layer-2:var(--dsw-static-neutral-bluish-00);
+  --dsw-alias-border-l2:rgba(0,0,0,.1);
+  --dsw-alias-border-l3:rgba(0,0,0,.12);
+  --dsw-alias-label-primary:var(--dsw-static-neutral-bluish-1000);
+  --dsw-alias-label-secondary:var(--dsw-static-neutral-bluish-700);
+  --dsw-alias-label-tertiary:var(--dsw-static-neutral-bluish-600);
+  --dsw-alias-interactive-bg-hover:rgba(38,49,72,.06);
+  --dsw-alias-interactive-bg-active:rgba(38,49,72,.1);
+  --dsw-alias-state-business-primary:var(--dsw-static-deepseek-500);
+  --dsw-alias-state-business-tertiary:var(--dsw-static-deepseek-100);
+  --dsw-specific-sidebar-fill:var(--dsw-static-neutral-50);
+  --dsw-specific-input-major:var(--dsw-static-neutral-bluish-00);
+  --dsw-specific-bubble:var(--dsw-static-deepseek-50);
+}
