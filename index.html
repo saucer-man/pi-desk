@@ -104,22 +104,22 @@
         </div>
       </div>
       <figure class="showcase">
-        <a class="preview-link" href="screenshots/chat.jpg" aria-label="查看对话界面原图">
-          <img src="screenshots/chat.jpg" width="1440" height="744" alt="Pi Desk 在对话中解释笔记的排序规则，右侧同时预览 src/notes.ts 的实现" fetchpriority="high">
+        <a class="preview-link" href="screenshots/readme-home.png" aria-label="查看对话界面原图">
+          <img src="screenshots/readme-home.png" width="1280" height="720" alt="Pi Desk 左侧管理工作区，中间查看虚构任务对话，右侧打开文件、成果、终端和浏览器面板" fetchpriority="high">
         </a>
-        <figcaption>在对话中点击文件引用，即可在右侧查看对应代码。</figcaption>
+        <figcaption>左侧管理工作区，中间查看对话，右侧打开文件、成果、终端和浏览器面板。</figcaption>
       </figure>
     </section>
     <section id="features" class="features wrap" aria-labelledby="features-title">
       <div>
         <h2 id="features-title" class="section-title">和 Pi Agent 有什么不同？</h2>
-        <p>Pi Agent 是终端里的编码助手，可以通过扩展添加待办和子 Agent。Pi Desk 基于同一套 Pi SDK，在图形界面里内置了这些工具。在 Pi CLI 中开始的会话，也可以直接在 Pi Desk 里继续。<a href="https://pi.dev/">了解原生 Pi</a></p>
+        <p>Pi Agent 负责理解任务并调用工具，Pi CLI 是它的终端入口。Pi Desk 复用同一套 Pi SDK 和会话数据，因此终端里开始的任务可以在 Pi Desk 中继续。它增加了图形界面和工作区管理，支持 MCP、Skill、插件、角色、模式、SSH 远程工作区和手机远程访问。<a href="https://pi.dev/">了解原生 Pi</a></p>
       </div>
       <figure>
-        <a class="preview-link" href="screenshots/settings.jpg" aria-label="查看设置界面原图">
-          <img src="screenshots/settings.jpg" width="1280" height="720" alt="Windows 桌面版的 Agent 设置，包含模型重试次数、托盘通知和发送消息快捷键" loading="lazy">
+        <a class="preview-link" href="screenshots/readme-settings.png" aria-label="查看设置界面原图">
+          <img src="screenshots/readme-settings.png" width="1280" height="720" alt="Pi Desk 外观设置页面，包含主题、语言、字体、字号和代码主题选项" loading="lazy">
         </a>
-        <figcaption>在 Agent 设置中启用 Windows 托盘通知，点击通知可回到对应会话。</figcaption>
+        <figcaption>在设置中切换主题、语言、字体、字号和代码主题。</figcaption>
       </figure>
       <dl>
         <div><dt>待办与目标</dt><dd>用 <code>/todo</code> 查看清单里还有哪几项没完成。用 <code>/goal</code> 设定会话目标，随时暂停或继续。</dd></div>
@@ -149,7 +149,7 @@
             <h3>npx 网页版</h3>
             <p>安装 Node.js 26.x 和 Git，然后在终端运行以下命令。</p>
             <div class="command">
-              <pre><code id="web-command">npx https://github.com/saucer-man/pi-desk/releases/download/2.6.6/pi-desk.tgz web</code></pre>
+              <pre><code id="web-command">npx https://github.com/saucer-man/pi-desk/releases/latest/download/pi-desk.tgz web</code></pre>
               <div class="command-row">
                 <button id="copy-command" type="button" class="button" hidden>复制命令</button>
                 <span id="copy-status" role="status"></span>
@@ -185,13 +185,6 @@
     if (hints?.getHighEntropyValues) hints.getHighEntropyValues(["architecture","bitness"]).then(info => recommend(info.platform,info.architecture,info.bitness)).catch(() => recommend(platform,"",""));
     else recommend(platform,"","");
     const command = document.querySelector("#web-command");
-    // A versioned URL gives each release its own npx installation cache.
-    fetch("https://api.github.com/repos/saucer-man/pi-desk/releases/latest")
-      .then(response => response.ok && response.json())
-      .then(release => {
-        if (/^v?\d+\.\d+\.\d+$/.test(release.tag_name))
-          command.textContent = `npx https://github.com/saucer-man/pi-desk/releases/download/${release.tag_name}/pi-desk.tgz web`;
-      }).catch(() => {});
     const button = document.querySelector("#copy-command");
     const status = document.querySelector("#copy-status");
     button.hidden = false;
