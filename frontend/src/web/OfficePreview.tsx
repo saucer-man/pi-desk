@@ -47,6 +47,8 @@ export default function OfficePreview({name,url,pageRef,onViewer,onPage}:{name:s
         const total=Math.max(host.scrollHeight,host.getBoundingClientRect().height),known=[...host.querySelectorAll<HTMLElement>(".de-page")].map(node=>Number(node.dataset.page)).filter(Number.isFinite);
         count=Math.max(...known,Math.round(total/pitch),1);
         if(!restored){
+          // DOCX lays out pages in batches. Don't overwrite the saved page with a partial scroll range.
+          if(count<pageRef.current&&!scroll.scrollTop)return;
           restored=true;
           scroll.scrollTop=Math.min(Math.max(0,(pageRef.current-1)*pitch),Math.max(0,scroll.scrollHeight-scroll.clientHeight));
         }

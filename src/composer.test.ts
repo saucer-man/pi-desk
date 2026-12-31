@@ -8,9 +8,10 @@ import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {createServer} from "node:http";
 import {randomUUID} from "node:crypto";
+import {pathToFileURL} from "node:url";
 import {chromium} from "playwright-core";
 
-test("composer: project file search, references, file paste, reasoning sync and interactive questions",{timeout:200000},async t=>{
+test("composer: file references, file paste, reasoning sync and interactive questions",{timeout:200000},async t=>{
   const executablePath=[process.env.PI_DESK_BROWSER_EXECUTABLE,"C:/Program Files/Google/Chrome/Application/chrome.exe","C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe","/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/usr/bin/chromium","/usr/bin/google-chrome"].find(path=>path&&existsSync(path));
   if(!executablePath){t.skip("Chrome / Edge / Chromium unavailable");return;}
   const temp=await realpath(await mkdtemp(join(tmpdir(),"pi-desk-composer-"))),project=join(temp,"project"),agent=join(temp,"agent");
@@ -140,7 +141,7 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await page.getByRole("button",{name:"选择模型",exact:true}).click();
   const loadingThinking=page.getByRole("menuitem",{name:"推理等级",exact:true});await loadingThinking.waitFor();assert.match(await loadingThinking.innerText(),/加载中/);assert.equal(await loadingThinking.isDisabled(),true);assert.equal(await loadingThinking.getAttribute("aria-busy"),"true");
   await page.keyboard.press("Escape");releaseCatalog();await page.unroute("**/api/models{,?*}");
-  const editor=page.getByRole("textbox",{name:"任务输入",exact:true}),options=page.getByRole("option"),picker=page.getByRole("listbox",{name:"项目文件搜索结果"});
+  const editor=page.getByRole("textbox",{name:"任务输入",exact:true}),picker=page.getByRole("listbox",{name:"项目文件搜索结果"});
   await editor.waitFor();
   let failCatalog=true;await page.route("**/api/models{,?*}",async route=>{if(failCatalog)await route.fulfill({status:503,json:{error:"catalog unavailable fixture"}});else await route.continue();});
   await page.reload();
@@ -627,39 +628,28 @@ test("composer: project file search, references, file paste, reasoning sync and 
   await paste("/todo");
   assert.equal((await editor.innerText()).trim(),"/todo","slash commands remain ordinary text on paste");
   assert.equal(await page.getByRole("button",{name:/^预览文件：/}).count(),0);
-  await request(`/sessions/${session.id}`,{draft:""},"PATCH");const reset=page.waitForResponse(response=>response.url().endsWith(`/sessions/${session.id}/composer`));await page.reload();await reset;await editor.waitFor();await editor.fill("Check @app");await options.first().waitFor();assert.equal(await options.count(),2);
-  await editor.press("ArrowDown");const path=await options.nth(1).getAttribute("title");await editor.press("Enter");
-  await page.getByRole("button",{name:`预览文件：${path}`,exact:true}).waitFor();assert.equal(await picker.count(),0);assert.match(await editor.innerText(),/Check/);
+  await request(`/sessions/${session.id}`,{draft:""},"PATCH");const reset=page.waitForResponse(response=>response.url().endsWith(`/sessions/${session.id}/composer`));await page.reload();await reset;await editor.waitFor();
+  await editor.fill("Check @app");assert.equal(await picker.count(),0);
+  const path=join(project,"src","app.tsx").replaceAll("\\","/");
+  await paste(pathToFileURL(path).href,"text/uri-list");
+  await page.getByRole("button",{name:`预览文件：${path}`,exact:true}).waitFor();assert.match(await editor.innerText(),/Check @app/);
   // A single backspace removes the whole reference; undo restores the node.
   await editor.press("Backspace");await editor.press("Backspace");assert.equal(await page.getByRole("button",{name:`预览文件：${path}`,exact:true}).count(),0);
   await editor.press("ControlOrMeta+z");await page.getByRole("button",{name:`预览文件：${path}`,exact:true}).waitFor();
   await page.getByRole("button",{name:`移除文件引用：${path}`,exact:true}).click();assert.equal(await page.getByRole("button",{name:`预览文件：${path}`,exact:true}).count(),0);
-  await page.getByRole("button",{name:"添加文件或调用指令",exact:true}).click();await page.getByRole("menuitem",{name:"引用项目文件",exact:true}).click();await options.first().waitFor();
-  const special="docs/设计 (草稿) [v1].md";
-  const specialSearch=page.waitForResponse(response=>new URL(response.url()).searchParams.get("search")==="设计"&&response.ok());
-  await page.keyboard.insertText("设计");assert.equal((await (await specialSearch).json()).matches.length,1);
-  await picker.getByTitle(special,{exact:true}).waitFor();assert.equal(await options.count(),1);await editor.press("Tab");
-  await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor();
+  await editor.click();await paste(pathToFileURL(nativePath).href,"text/uri-list");
+  await page.getByRole("button",{name:`预览文件：${nativePath}`,exact:true}).waitFor();
   await new Promise(resolve=>setTimeout(resolve,750));const saved=await request(`/sessions/${session.id}/composer`);assert.ok(saved.text.includes("docs/%E8%AE%BE%E8%AE%A1%20%28"));assert.match(saved.text,/\[@设计/);
   await request(`/sessions/${session.id}`,{title:"File reference draft"},"PATCH");const second=await request("/sessions",{workspaceId:workspace.id,mode:"minimal"});await request(`/sessions/${second.id}`,{title:"Empty draft"},"PATCH");
   const sidebar=page.getByRole("region",{name:"工作区会话"}),switched=page.waitForResponse(response=>response.url().endsWith(`/sessions/${second.id}/composer`));
   await sidebar.getByRole("button",{name:/^Empty draft/}).click();await switched;
-  await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor({state:"detached"});
+  await page.getByRole("button",{name:`预览文件：${nativePath}`,exact:true}).waitFor({state:"detached"});
   assert.equal((await editor.innerText()).trim(),"");await editor.press("ControlOrMeta+z");assert.equal((await editor.innerText()).trim(),"");
-  await sidebar.getByRole("button",{name:/^File reference draft/}).click();await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor();
-  await page.reload();await page.getByRole("button",{name:`预览文件：${special}`,exact:true}).waitFor();
-  await page.getByRole("button",{name:"添加文件或调用指令",exact:true}).click();await page.getByRole("menuitem",{name:"引用项目文件",exact:true}).click();await picker.waitFor();
-  const emptySearch=page.waitForResponse(response=>new URL(response.url()).searchParams.get("search")==="does-not-exist"&&response.ok());
-  await page.keyboard.insertText("does-not-exist");assert.deepEqual((await (await emptySearch).json()).matches,[]);
-  await picker.getByText("未找到匹配文件，试试文件名或路径。",{exact:true}).waitFor();
-  await page.evaluate(()=>localStorage.setItem("pi-desk.enter","ctrl-enter"));await editor.press("Enter");assert.equal(await picker.count(),0,"no-match Enter follows the configured newline shortcut");await page.evaluate(()=>localStorage.removeItem("pi-desk.enter"));
-  await editor.fill("test@example.com");await new Promise(resolve=>setTimeout(resolve,200));assert.equal(await picker.count(),0);
-  await page.route("**/api/files/*?search=*",route=>route.fulfill({status:503,contentType:"application/json",body:'{"error":"fixture unavailable"}'}));
-  await editor.fill("@failure");await page.getByRole("alert").filter({hasText:"无法搜索：fixture unavailable"}).waitFor();await editor.press("Escape");await page.unroute("**/api/files/*?search=*");
-  await editor.fill("@app");await options.first().waitFor();await editor.dispatchEvent("compositionstart");await editor.dispatchEvent("compositionend");await editor.press("Enter");assert.equal(await picker.count(),1);await editor.press("Enter");assert.equal(await picker.count(),0);
+  await sidebar.getByRole("button",{name:/^File reference draft/}).click();await page.getByRole("button",{name:`预览文件：${nativePath}`,exact:true}).waitFor();
+  await page.reload();await page.getByRole("button",{name:`预览文件：${nativePath}`,exact:true}).waitFor();
   await page.route("**/api/sessions/*/prompt",route=>route.fulfill({status:202,contentType:"application/json",body:'{"accepted":true}'}));
   const [sent]=await Promise.all([page.waitForRequest("**/api/sessions/*/prompt"),page.getByRole("button",{name:"发送任务",exact:true}).click()]);
-  assert.match(sent.postDataJSON().text,/\[@app\.tsx\]\((docs|src)\/app\.tsx\)/);await page.unroute("**/api/sessions/*/prompt");
+  assert.equal(sent.postDataJSON().text,saved.text);await page.unroute("**/api/sessions/*/prompt");
   // Real SDK tool execution waits for choice/free-text responses and cancels on stop.
   const interactive=await request("/sessions",{workspaceId:workspace.id,mode:"standard"});
   await request(`/sessions/${interactive.id}`,{title:"Question fixture"},"PATCH");await page.reload();

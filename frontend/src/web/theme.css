@@ -73,7 +73,6 @@ body{
   --ds-space-6:24px; --ds-space-8:32px; --ds-space-12:48px;
   --ds-type-caption:12px; --ds-type-label:13px; --ds-type-body:14px;
   --ds-type-title:16px; --ds-type-display:20px; --ds-type-hero:24px;
-  --dsw-font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
   --dsw-radius-xs:4px; --dsw-radius-sm:8px; --dsw-radius-md:12px;
   --dsw-radius-lg:16px; --dsw-radius-xl:16px; --dsw-radius-panel:20px;
   --ds-elevation-1:0 1px 2px rgb(15 23 42 / 8%),0 4px 12px rgb(15 23 42 / 5%);
